@@ -5,9 +5,9 @@
 //!   originals to disk (0-byte image duplication).
 //! - Supports PNG, JPG/JPEG, WebP (<= 16 MiB per file, up to 8 folders / 2000
 //!   images, top-level files only).
-//! - Per-image darkening mask (0..=95%, default 58%), fit modes
-//!   (cover/contain/stretch), automatic timed rotation, and 36-bin HSL accent
-//!   color extraction from a 48x48 sample.
+//! - Global backdrop darkening mask (0..=95%, default 58%) applied uniformly to
+//!   every wallpaper, fit modes (cover/contain/stretch), automatic timed
+//!   rotation, and 36-bin HSL accent color extraction from a 48x48 sample.
 //! - Frees replaced GPU textures via `cx.drop_image` immediately so steady-state
 //!   memory stays minimal even with large wallpaper libraries.
 
@@ -144,7 +144,8 @@ struct PersistedConfig {
     folders: Vec<PathBuf>,
     direct_files: Vec<PathBuf>,
     selected: Option<PathBuf>,
-    dims: HashMap<PathBuf, u8>,
+    /// Global darkening mask percentage (0..=95), applied to all wallpapers.
+    dim: u8,
     fit: WallpaperFit,
     rotation_enabled: bool,
     rotation_minutes: u32,
@@ -158,7 +159,7 @@ impl Default for PersistedConfig {
             folders: Vec::new(),
             direct_files: Vec::new(),
             selected: None,
-            dims: HashMap::new(),
+            dim: DEFAULT_DIM,
             fit: WallpaperFit::Cover,
             rotation_enabled: false,
             rotation_minutes: DEFAULT_ROTATION_MINUTES,
@@ -302,18 +303,8 @@ impl WallpaperStore {
         self.config.selected.as_deref()
     }
 
-    pub fn selected_item(&self) -> Option<&WallpaperItem> {
-        let path = self.config.selected.as_ref()?;
-        self.items.iter().find(|item| &item.path == path)
-    }
-
     pub fn current_dim(&self) -> u8 {
-        self.config
-            .selected
-            .as_ref()
-            .and_then(|path| self.config.dims.get(path).copied())
-            .unwrap_or(DEFAULT_DIM)
-            .min(MAX_DIM)
+        self.config.dim.min(MAX_DIM)
     }
 
     pub fn folders(&self) -> &[WallpaperFolder] {
@@ -421,15 +412,12 @@ impl WallpaperStore {
         self.save_and_refresh(cx);
     }
 
-    pub fn set_current_dim(&mut self, dim: u8, cx: &mut Context<Self>) {
+    pub fn set_dim(&mut self, dim: u8, cx: &mut Context<Self>) {
         let dim = dim.min(MAX_DIM);
-        let Some(selected) = self.config.selected.clone() else {
-            return;
-        };
-        if self.config.dims.get(&selected).copied() == Some(dim) {
+        if self.config.dim == dim {
             return;
         }
-        self.config.dims.insert(selected, dim);
+        self.config.dim = dim;
         self.save_config();
         cx.notify();
     }
@@ -830,19 +818,13 @@ impl WallpaperStore {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let dims: serde_json::Map<String, Value> = self
-            .config
-            .dims
-            .iter()
-            .map(|(k, v)| (k.to_string_lossy().into_owned(), json!(v)))
-            .collect();
         let data = json!({
-            "version": 1,
+            "version": 2,
             "mode": self.config.mode.key(),
             "folders": self.config.folders.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(),
             "directFiles": self.config.direct_files.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(),
             "selected": self.config.selected.as_ref().map(|p| p.to_string_lossy().into_owned()),
-            "dims": dims,
+            "dim": self.config.dim.min(MAX_DIM),
             "fit": self.config.fit.key(),
             "rotation": {
                 "enabled": self.config.rotation_enabled,
@@ -906,11 +888,18 @@ fn load_config() -> PersistedConfig {
             .collect();
     }
     config.selected = value["selected"].as_str().map(PathBuf::from);
-    if let Some(dims) = value["dims"].as_object() {
-        for (k, v) in dims {
-            if let Some(num) = v.as_u64() {
-                config.dims.insert(PathBuf::from(k), (num as u8).min(MAX_DIM));
-            }
+    if let Some(dim) = value["dim"].as_u64() {
+        config.dim = (dim as u8).min(MAX_DIM);
+    } else if let Some(dims) = value["dims"].as_object() {
+        // Migrate v1 per-image dimming: pick the currently selected image's dim if present.
+        let migrated = config
+            .selected
+            .as_ref()
+            .and_then(|sel| dims.get(&sel.to_string_lossy().into_owned()))
+            .and_then(Value::as_u64)
+            .or_else(|| dims.values().next().and_then(Value::as_u64));
+        if let Some(num) = migrated {
+            config.dim = (num as u8).min(MAX_DIM);
         }
     }
     if let Some(fit) = value["fit"].as_str() {

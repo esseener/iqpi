@@ -63,6 +63,7 @@ actions!(
 );
 
 mod login;
+mod pi_settings_page;
 mod search;
 mod setups_page;
 mod wallpaper_page;
@@ -237,7 +238,7 @@ enum UpdatePopover {
     Extensions,
 }
 
-/// Text fields of the open Settings page (the other controls need no state).
+/// Text fields and collapsible state of the open Settings page.
 struct SettingsPage {
     ui_font: Entity<TextInput>,
     code_font: Entity<TextInput>,
@@ -245,6 +246,15 @@ struct SettingsPage {
     plugin_fields: std::collections::HashMap<String, Entity<TextInput>>,
     /// The fields of each setup, by setup name and field.
     setup_fields: HashMap<String, Entity<TextInput>>,
+    /// Which top-level Settings accordion cards are expanded.
+    pub(super) expanded_sections: HashSet<&'static str>,
+    /// Direct numeric input for global wallpaper darkening (0..=95).
+    pub(super) wallpaper_dim_input: Entity<TextInput>,
+    /// Last rendered bounds of the draggable global dimming slider track.
+    pub(super) wallpaper_dim_slider: std::rc::Rc<std::cell::Cell<gpui::Bounds<Pixels>>>,
+    pub(super) wallpaper_dim_dragging: bool,
+    /// Full Pi CLI settings & package/plugin manager state.
+    pub(in crate::hub) pi: pi_settings_page::PiSettingsState,
     scroll: ScrollHandle,
 }
 
@@ -3962,15 +3972,30 @@ impl HubView {
         self.search_open = false;
         self.settings_active = true;
         if self.settings_page.is_none() {
+            let dim_text = crate::wallpaper::WallpaperStore::try_global(cx)
+                .map(|s| s.read(cx).current_dim().to_string())
+                .unwrap_or_else(|| crate::wallpaper::DEFAULT_DIM.to_string());
+            let mut expanded_sections = HashSet::new();
+            expanded_sections.insert("wallpaper");
+            let pi = pi_settings_page::PiSettingsState::new(cx);
             self.settings_page = Some(SettingsPage {
                 ui_font: text_field(settings.ui_font_family.clone(), ".SystemUIFont", cx),
                 code_font: text_field(settings.buffer_font_family.clone(), "JetBrains Mono NL", cx),
                 plugin_fields: Default::default(),
                 setup_fields: Default::default(),
+                expanded_sections,
+                wallpaper_dim_input: text_field(dim_text.into(), "58", cx),
+                wallpaper_dim_slider: std::rc::Rc::new(std::cell::Cell::new(
+                    gpui::Bounds::default(),
+                )),
+                wallpaper_dim_dragging: false,
+                pi,
                 scroll: ScrollHandle::new(),
             });
             self.ensure_plugin_fields(cx);
             self.ensure_setup_fields(cx);
+        } else if let Some(page) = &mut self.settings_page {
+            page.pi.reload_from_disk(cx);
         }
         self.ensure_providers(cx);
         window.focus(&self.focus_handle);
@@ -4097,10 +4122,10 @@ impl HubView {
 
         let row = |title: SharedString, description: SharedString, control: AnyElement| {
             h_flex()
-                .gap(px(24.))
-                .py(px(12.))
-                .border_b_1()
-                .border_color(colors.border_variant)
+                .gap(px(20.))
+                .py(px(8.))
+                .px(px(6.))
+                .rounded(px(8.))
                 .child(
                     v_flex()
                         .flex_1()
@@ -4119,7 +4144,7 @@ impl HubView {
                 .into_any_element()
         };
         let group = |title: SharedString| {
-            div().pt(px(24.)).pb(px(4.)).child(
+            div().pt(px(12.)).pb(px(2.)).px(px(6.)).child(
                 Label::new(title)
                     .size(LabelSize::Small)
                     .color(Color::Placeholder)
@@ -4482,6 +4507,12 @@ impl HubView {
         let path_label = sessions::display_path(&path);
         let header = h_flex()
             .gap(px(12.))
+            .when(colors.is_wallpaper_mode(), |this| {
+                this.px(px(16.))
+                    .py(px(14.))
+                    .rounded(px(12.))
+                    .bg(colors.section_surface())
+            })
             .child(
                 v_flex()
                     .flex_1()
@@ -4529,6 +4560,203 @@ impl HubView {
                 )
         });
 
+        // Collapsible frameless section card with soft translucent backdrop.
+        let section_bg = colors.section_surface();
+        let section_card = |id: &'static str,
+                            title: String,
+                            summary: String,
+                            body: Vec<AnyElement>,
+                            cx: &mut Context<Self>| {
+            let expanded = page.expanded_sections.contains(id);
+            v_flex()
+                .w_full()
+                .rounded(px(12.))
+                .bg(section_bg)
+                .child(
+                    h_flex()
+                        .id(ElementId::Name(format!("settings-section-{id}").into()))
+                        .w_full()
+                        .px(px(16.))
+                        .py(px(13.))
+                        .gap(px(12.))
+                        .justify_between()
+                        .rounded(px(12.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(colors.ghost_element_hover))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let mut trigger_registry = false;
+                            if let Some(p) = &mut this.settings_page {
+                                if !p.expanded_sections.remove(id) {
+                                    p.expanded_sections.insert(id);
+                                    if id == "pi-plugins" && !p.pi.registry_loaded_once {
+                                        trigger_registry = true;
+                                    }
+                                }
+                            }
+                            if trigger_registry {
+                                this.search_pi_registry(Some(String::new()), cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(8.))
+                                .when(!summary.is_empty(), |row| {
+                                    row.child(
+                                        Label::new(summary)
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Muted),
+                                    )
+                                })
+                                .child(
+                                    Icon::new(if expanded {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .size(IconSize::Small)
+                                    .color(Color::Muted),
+                                ),
+                        ),
+                )
+                .when(expanded, |card| {
+                    card.child(
+                        v_flex()
+                            .w_full()
+                            .px(px(14.))
+                            .pb(px(14.))
+                            .gap(px(6.))
+                            .children(body),
+                    )
+                })
+        };
+
+        // Live concise summaries for collapsed cards.
+        let wp_summary = crate::wallpaper::WallpaperStore::try_global(cx)
+            .map(|store| {
+                let wp = store.read(cx);
+                let mode_str = match wp.mode() {
+                    crate::wallpaper::DisplayMode::Normal => t!("wallpaper-mode-normal"),
+                    crate::wallpaper::DisplayMode::Wallpaper => t!("wallpaper-mode-wallpaper"),
+                    crate::wallpaper::DisplayMode::SolidBlack => t!("wallpaper-mode-black"),
+                };
+                format!("{} · {}%", mode_str, wp.current_dim())
+            })
+            .unwrap_or_default();
+
+        let pi_scope_label = match page.pi.scope {
+            crate::pi_config::PiScope::IqpiAgent => t!("pi-scope-iqpi"),
+            crate::pi_config::PiScope::TerminalGlobal => t!("pi-scope-terminal"),
+        };
+        let pi_thinking = crate::pi_config::get_nested(&page.pi.json, &["defaultThinkingLevel"])
+            .and_then(Value::as_str)
+            .unwrap_or("medium");
+        let pi_engine_summary = format!("{pi_scope_label} · {pi_thinking}");
+        let pi_pkg_count = crate::pi_config::installed_packages(&page.pi.json).len();
+        let pi_plugins_summary = format!(
+            "{pi_scope_label} · {}",
+            t!("pi-pkg-installed-count", count = pi_pkg_count)
+        );
+
+        let wallpaper_body = if page.expanded_sections.contains("wallpaper") {
+            self.render_wallpaper_section(page, cx)
+        } else {
+            Vec::new()
+        };
+        let pi_engine_body = if page.expanded_sections.contains("pi-engine") {
+            self.render_pi_engine_section(page, cx)
+        } else {
+            Vec::new()
+        };
+        let pi_plugins_body = if page.expanded_sections.contains("pi-plugins") {
+            self.render_pi_plugins_section(page, cx)
+        } else {
+            Vec::new()
+        };
+        let mut models_body: Vec<AnyElement> = Vec::new();
+        if page.expanded_sections.contains("models") {
+            models_body.push(group(t!("setups-title").into()).into_any_element());
+            models_body.extend(self.render_setups(cx));
+            models_body.push(group(t!("settings-model-providers").into()).into_any_element());
+            models_body.extend(self.render_providers_setup(cx));
+            models_body.extend(self.render_providers(cx));
+        }
+        let mut appearance_body: Vec<AnyElement> = Vec::new();
+        if page.expanded_sections.contains("appearance") {
+            appearance_body.push(row(
+                t!("settings-theme-palette").into(),
+                t!("settings-theme-palette-about").into(),
+                palette_control,
+            ));
+            appearance_body.push(row(
+                t!("settings-theme-mode").into(),
+                t!("settings-theme-mode-about").into(),
+                mode_control,
+            ));
+            appearance_body.push(row(
+                t!("settings-your-themes").into(),
+                t!("settings-your-themes-about", folder = themes_label).into(),
+                custom_control,
+            ));
+            if let Some(banner) = theme_banner {
+                appearance_body.push(banner.into_any_element());
+            }
+            appearance_body.push(row(
+                t!("settings-chat-width").into(),
+                match current.content_max_width {
+                    Some(width) => t!("settings-chat-width-about", width = width),
+                    None => t!("settings-chat-width-full-about"),
+                }
+                .into(),
+                width_control,
+            ));
+            appearance_body.push(group(t!("settings-fonts").into()).into_any_element());
+            appearance_body.push(row(
+                t!("settings-interface-font").into(),
+                t!("settings-interface-font-about").into(),
+                field("ui_font_family", &page.ui_font, cx),
+            ));
+            appearance_body.push(row(
+                t!("settings-message-size").into(),
+                t!("settings-message-size-about").into(),
+                stepper("agent_font_size", current.agent_font_size, cx),
+            ));
+            appearance_body.push(row(
+                t!("settings-code-font").into(),
+                t!("settings-code-font-about").into(),
+                field("buffer_font_family", &page.code_font, cx),
+            ));
+            appearance_body.push(row(
+                t!("settings-code-size").into(),
+                t!("settings-code-size-about").into(),
+                stepper("buffer_font_size", current.buffer_font_size, cx),
+            ));
+        }
+        let mut language_body: Vec<AnyElement> = Vec::new();
+        if page.expanded_sections.contains("language") {
+            language_body.push(row(
+                t!("settings-language").into(),
+                t!("settings-language-about").into(),
+                language_control,
+            ));
+            language_body.push(row(
+                t!("settings-your-languages").into(),
+                t!("settings-your-languages-about", folder = languages_label).into(),
+                own_languages_control,
+            ));
+            if let Some(banner) = language_banner {
+                language_body.push(banner.into_any_element());
+            }
+            language_body.extend(plugin_rows);
+        }
+
         // The column itself scrolls: it has the page height, so its rows are
         // laid out at full size and the scroll range covers all of them. A
         // full-width parent that scrolls would measure the column ahead of
@@ -4556,78 +4784,54 @@ impl HubView {
                     .track_scroll(&page.scroll)
                     .overflow_y_scroll()
                     .w_full()
-                    .max_w(px(720.))
-                    .px(px(32.))
-                    .py(px(28.))
+                    .max_w(px(760.))
+                    .px(px(28.))
+                    .py(px(24.))
+                    .gap(px(12.))
                     .child(header)
                     .children(error_banner)
-                    .child(group(t!("wallpaper-title").into()))
-                    .children(self.render_wallpaper_section(cx))
-                    .child(group(t!("setups-title").into()))
-                    .children(self.render_setups(cx))
-                    .child(group(t!("settings-model-providers").into()))
-                    .children(self.render_providers_setup(cx))
-                    .children(self.render_providers(cx))
-                    .child(group(t!("settings-language").into()))
-                    .child(row(
-                        t!("settings-language").into(),
-                        t!("settings-language-about").into(),
-                        language_control,
+                    .child(section_card(
+                        "wallpaper",
+                        t!("settings-sec-wallpaper"),
+                        wp_summary,
+                        wallpaper_body,
+                        cx,
                     ))
-                    .child(row(
-                        t!("settings-your-languages").into(),
-                        t!("settings-your-languages-about", folder = languages_label).into(),
-                        own_languages_control,
+                    .child(section_card(
+                        "pi-engine",
+                        t!("settings-sec-pi-engine"),
+                        pi_engine_summary,
+                        pi_engine_body,
+                        cx,
                     ))
-                    .children(language_banner)
-                    .child(group(t!("settings-appearance").into()))
-                    .child(row(
-                        t!("settings-theme-palette").into(),
-                        t!("settings-theme-palette-about").into(),
-                        palette_control,
+                    .child(section_card(
+                        "pi-plugins",
+                        t!("settings-sec-pi-plugins"),
+                        pi_plugins_summary,
+                        pi_plugins_body,
+                        cx,
                     ))
-                    .child(row(
-                        t!("settings-theme-mode").into(),
-                        t!("settings-theme-mode-about").into(),
-                        mode_control,
+                    .child(section_card(
+                        "models",
+                        t!("settings-sec-models"),
+                        String::new(),
+                        models_body,
+                        cx,
                     ))
-                    .child(row(
-                        t!("settings-your-themes").into(),
-                        t!("settings-your-themes-about", folder = themes_label).into(),
-                        custom_control,
+                    .child(section_card(
+                        "appearance",
+                        t!("settings-sec-appearance"),
+                        current.theme.to_string(),
+                        appearance_body,
+                        cx,
                     ))
-                    .children(theme_banner)
-                    .child(row(
-                        t!("settings-chat-width").into(),
-                        match current.content_max_width {
-                            Some(width) => t!("settings-chat-width-about", width = width),
-                            None => t!("settings-chat-width-full-about"),
-                        }
-                        .into(),
-                        width_control,
-                    ))
-                    .child(group(t!("settings-fonts").into()))
-                    .child(row(
-                        t!("settings-interface-font").into(),
-                        t!("settings-interface-font-about").into(),
-                        field("ui_font_family", &page.ui_font, cx),
-                    ))
-                    .child(row(
-                        t!("settings-message-size").into(),
-                        t!("settings-message-size-about").into(),
-                        stepper("agent_font_size", current.agent_font_size, cx),
-                    ))
-                    .child(row(
-                        t!("settings-code-font").into(),
-                        t!("settings-code-font-about").into(),
-                        field("buffer_font_family", &page.code_font, cx),
-                    ))
-                    .child(row(
-                        t!("settings-code-size").into(),
-                        t!("settings-code-size-about").into(),
-                        stepper("buffer_font_size", current.buffer_font_size, cx),
-                    ))
-                    .children(plugin_rows),
+                    .child(section_card(
+                        "language",
+                        t!("settings-sec-language"),
+                        String::new(),
+                        language_body,
+                        cx,
+                    )),
             )
             .into_any_element()
     }
@@ -5577,7 +5781,11 @@ impl Render for HubView {
             self.panels_follow = active_id;
             cx.defer_in(window, |this, _, cx| this.refresh_visible_panels(cx));
         }
-        let gallery_open = self.showing_settings();
+        let gallery_open = self.showing_settings()
+            && self
+                .settings_page
+                .as_ref()
+                .is_some_and(|p| p.expanded_sections.contains("wallpaper"));
         cx.defer_in(window, move |_, _, cx| {
             if let Some(store) = crate::wallpaper::WallpaperStore::try_global(cx) {
                 store.update(cx, |wp, cx| wp.set_gallery_open(gallery_open, cx));

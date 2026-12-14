@@ -230,6 +230,16 @@ impl ThemeColors {
             self.panel_background
         }
     }
+
+    /// Soft unified backdrop for collapsible Settings cards (replaces harsh
+    /// hairline row dividers with subtle depth, Hermes-style).
+    pub fn section_surface(&self) -> Hsla {
+        if self.is_wallpaper_mode() {
+            hex(0x0d0d137d)
+        } else {
+            self.panel_background
+        }
+    }
 }
 
 impl Theme {
@@ -239,24 +249,26 @@ impl Theme {
     }
 
     /// Translucent frameless skin layered over a live wallpaper backdrop.
-    /// Keeps popups, menus, dialogs, and sub-panels high-contrast and legible.
+    /// Removes harsh dividing lines in favor of soft translucent backdrop depth,
+    /// while keeping popups, menus, dialogs, and sub-panels crisp and legible.
     pub fn apply_wallpaper(mut self, accent: Option<Hsla>) -> Self {
         let was_light = !self.is_dark();
         let c = &mut self.colors;
-        c.title_bar_background = hex(0x0000001c);
-        c.title_bar_inactive_background = hex(0x00000014);
-        c.panel_background = hex(0x00000032);
+        c.title_bar_background = hex(0x00000024);
+        c.title_bar_inactive_background = hex(0x00000018);
+        c.panel_background = hex(0x00000038);
         c.editor_background = gpui::transparent_black();
         c.elevated_surface_background = hex(0x141418f2);
-        c.element_background = hex(0x16161cb8);
+        c.element_background = hex(0x16161cb0);
         c.element_hover = hex(0xffffff1a);
         c.element_active = hex(0xffffff26);
         c.element_selected = hex(0xffffff20);
         c.ghost_element_hover = hex(0xffffff14);
         c.ghost_element_active = hex(0xffffff20);
         c.ghost_element_selected = hex(0xffffff1c);
-        c.border = hex(0xdcdfe82b);
-        c.border_variant = hex(0xdcdfe816);
+        c.border = hex(0xdcdfe81f);
+        // Frameless Hermes feel: eliminate harsh dividing lines over wallpaper.
+        c.border_variant = gpui::transparent_black();
         c.text = hex(0xebedf2ff);
         c.text_muted = hex(0xb8bcc8ff);
         c.text_placeholder = hex(0x8c91a0ff);
