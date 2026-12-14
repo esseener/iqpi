@@ -3626,10 +3626,10 @@ impl HubView {
     }
 
     fn delete_session(&mut self, row: SessionRow, cx: &mut Context<Self>) {
-        let Some(file) = row.file.clone() else {
-            return;
-        };
-        if let Some(holder) = sessions::foreign_lease_holder(&file) {
+        if let Some(file) = &row.file
+            && file.exists()
+            && let Some(holder) = sessions::foreign_lease_holder(file)
+        {
             self.notice = Some((
                 t!("hub-delete-open-elsewhere", holder = holder),
                 Color::Warning,
@@ -3637,22 +3637,33 @@ impl HubView {
             cx.notify();
             return;
         }
-        // Close our pi process for it first (dropping the chat closes stdin).
+        // Explicitly stop our pi process first so Windows releases any open
+        // handle on the session file immediately before moving it to trash.
         if let Some(view) = &row.open_chat {
+            let id = view.entity_id();
+            view.update(cx, |chat, _| chat.disconnect());
             if self.active_chat.as_ref() == Some(view) {
                 self.active_chat = None;
             }
+            self.tab_order.retain(|tab| *tab != id);
             if let Some(entry) = self.entry_mut(&row.workspace) {
                 entry.chats.retain(|chat| &chat.view != view);
             }
         }
-        match platform::move_to_trash(&file) {
-            Ok(()) => {
-                self.hidden_sessions.remove(&file);
-                self.save(cx);
-            }
-            Err(error) => {
-                self.notice = Some((t!("hub-could-not-delete", error = error), Color::Warning));
+        if let Some(file) = row.file {
+            let trash_result = if file.exists() {
+                platform::move_to_trash(&file)
+            } else {
+                Ok(())
+            };
+            match trash_result {
+                Ok(()) => {
+                    self.hidden_sessions.remove(&file);
+                    self.save(cx);
+                }
+                Err(error) => {
+                    self.notice = Some((t!("hub-could-not-delete", error = error), Color::Warning));
+                }
             }
         }
         self.load_sessions(&row.workspace, cx);

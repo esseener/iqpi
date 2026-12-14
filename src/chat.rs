@@ -759,6 +759,12 @@ impl ChatView {
         &self.workspace
     }
 
+    /// Immediately drops the underlying pi RPC process so any session file
+    /// handles are released before deleting or closing on Windows.
+    pub fn disconnect(&mut self) {
+        self.connection = Connection::Exited(String::new());
+    }
+
     /// Scrolls to the newest message containing `line` (from session
     /// search), now or once the history has loaded. A line on another branch
     /// of the tree is not in the transcript; then nothing moves.

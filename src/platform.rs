@@ -160,33 +160,46 @@ pub fn move_to_trash(path: &std::path::Path) -> Result<(), String> {
     }
 }
 
-/// Windows: the Recycle Bin, through the .NET API that knows about it.
+/// Windows: sends `path` to the Recycle Bin natively via Win32 UTF-16
+/// `SHFileOperationW` — zero PowerShell, zero GBK/UTF-8 mojibake, full CJK
+/// and Unicode path support.
 #[cfg(target_os = "windows")]
 pub fn move_to_trash(path: &std::path::Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt as _;
-    use std::process::Command;
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::{
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
+        SHFileOperationW,
+    };
+    use windows::core::PCWSTR;
 
-    // delete_file wants single quotes; PowerShell escapes them by doubling.
-    let escaped = path.display().to_string().replace('\'', "''");
-    let script = format!(
-        "Add-Type -AssemblyName Microsoft.VisualBasic; \
-         [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('{escaped}', \
-         'OnlyErrorDialogs', 'SendToRecycleBin')"
-    );
-    let output = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|error| error.to_string())?;
-    if output.status.success() {
+    if !path.exists() {
+        return Ok(());
+    }
+    // SHFileOperationW requires an absolute path without the `\\?\` verbatim prefix.
+    let resolved = canonical(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut wide: Vec<u16> = resolved.as_os_str().encode_wide().collect();
+    wide.push(0);
+    wide.push(0);
+
+    let flags = (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0 | FOF_SILENT.0) as u16;
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: HWND::default(),
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(wide.as_ptr()),
+        pTo: PCWSTR::null(),
+        fFlags: flags,
+        fAnyOperationsAborted: Default::default(),
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: PCWSTR::null(),
+    };
+    let code = unsafe { SHFileOperationW(&mut op) };
+    if code == 0 && !op.fAnyOperationsAborted.as_bool() {
+        Ok(())
+    } else if !resolved.exists() {
         Ok(())
     } else {
-        let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        Err(if message.is_empty() {
-            t!("trash-failed-recycle-bin")
-        } else {
-            message
-        })
+        Err(format!("{} (Win32 0x{code:X})", t!("trash-failed-recycle-bin")))
     }
 }
 
@@ -684,5 +697,20 @@ mod tests {
         let path = canonical(&std::env::temp_dir()).unwrap();
         assert!(!path.to_string_lossy().starts_with(r"\\?\"), "{path:?}");
         assert!(path.is_dir());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn move_to_trash_handles_cjk_and_missing_paths() {
+        let dir = std::env::temp_dir().join("iqpi-trash-测试日常助理");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("2026-12-14_中文会话.jsonl");
+        std::fs::write(&file, "{}\n").unwrap();
+        assert!(file.exists());
+        move_to_trash(&file).expect("native Win32 trash should succeed on CJK paths");
+        assert!(!file.exists(), "file should be moved to Recycle Bin");
+        // Deleting a missing/unsaved session file is a clean no-op.
+        move_to_trash(&file).expect("missing file should return Ok(())");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
