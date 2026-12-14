@@ -1,4 +1,4 @@
-# Pi GPUI in Simplified Chinese. The source of every text is en.ftl next to this file;
+# iqpi in Simplified Chinese. The source of every text is en.ftl next to this file;
 # a text that is missing here is shown in English.
 #
 # Keep the ids and the { $names } as they are. Shortcuts are written the macOS
@@ -9,14 +9,14 @@ language-name = 简体中文
 
 ## The menu bar
 
-menu-about = 关于 Pi GPUI
+menu-about = 关于 iqpi
 menu-check-for-updates = 检查更新…
 menu-settings = 设置…
 menu-services = 服务
-menu-hide = 隐藏 Pi GPUI
+menu-hide = 隐藏 iqpi
 menu-hide-others = 隐藏其他
 menu-show-all = 全部显示
-menu-quit = 退出 Pi GPUI
+menu-quit = 退出 iqpi
 menu-file = 文件
 menu-new-session = 新建会话
 menu-close-session = 关闭会话
@@ -59,7 +59,7 @@ titlebar-left-panel = 左侧面板
 titlebar-right-panel = 右侧面板
 titlebar-downloading = 正在下载 { $version }
 titlebar-restart-to-update = 重启以更新
-titlebar-downloaded = Pi GPUI { $version } 已下载
+titlebar-downloaded = iqpi { $version } 已下载
 titlebar-dismiss = 忽略
 titlebar-minimize = 最小化
 titlebar-restore = 还原
@@ -93,7 +93,8 @@ hub-move-to-the-left = 移到左侧
 hub-move-to-the-right = 移到右侧
 hub-hide-panel = 隐藏面板
 hub-check-for-updates = 检查更新
-hub-about = 关于 Pi GPUI
+hub-about = 关于 iqpi
+hub-about-iqpi = iqpi { $version } · 基于 pi CLI 的轻量个人助理。
 hub-quit = 退出
 hub-reload-project = 重新加载这个项目的会话
 hub-remove-while-running = 正在运行：请先停止
@@ -106,7 +107,7 @@ hub-more = 更多
 # The eye button on a session of the sidebar.
 hub-show-hidden-toggle = 显示
 hub-hide-toggle = 隐藏
-hub-move-to-trash = 移到废纸篓
+hub-move-to-trash = 移到回收站
 hub-rename = 重命名
 hub-show-session = 显示会话
 hub-hide-session = 隐藏会话
@@ -119,7 +120,7 @@ hub-could-not-rename = 无法重命名会话：{ $error }
 hub-close-all-about = 关闭会停止运行，会话本身会保留。
 hub-close-all = 全部关闭
 hub-delete-question = 删除“{ $title }”？
-hub-delete-about = 会话文件会移到废纸篓，之后仍可从那里恢复。
+hub-delete-about = 会话文件会移到回收站，之后仍可从那里恢复。
 hub-delete-confirm = 删除
 hub-delete-open-elsewhere = 这个会话已在{ $holder }中打开。请先在那里关闭它。
 hub-could-not-delete = 无法删除会话：{ $error }
@@ -128,16 +129,16 @@ hub-close-all-question = pi 正在 { $count } 个会话中工作。仍要全部�
 
 ## Notices and questions of the window
 
-hub-up-to-date = Pi GPUI { $version } 已是最新版本。
-hub-update-ready = Pi GPUI { $version } 已就绪：请点按标题栏中的“重启以更新”。
+hub-up-to-date = iqpi { $version } 已是最新版本。
+hub-update-ready = iqpi { $version } 已就绪：请点按标题栏中的“重启以更新”。
 hub-update-failed = 更新失败：{ $error }
-hub-updated = 已更新到 Pi GPUI { $version }（原版本 { $previous }）。
+hub-updated = 已更新到 iqpi { $version }（原版本 { $previous }）。
 hub-restart-question = pi 仍在工作。仍要重启吗？
 hub-restart-about = 正在进行的工作会停止，会话本身已保存。
 hub-restart = 重启
 hub-reload = 重新加载
 hub-plugin-needs-session = 请先打开一个会话：插件没有地方插入文本。
-# A pi-gpui:// link that points to a folder that is gone.
+# A iqpi:// link that points to a folder that is gone.
 hub-link-no-project = 无法打开 { $url }：没有这个项目文件夹。
 # The button of the folder picker.
 hub-add = 添加
@@ -160,11 +161,11 @@ setup-chip-did-not-start = pi 未能启动
 setup-chip-update-needed = pi { $version } · 需要更新
 setup-chip-not-supported = pi { $version } · 暂不支持
 setup-install-title = 安装 pi 即可开始
-setup-install-about = Pi GPUI 是 pi 编程智能体的窗口。pi 只需安装一次，模型、扩展和会话都与终端共用。
+setup-install-about = iqpi 是 pi 编程智能体的窗口。pi 只需安装一次，模型、扩展和会话都与终端共用。
 setup-update-title = 更新 pi
 setup-update-about = 已安装 pi { $version }。本应用需要 pi { $needed } 或更高版本。
 setup-newer-title = pi { $major }.{ $minor } 比本应用新
-setup-newer-about = 这个版本的 Pi GPUI 支持 pi { $major }.x。更新版本的应用可能支持 pi { $installed }。
+setup-newer-about = 这个版本的 iqpi 支持 pi { $major }.x。更新版本的应用可能支持 pi { $installed }。
 setup-failed-title = 无法启动 pi
 setup-failed-about = 找到了 pi，但 `pi --version` 没有响应。
 setup-copy = 复制
@@ -186,7 +187,7 @@ setup-needs-node = pi 需要同一 PATH 中有 Node.js 22.19 或更高版本。
 
 ## Chat
 
-chat-message-placeholder = 给 pi 发消息…
+chat-message-placeholder = 给 iqpi 发消息…
 # The name of a pasted picture in the message field.
 attachment-image = 图片 { $number }
 chat-link-checking = 正在检查 { $session }
@@ -264,7 +265,7 @@ chat-stop = 停止
 chat-compact-context = 压缩上下文
 chat-loading-session-history = 正在加载会话历史…
 chat-ready = 就绪
-chat-empty-hint = 在下方描述任务，按 Enter 发送给 pi。
+chat-empty-hint = 在下方输入想法或任务，按 Enter 发送。
 chat-provider-error = 提供商出错
 chat-response-interrupted = 回答已中断。
 chat-hide-output = 隐藏输出
@@ -603,9 +604,9 @@ login-logout-failed = pi auth logout 失败
 
 piup-not-tested-chip = pi { $version } · 尚未测试
 piup-not-tested-tooltip = 本应用测试过的 pi 最高为 { $major }.{ $minor }.x。应该可以正常使用；请检查应用更新。
-piup-works = 可与这个版本的 Pi GPUI 配合使用。
+piup-works = 可与这个版本的 iqpi 配合使用。
 piup-not-tested = 尚未与本应用一起测试（测试到 { $major }.{ $minor }.x）。应该可以正常使用；如果出问题，请检查应用更新。
-piup-too-new = 本应用支持 pi { $major }.x。请先更新 Pi GPUI，或等待支持 pi { $latest } 的版本。
+piup-too-new = 本应用支持 pi { $major }.x。请先更新 iqpi，或等待支持 pi { $latest } 的版本。
 piup-title = pi 更新
 piup-update-pi = 更新 pi
 piup-updating-pi-to = 正在把 pi 更新到 { $latest }
@@ -655,10 +656,10 @@ update-could-not-run-curl = 无法运行 curl：{ $error }
 update-github-did-not-answer = GitHub 没有响应：{ $error }
 update-no-home = 没有主目录
 update-no-app-inside = 下载的文件中没有应用
-update-wrong-app = 下载的不是 Pi GPUI { $version }（{ $identifier } { $found }）
+update-wrong-app = 下载的不是 iqpi { $version }（{ $identifier } { $found }）
 update-cannot-write-move = 无法写入应用所在的 { $folder }（{ $error }）；请把应用移到有写入权限的文件夹
 update-app-does-not-run = 下载的应用无法运行：{ $error }
-update-wrong-version = 下载的不是 Pi GPUI { $version }（{ $found }）
+update-wrong-version = 下载的不是 iqpi { $version }（{ $found }）
 update-cannot-write = 无法写入应用所在的 { $folder }（{ $error }）
 update-could-not-replace = 无法替换应用：{ $error }
 update-could-not-install = 无法安装更新：{ $error }
@@ -667,7 +668,7 @@ update-missing-key = 下载的应用中没有 { $key }
 
 ## Deleting a session file
 
-trash-failed = 无法把文件移到废纸篓
+trash-failed = 无法把文件移到回收站
 trash-failed-recycle-bin = 无法把文件移到回收站
 trash-no-tool = 找不到回收站工具（请安装 gio、kioclient 或 trash-cli）
 

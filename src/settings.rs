@@ -21,7 +21,10 @@ const THEME_SYSTEM: &str = "system";
 const THEME_DARK: &str = "Ayu Dark";
 const THEME_LIGHT: &str = "Ayu Light";
 const DEFAULT_BUFFER_FONT: &str = "JetBrains Mono NL";
-/// Ships with macOS; used when the configured code font is missing.
+/// Used when the configured code font is missing.
+#[cfg(target_os = "windows")]
+const FALLBACK_BUFFER_FONT: &str = "Consolas";
+#[cfg(not(target_os = "windows"))]
 const FALLBACK_BUFFER_FONT: &str = "Menlo";
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// `content_max_width` when it is not set.
@@ -29,7 +32,7 @@ pub const DEFAULT_CONTENT_WIDTH: f32 = 820.;
 /// The value of `content_max_width` that removes the limit.
 pub const CONTENT_WIDTH_FULL: &str = "full";
 
-const DEFAULT_FILE: &str = r#"// Pi GPUI settings.
+const DEFAULT_FILE: &str = r#"// iqpi settings.
 //
 // This file is the source of truth: the app applies changes as soon as it is
 // saved, and the Settings page (⌘, or Ctrl+,) writes here too.
@@ -248,7 +251,7 @@ impl UserThemes {
         self.stamp = stamp;
         (self.themes, self.errors) = user_theme::load_dir(&self.directory);
         for error in &self.errors {
-            eprintln!("pi-gpui: theme not loaded: {error}");
+            eprintln!("iqpi: theme not loaded: {error}");
         }
         true
     }
@@ -314,7 +317,7 @@ fn load_bundled_fonts(cx: &mut App) {
         ),
     ];
     if let Err(error) = cx.text_system().add_fonts(fonts) {
-        eprintln!("pi-gpui: could not load the bundled fonts: {error}");
+        eprintln!("iqpi: could not load the bundled fonts: {error}");
     }
 }
 
@@ -327,7 +330,7 @@ pub fn init(cx: &mut App) {
             let _ = std::fs::create_dir_all(parent);
         }
         if let Err(error) = std::fs::write(&path, DEFAULT_FILE) {
-            eprintln!("pi-gpui: could not create {}: {error}", path.display());
+            eprintln!("iqpi: could not create {}: {error}", path.display());
         }
     }
     cx.set_global(Settings::default());
@@ -398,7 +401,7 @@ fn reload_if_changed(cx: &mut App) {
                 .any(|name| *name == settings.buffer_font_family.as_ref());
             if !installed {
                 eprintln!(
-                    "pi-gpui: code font \"{}\" is not installed; using {FALLBACK_BUFFER_FONT}",
+                    "iqpi: code font \"{}\" is not installed; using {FALLBACK_BUFFER_FONT}",
                     settings.buffer_font_family
                 );
                 settings.buffer_font_family = FALLBACK_BUFFER_FONT.into();
@@ -425,7 +428,7 @@ fn reload_if_changed(cx: &mut App) {
             }
         }
         Err(error) => {
-            eprintln!("pi-gpui: {}: {error}", path.display());
+            eprintln!("iqpi: {}: {error}", path.display());
             file.error = Some(error);
         }
     }

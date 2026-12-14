@@ -1,4 +1,4 @@
-# Pi GPUI in Ukrainian. The source of every text is en.ftl next to this file;
+# iqpi in Ukrainian. The source of every text is en.ftl next to this file;
 # a text that is missing here is shown in English.
 #
 # Keep the ids and the { $names } as they are. Shortcuts are written the macOS
@@ -9,14 +9,14 @@ language-name = Українська
 
 ## The menu bar
 
-menu-about = Про Pi GPUI
+menu-about = Про iqpi
 menu-check-for-updates = Перевірити оновлення…
 menu-settings = Налаштування…
 menu-services = Служби
-menu-hide = Приховати Pi GPUI
+menu-hide = Приховати iqpi
 menu-hide-others = Приховати інші
 menu-show-all = Показати всі
-menu-quit = Завершити Pi GPUI
+menu-quit = Завершити iqpi
 menu-file = Файл
 menu-new-session = Нова сесія
 menu-close-session = Закрити сесію
@@ -59,7 +59,7 @@ titlebar-left-panel = Ліва панель
 titlebar-right-panel = Права панель
 titlebar-downloading = Завантаження { $version }
 titlebar-restart-to-update = Перезапустити й оновити
-titlebar-downloaded = Версію Pi GPUI { $version } завантажено
+titlebar-downloaded = Версію iqpi { $version } завантажено
 titlebar-dismiss = Сховати
 titlebar-minimize = Згорнути
 titlebar-restore = Відновити
@@ -93,7 +93,8 @@ hub-move-to-the-left = Перемістити ліворуч
 hub-move-to-the-right = Перемістити праворуч
 hub-hide-panel = Сховати панель
 hub-check-for-updates = Перевірити оновлення
-hub-about = Про Pi GPUI
+hub-about = Про iqpi
+hub-about-iqpi = iqpi { $version } · легкий інтерфейс на базі pi CLI.
 hub-quit = Вийти
 hub-reload-project = Перезавантажити сесії цього проєкту
 hub-remove-while-running = Триває робота: спершу зупиніть її
@@ -135,16 +136,16 @@ hub-close-all-question = { $count ->
 
 ## Notices and questions of the window
 
-hub-up-to-date = Pi GPUI { $version }: це остання версія.
-hub-update-ready = Версія Pi GPUI { $version } готова: натисніть «Перезапустити й оновити» в заголовку вікна.
+hub-up-to-date = iqpi { $version }: це остання версія.
+hub-update-ready = Версія iqpi { $version } готова: натисніть «Перезапустити й оновити» в заголовку вікна.
 hub-update-failed = Не вдалося оновити: { $error }
-hub-updated = Застосунок оновлено до Pi GPUI { $version } (з { $previous }).
+hub-updated = Застосунок оновлено до iqpi { $version } (з { $previous }).
 hub-restart-question = pi ще працює. Усе одно перезапустити?
 hub-restart-about = Робота зупиниться, самі сесії збережуться.
 hub-restart = Перезапустити
 hub-reload = Перезавантажити
 hub-plugin-needs-session = Спершу відкрийте сесію: плагіну нікуди вставити текст.
-# A pi-gpui:// link that points to a folder that is gone.
+# A iqpi:// link that points to a folder that is gone.
 hub-link-no-project = Не вдалося відкрити { $url }: такої теки проєкту немає.
 # The button of the folder picker.
 hub-add = Додати
@@ -174,11 +175,11 @@ setup-chip-did-not-start = pi не запустився
 setup-chip-update-needed = pi { $version } · потрібне оновлення
 setup-chip-not-supported = pi { $version } · поки не підтримується
 setup-install-title = Встановіть pi, щоб почати
-setup-install-about = Pi GPUI це вікно для кодинг-агента pi. Встановіть pi один раз: моделі, розширення й сесії спільні з терміналом.
+setup-install-about = iqpi це вікно для кодинг-агента pi. Встановіть pi один раз: моделі, розширення й сесії спільні з терміналом.
 setup-update-title = Оновіть pi
 setup-update-about = Встановлено pi { $version }. Застосунку потрібен pi { $needed } або новіший.
 setup-newer-title = pi { $major }.{ $minor } новіший за цей застосунок
-setup-newer-about = Ця версія Pi GPUI підтримує pi { $major }.x. Новіша версія застосунку може підтримувати pi { $installed }.
+setup-newer-about = Ця версія iqpi підтримує pi { $major }.x. Новіша версія застосунку може підтримувати pi { $installed }.
 setup-failed-title = Не вдалося запустити pi
 setup-failed-about = pi знайдено, але `pi --version` не відповів.
 setup-copy = Скопіювати
@@ -652,9 +653,9 @@ login-logout-failed = pi auth logout завершився з помилкою
 
 piup-not-tested-chip = pi { $version } · ще не перевірено
 piup-not-tested-tooltip = Застосунок перевірено з pi до { $major }.{ $minor }.x. Має працювати; перевірте оновлення застосунку.
-piup-works = Працює з цією версією Pi GPUI.
+piup-works = Працює з цією версією iqpi.
 piup-not-tested = Із цим застосунком ще не перевірено (перевірено до { $major }.{ $minor }.x). Має працювати; якщо щось зламається, перевірте оновлення застосунку.
-piup-too-new = Застосунок підтримує pi { $major }.x. Спершу оновіть Pi GPUI або дочекайтеся версії з підтримкою pi { $latest }.
+piup-too-new = Застосунок підтримує pi { $major }.x. Спершу оновіть iqpi або дочекайтеся версії з підтримкою pi { $latest }.
 piup-title = оновлення pi
 piup-update-pi = Оновити pi
 piup-updating-pi-to = Оновлення pi до { $latest }
@@ -711,10 +712,10 @@ update-could-not-run-curl = не вдалося запустити curl: { $erro
 update-github-did-not-answer = GitHub не відповів: { $error }
 update-no-home = немає домашньої теки
 update-no-app-inside = у завантаженому архіві немає застосунку
-update-wrong-app = завантажено не Pi GPUI { $version } ({ $identifier } { $found })
+update-wrong-app = завантажено не iqpi { $version } ({ $identifier } { $found })
 update-cannot-write-move = не вдалося записати поруч із застосунком у { $folder } ({ $error }); перенесіть застосунок у теку, куди можна писати
 update-app-does-not-run = завантажений застосунок не запускається: { $error }
-update-wrong-version = завантажено не Pi GPUI { $version } ({ $found })
+update-wrong-version = завантажено не iqpi { $version } ({ $found })
 update-cannot-write = не вдалося записати поруч із застосунком у { $folder } ({ $error })
 update-could-not-replace = не вдалося замінити застосунок: { $error }
 update-could-not-install = не вдалося встановити оновлення: { $error }

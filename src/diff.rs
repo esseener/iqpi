@@ -164,7 +164,7 @@ impl DiffPanel {
                     Ok(Some(changes)) => State::Loaded(changes),
                     Ok(None) => State::NotARepository,
                     Err(error) => {
-                        eprintln!("pi-gpui: git diff failed: {error}");
+                        eprintln!("iqpi: git diff failed: {error}");
                         State::Failed(error)
                     }
                 };

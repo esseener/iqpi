@@ -1,4 +1,4 @@
-# Pi GPUI in English. This is the source catalog: every other language is a
+# iqpi in English. This is the source catalog: every other language is a
 # file like this one with the same ids, and a text that a language does not
 # have is shown from here.
 #
@@ -20,14 +20,14 @@ language-name = English
 
 ## The menu bar
 
-menu-about = About Pi GPUI
+menu-about = About iqpi
 menu-check-for-updates = Check for Updates…
 menu-settings = Settings…
 menu-services = Services
-menu-hide = Hide Pi GPUI
+menu-hide = Hide iqpi
 menu-hide-others = Hide Others
 menu-show-all = Show All
-menu-quit = Quit Pi GPUI
+menu-quit = Quit iqpi
 menu-file = File
 menu-new-session = New Session
 menu-close-session = Close Session
@@ -70,7 +70,7 @@ titlebar-left-panel = Left panel
 titlebar-right-panel = Right panel
 titlebar-downloading = Downloading { $version }
 titlebar-restart-to-update = Restart to update
-titlebar-downloaded = Pi GPUI { $version } is downloaded
+titlebar-downloaded = iqpi { $version } is downloaded
 titlebar-dismiss = Dismiss
 titlebar-minimize = Minimize
 titlebar-restore = Restore
@@ -104,7 +104,8 @@ hub-move-to-the-left = Move to the left
 hub-move-to-the-right = Move to the right
 hub-hide-panel = Hide panel
 hub-check-for-updates = Check for Updates
-hub-about = About Pi GPUI
+hub-about = About iqpi
+hub-about-iqpi = iqpi { $version } · lightweight desktop shell powered by pi CLI.
 hub-quit = Quit
 hub-reload-project = Reload the sessions of this project
 hub-remove-while-running = Work is running: stop it first
@@ -145,16 +146,16 @@ hub-close-all-question = { $count ->
 
 ## Notices and questions of the window
 
-hub-up-to-date = Pi GPUI { $version } is up to date.
-hub-update-ready = Pi GPUI { $version } is ready: use "Restart to update" in the title bar.
+hub-up-to-date = iqpi { $version } is up to date.
+hub-update-ready = iqpi { $version } is ready: use "Restart to update" in the title bar.
 hub-update-failed = Update failed: { $error }
-hub-updated = Updated to Pi GPUI { $version } (from { $previous }).
+hub-updated = Updated to iqpi { $version } (from { $previous }).
 hub-restart-question = pi is still working. Restart anyway?
 hub-restart-about = Running work stops; the sessions themselves are saved.
 hub-restart = Restart
 hub-reload = Reload
 hub-plugin-needs-session = Open a session first: the plugin has nowhere to insert text.
-# A pi-gpui:// link that points to a folder that is gone.
+# A iqpi:// link that points to a folder that is gone.
 hub-link-no-project = Cannot open { $url }: no such project folder.
 # The button of the folder picker.
 hub-add = Add
@@ -183,11 +184,11 @@ setup-chip-did-not-start = pi did not start
 setup-chip-update-needed = pi { $version } · update needed
 setup-chip-not-supported = pi { $version } · not supported yet
 setup-install-title = Install pi to get started
-setup-install-about = Pi GPUI is a window for the pi coding agent. Install pi once; your models, extensions and sessions are shared with the terminal.
+setup-install-about = iqpi is a window for the pi coding agent. Install pi once; your models, extensions and sessions are shared with the terminal.
 setup-update-title = Update pi
 setup-update-about = pi { $version } is installed. This app needs pi { $needed } or newer.
 setup-newer-title = pi { $major }.{ $minor } is newer than this app
-setup-newer-about = This version of Pi GPUI supports pi { $major }.x. A newer app version may support pi { $installed }.
+setup-newer-about = This version of iqpi supports pi { $major }.x. A newer app version may support pi { $installed }.
 setup-failed-title = Could not start pi
 setup-failed-about = pi was found, but `pi --version` did not answer.
 setup-copy = Copy
@@ -652,9 +653,9 @@ login-logout-failed = pi auth logout failed
 
 piup-not-tested-chip = pi { $version } · not tested yet
 piup-not-tested-tooltip = This app was tested with pi up to { $major }.{ $minor }.x. It should work; check for app updates.
-piup-works = Works with this version of Pi GPUI.
+piup-works = Works with this version of iqpi.
 piup-not-tested = Not tested with this app yet (tested up to { $major }.{ $minor }.x). It should work; if something breaks, check for app updates.
-piup-too-new = This app supports pi { $major }.x. Update Pi GPUI first, or wait for a version that supports pi { $latest }.
+piup-too-new = This app supports pi { $major }.x. Update iqpi first, or wait for a version that supports pi { $latest }.
 piup-title = pi update
 piup-update-pi = Update pi
 piup-updating-pi-to = Updating pi to { $latest }
@@ -710,10 +711,10 @@ update-could-not-run-curl = could not run curl: { $error }
 update-github-did-not-answer = GitHub did not answer: { $error }
 update-no-home = no home directory
 update-no-app-inside = the download has no app inside
-update-wrong-app = the download is not Pi GPUI { $version } ({ $identifier } { $found })
+update-wrong-app = the download is not iqpi { $version } ({ $identifier } { $found })
 update-cannot-write-move = could not write next to the app in { $folder } ({ $error }); move the app to a folder you can write to
 update-app-does-not-run = the download has no working app: { $error }
-update-wrong-version = the download is not Pi GPUI { $version } ({ $found })
+update-wrong-version = the download is not iqpi { $version } ({ $found })
 update-cannot-write = could not write next to the app in { $folder } ({ $error })
 update-could-not-replace = could not replace the app: { $error }
 update-could-not-install = could not install the update: { $error }

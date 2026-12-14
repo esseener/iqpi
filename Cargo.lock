@@ -2742,6 +2742,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "469fb0b9cefa57e3ef31275ee7cacb78f2fdca44e4765491884a2b119d4eb130"
 
 [[package]]
+name = "iqpi"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "block",
+ "fluent-bundle",
+ "futures",
+ "gpui",
+ "image",
+ "libc",
+ "objc",
+ "pulldown-cmark",
+ "raw-window-handle",
+ "regex",
+ "serde_json",
+ "syntect",
+ "sys-locale",
+ "two-face",
+ "unic-langid",
+ "unicode-segmentation",
+ "windows 0.61.3",
+ "winresource",
+]
+
+[[package]]
 name = "is-docker"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3623,31 +3648,6 @@ name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
-
-[[package]]
-name = "pi-gpui"
-version = "0.2.26"
-dependencies = [
- "base64 0.23.1",
- "block",
- "fluent-bundle",
- "futures",
- "gpui",
- "image",
- "libc",
- "objc",
- "pulldown-cmark",
- "raw-window-handle",
- "regex",
- "serde_json",
- "syntect",
- "sys-locale",
- "two-face",
- "unic-langid",
- "unicode-segmentation",
- "windows 0.61.3",
- "winresource",
-]
 
 [[package]]
 name = "pico-args"

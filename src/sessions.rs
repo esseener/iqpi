@@ -346,37 +346,66 @@ pub fn home_directory() -> Option<PathBuf> {
     std::env::var_os(variable).map(PathBuf::from)
 }
 
-/// The app's own files (settings, projects, plugins): `~/Library/Application
-/// Support/pi-gpui` on macOS, `$XDG_CONFIG_HOME/pi-gpui` (`~/.config/pi-gpui`)
+/// Portable data folder next to the executable when present (`<exe_dir>/data`),
+/// or overridden via `IQPI_DATA_DIR`.
+fn custom_data_directory() -> Option<PathBuf> {
+    #[cfg(not(test))]
+    {
+        if let Some(dir) = std::env::var_os("IQPI_DATA_DIR")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+        {
+            return Some(dir);
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent().map(|parent| parent.join("data"))
+            && dir.is_dir()
+        {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+/// The app's own files (settings, projects, plugins): `<exe_dir>/data` when
+/// present, otherwise `~/Library/Application Support/iqpi` on macOS,
+/// `%APPDATA%\iqpi` on Windows, `$XDG_CONFIG_HOME/iqpi` (`~/.config/iqpi`)
 /// elsewhere.
 pub fn app_data_directory() -> Option<PathBuf> {
+    if let Some(dir) = custom_data_directory() {
+        return Some(dir);
+    }
     if cfg!(target_os = "macos") {
-        return Some(home_directory()?.join("Library/Application Support/pi-gpui"));
+        return Some(home_directory()?.join("Library/Application Support/iqpi"));
     }
     if cfg!(target_os = "windows") {
         return std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
-            .map(|path| path.join("pi-gpui"))
-            .or_else(|| Some(home_directory()?.join("AppData/Roaming/pi-gpui")));
+            .map(|path| path.join("iqpi"))
+            .or_else(|| Some(home_directory()?.join("AppData/Roaming/iqpi")));
     }
-    Some(xdg_directory("XDG_CONFIG_HOME", ".config")?.join("pi-gpui"))
+    Some(xdg_directory("XDG_CONFIG_HOME", ".config")?.join("iqpi"))
 }
 
-/// Downloads that can be thrown away: `~/Library/Caches/pi-gpui` on macOS,
-/// `$XDG_CACHE_HOME/pi-gpui` (`~/.cache/pi-gpui`) elsewhere.
+/// Downloads and cache that can be thrown away: `<custom_data_dir>/cache`
+/// when portable, otherwise `~/Library/Caches/iqpi` on macOS,
+/// `%LOCALAPPDATA%\iqpi\cache` on Windows, `$XDG_CACHE_HOME/iqpi` elsewhere.
 pub fn app_cache_directory() -> Option<PathBuf> {
+    if let Some(dir) = custom_data_directory() {
+        return Some(dir.join("cache"));
+    }
     if cfg!(target_os = "macos") {
-        return Some(home_directory()?.join("Library/Caches/pi-gpui"));
+        return Some(home_directory()?.join("Library/Caches/iqpi"));
     }
     if cfg!(target_os = "windows") {
         return std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
-            .map(|path| path.join("pi-gpui/cache"))
-            .or_else(|| Some(home_directory()?.join("AppData/Local/pi-gpui/cache")));
+            .map(|path| path.join("iqpi/cache"))
+            .or_else(|| Some(home_directory()?.join("AppData/Local/iqpi/cache")));
     }
-    Some(xdg_directory("XDG_CACHE_HOME", ".cache")?.join("pi-gpui"))
+    Some(xdg_directory("XDG_CACHE_HOME", ".cache")?.join("iqpi"))
 }
 
 /// An XDG base directory; relative values are ignored, as the spec says.

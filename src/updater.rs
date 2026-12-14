@@ -13,7 +13,6 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
 
 use futures::channel::oneshot;
 use gpui::{App, AppContext as _, Context, Entity, Global, Task};
@@ -23,8 +22,6 @@ use crate::pi::Version;
 
 pub const REPOSITORY: &str = "bytesbay/pi-gpui";
 const BUNDLE_ID: &str = "dev.pi-gpui.app";
-const FIRST_CHECK_DELAY: Duration = Duration::from_secs(15);
-const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum UpdateStatus {
@@ -61,9 +58,9 @@ impl Global for GlobalUpdater {}
 
 impl AutoUpdater {
     pub fn init(cx: &mut App) {
-        let updater = cx.new(|cx| {
+        let updater = cx.new(|_cx| {
             let bundle = running_bundle();
-            let mut this = Self {
+            let this = Self {
                 status: UpdateStatus::Idle,
                 current: pretend_version().unwrap_or_else(Version::app),
                 pi: None,
@@ -75,21 +72,8 @@ impl AutoUpdater {
                 _poll: Task::ready(()),
                 _check: Task::ready(()),
             };
-            if this.bundle.is_some() {
-                this._poll = cx.spawn(async move |this: gpui::WeakEntity<Self>, cx| {
-                    let mut delay = FIRST_CHECK_DELAY;
-                    loop {
-                        cx.background_executor().timer(delay).await;
-                        if this
-                            .update(cx, |this: &mut Self, cx| this.check(false, cx))
-                            .is_err()
-                        {
-                            return;
-                        }
-                        delay = CHECK_INTERVAL;
-                    }
-                });
-            }
+            // iqpi is a standalone customized build: never auto-replace it with
+            // upstream pi-gpui releases in the background.
             this
         });
         cx.set_global(GlobalUpdater(updater));
@@ -140,6 +124,13 @@ impl AutoUpdater {
     }
 
     pub fn check(&mut self, manual: bool, cx: &mut Context<Self>) {
+        // Standalone custom build: report current version directly instead of
+        // fetching or overwriting with upstream pi-gpui releases.
+        if manual {
+            self.report(UpdateStatus::UpToDate, cx);
+        }
+        return;
+        #[allow(unreachable_code)]
         if matches!(
             self.status,
             UpdateStatus::Checking | UpdateStatus::Downloading(_)
@@ -204,7 +195,7 @@ impl AutoUpdater {
 
     fn finish(&mut self, status: UpdateStatus, cx: &mut Context<Self>) {
         if let UpdateStatus::Failed(error) = &status {
-            eprintln!("pi-gpui: update check failed: {error}");
+            eprintln!("iqpi: update check failed: {error}");
         }
         if std::mem::take(&mut self.manual) {
             self.report(status.clone(), cx);
@@ -420,7 +411,7 @@ fn latest_release(current: Version, pi: Option<Version>) -> Result<Option<Releas
         {
             Ok(compat) => compat,
             Err(error) => {
-                eprintln!("pi-gpui: skipping {} ({error})", release.version);
+                eprintln!("iqpi: skipping {} ({error})", release.version);
                 continue;
             }
         };

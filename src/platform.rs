@@ -50,11 +50,43 @@ pub fn start_window_drag(window: &Window) {
     window.start_window_move();
 }
 
-/// Windows: nothing to start. The title bar is a drag area for gpui's hit
-/// test (`WindowControlArea::Drag`), so the system moves the window itself,
-/// as it does for a native title bar.
+/// Windows: release GPUI's client capture and ask Windows to begin a native
+/// non-client caption drag. This handles drags that start before GPUI's cached
+/// hit-test updates WM_NCHITTEST to HTCAPTION.
 #[cfg(target_os = "windows")]
-pub fn start_window_drag(_window: &Window) {}
+pub fn start_window_drag(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, HTCAPTION, PostMessageW, WM_NCLBUTTONDOWN,
+    };
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(win32.hwnd.get() as *mut std::ffi::c_void);
+    // SAFETY: `hwnd` is this window's live Win32 handle on the main thread.
+    // Releasing capture and posting WM_NCLBUTTONDOWN(HTCAPTION) lets Windows
+    // run its native move/snap loop after the current event handler returns.
+    unsafe {
+        let _ = ReleaseCapture();
+        let mut cursor = POINT::default();
+        let _ = GetCursorPos(&mut cursor);
+        let lparam = LPARAM(
+            ((cursor.y as i16 as u16 as isize) << 16) | (cursor.x as i16 as u16 as isize),
+        );
+        let _ = PostMessageW(
+            Some(hwnd),
+            WM_NCLBUTTONDOWN,
+            WPARAM(HTCAPTION as usize),
+            lparam,
+        );
+    }
+}
 
 /// Tells macOS whether the app looks dark or light, so system-drawn parts
 /// (traffic lights, menus, scroll bars, permission sheets) and other apps
@@ -232,7 +264,7 @@ pub fn reveal_in_file_manager(path: &std::path::Path) {
         }
     };
     if let Err(error) = result {
-        eprintln!("pi-gpui: could not reveal {}: {error}", path.display());
+        eprintln!("iqpi: could not reveal {}: {error}", path.display());
     }
 }
 
@@ -271,7 +303,7 @@ pub fn open_in_editor(path: &std::path::Path) {
         }
     };
     if let Err(error) = result {
-        eprintln!("pi-gpui: could not open {}: {error}", path.display());
+        eprintln!("iqpi: could not open {}: {error}", path.display());
     }
 }
 

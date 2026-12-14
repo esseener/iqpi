@@ -56,7 +56,7 @@ mod unix {
         let listener = match UnixListener::bind(&path) {
             Ok(listener) => listener,
             Err(error) => {
-                eprintln!("pi-gpui: cannot listen on {}: {error}", path.display());
+                eprintln!("iqpi: cannot listen on {}: {error}", path.display());
                 return;
             }
         };
@@ -80,9 +80,9 @@ mod unix {
         // Development builds keep to themselves, so `cargo run` works while the
         // installed app is open.
         Some(runtime.join(if cfg!(debug_assertions) {
-            "pi-gpui-dev.sock"
+            "iqpi-dev.sock"
         } else {
-            "pi-gpui.sock"
+            "iqpi.sock"
         }))
     }
 }
@@ -154,7 +154,7 @@ mod windows_impl {
                 };
                 if handle.is_invalid() {
                     let error = std::io::Error::last_os_error();
-                    eprintln!("pi-gpui: cannot listen on a named pipe: {error}");
+                    eprintln!("iqpi: cannot listen on a named pipe: {error}");
                     return;
                 }
                 // SAFETY: a client may have connected between creating the pipe
@@ -175,7 +175,7 @@ mod windows_impl {
         });
     }
 
-    /// `\\.\pipe\pi-gpui-<user>[-dev]`, the Windows socket in the user's
+    /// `\\.\pipe\iqpi-<user>[-dev]`, the Windows socket in the user's
     /// session. The default security descriptor keeps other users out.
     fn pipe_path() -> Option<Vec<u16>> {
         let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".to_string());
@@ -190,9 +190,9 @@ mod windows_impl {
             })
             .collect();
         let name = if cfg!(debug_assertions) {
-            format!("pi-gpui-{user}-dev")
+            format!("iqpi-{user}-dev")
         } else {
-            format!("pi-gpui-{user}")
+            format!("iqpi-{user}")
         };
         Some(format!(r"\\.\pipe\{name}").encode_utf16().collect())
     }

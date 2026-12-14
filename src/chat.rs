@@ -1046,7 +1046,7 @@ impl ChatView {
         match spawned {
             Ok((process, receiver)) => {
                 eprintln!(
-                    "pi-gpui: started pi in {} ({})",
+                    "iqpi: started pi in {} ({})",
                     self.workspace.display(),
                     self.session_file.as_deref().map_or_else(
                         || "new session".to_string(),
@@ -1076,7 +1076,7 @@ impl ChatView {
                     program = self.installation.executable.display(),
                     error = error
                 );
-                eprintln!("pi-gpui: {message}");
+                eprintln!("iqpi: {message}");
                 self.connection = Connection::Failed(message);
             }
         }
@@ -1525,7 +1525,7 @@ impl ChatView {
             }
             "set_model" => {
                 if let Some(model) = ModelInfo::from_value(data) {
-                    eprintln!("pi-gpui: switched model to {}/{}", model.provider, model.id);
+                    eprintln!("iqpi: switched model to {}/{}", model.provider, model.id);
                     self.model = Some(model);
                 }
                 // The new model may support other thinking levels.
@@ -2637,7 +2637,7 @@ impl ChatView {
 
     fn push_notice(&mut self, tone: Tone, text: String) {
         if tone != Tone::Info {
-            eprintln!("pi-gpui: {text}");
+            eprintln!("iqpi: {text}");
         }
         if !text.trim().is_empty() {
             self.rows.push(Row::Notice { tone, text });

@@ -264,7 +264,7 @@ impl FilesPanel {
                         this.children.insert(directory, entries);
                     }
                     Err(error) => {
-                        eprintln!("pi-gpui: could not read {}: {error}", directory.display());
+                        eprintln!("iqpi: could not read {}: {error}", directory.display());
                         this.expanded.remove(&directory);
                     }
                 }

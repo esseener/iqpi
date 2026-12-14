@@ -11,7 +11,9 @@ pub struct OpenRequest {
 }
 
 pub fn parse(url: &str) -> Option<OpenRequest> {
-    let rest = url.strip_prefix("pi-gpui://open")?;
+    let rest = url
+        .strip_prefix("iqpi://open")
+        .or_else(|| url.strip_prefix("pi-gpui://open"))?;
     let query = rest.trim_start_matches('/').strip_prefix('?').unwrap_or("");
     let mut workspace = None;
     let mut session = None;
@@ -33,11 +35,11 @@ pub fn parse(url: &str) -> Option<OpenRequest> {
     })
 }
 
-/// `pi-gpui://open?workspace=<dir>` for a project folder.
-/// Linux only: a second launch hands its folder to the running app.
+/// `iqpi://open?workspace=<dir>` for a project folder.
+/// Linux/Windows: a second launch hands its folder to the running app.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn workspace_link(workspace: &std::path::Path) -> String {
-    let mut link = String::from("pi-gpui://open?workspace=");
+    let mut link = String::from("iqpi://open?workspace=");
     for &byte in path_bytes(workspace).iter() {
         if byte.is_ascii_alphanumeric() || b"/-._~:".contains(&byte) {
             link.push(byte as char);

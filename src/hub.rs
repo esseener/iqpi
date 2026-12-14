@@ -825,7 +825,7 @@ impl HubView {
                     match result {
                         Ok(installation) => {
                             eprintln!(
-                                "pi-gpui: reloading open sessions with pi {}",
+                                "iqpi: reloading open sessions with pi {}",
                                 installation.version
                             );
                             this.set_installation(
@@ -847,7 +847,7 @@ impl HubView {
                             this.check_pi_updates(&key, cx);
                         }
                         Err(error) => {
-                            eprintln!("pi-gpui: {error}");
+                            eprintln!("iqpi: {error}");
                             this.set_installation(&key, InstallationState::Failed(error), cx);
                         }
                     }
@@ -1102,7 +1102,7 @@ impl HubView {
                     match result {
                         Ok(installation) => {
                             eprintln!(
-                                "pi-gpui: using pi {} from {}{}",
+                                "iqpi: using pi {} from {}{}",
                                 installation.version,
                                 installation.executable.display(),
                                 key.as_ref()
@@ -1131,7 +1131,7 @@ impl HubView {
                             }
                         }
                         Err(error) => {
-                            eprintln!("pi-gpui: {error}");
+                            eprintln!("iqpi: {error}");
                             this.set_installation(&key, InstallationState::Failed(error), cx);
                         }
                     }
@@ -2009,7 +2009,7 @@ impl HubView {
         let write = cx.background_spawn(async move { write_atomically(&state_path, &state) });
         self._save_task = cx.spawn(async move |this, cx| {
             if let Err(error) = write.await {
-                eprintln!("pi-gpui: saving workspaces failed: {error}");
+                eprintln!("iqpi: saving workspaces failed: {error}");
                 this.update(cx, |this, cx| {
                     this.notice =
                         Some((t!("hub-projects-not-saved", error = error), Color::Warning));
@@ -2642,7 +2642,10 @@ impl HubView {
         let about = item("app-menu-about", t!("hub-about"), None).on_click(cx.listener(
             |this, _, _, cx| {
                 this.app_menu = None;
-                cx.open_url("https://github.com/bytesbay/pi-gpui");
+                this.notice = Some((
+                    t!("hub-about-iqpi", version = env!("CARGO_PKG_VERSION")),
+                    Color::Default,
+                ));
                 cx.notify();
             },
         ));
@@ -5183,7 +5186,7 @@ impl HubView {
                 (breadcrumb, Some(status))
             }
             None => (
-                Label::new("Pi GPUI")
+                Label::new("iqpi")
                     .size(LabelSize::Small)
                     .color(Color::Placeholder)
                     .into_any_element(),
@@ -5247,6 +5250,7 @@ impl HubView {
         let corners = crate::window_frame::content_corners(window);
         h_flex()
             .id("title-bar")
+            .relative()
             .flex_none()
             .w_full()
             .h(px(TITLE_BAR_HEIGHT))
@@ -5290,7 +5294,7 @@ impl HubView {
                     }
                 }
             })
-            .when(!cfg!(target_os = "macos"), |this| {
+            .when(!cfg!(any(target_os = "macos", target_os = "windows")), |this| {
                 this.on_mouse_down(MouseButton::Right, |event, window, _| {
                     window.show_window_menu(event.position)
                 })
@@ -5364,6 +5368,24 @@ impl HubView {
                         )
                     })
                     .children(render_window_controls(window, cx)),
+            )
+            // Keep the top few pixels clear of WindowControlArea::Drag so GPUI's
+            // Windows hit-test falls through to HTTOP for top-edge resizing,
+            // while leaving the right-hand caption buttons unobstructed.
+            .when(
+                cfg!(target_os = "windows") && !window.is_maximized() && !window.is_fullscreen(),
+                |this| {
+                    this.child(
+                        div()
+                            .id("window-top-resize")
+                            .occlude()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right(px(124.))
+                            .h(px(4.)),
+                    )
+                },
             )
     }
 
@@ -5566,7 +5588,6 @@ impl Render for HubView {
 
         let content = v_flex()
             .key_context(KEY_CONTEXT)
-            .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::prompt_add_workspace))
             .on_action(cx.listener(Self::new_chat))
             .on_action(cx.listener(Self::close_active_chat))
@@ -5639,6 +5660,7 @@ impl Render for HubView {
                     .flex()
                     .flex_1()
                     .min_h(px(0.))
+                    .track_focus(&self.focus_handle)
                     .children(self.render_dock(DockSide::Left, corners, cx))
                     .child(
                         v_flex()
@@ -5806,7 +5828,7 @@ fn load_state(path: &Path) -> Vec<(PathBuf, bool)> {
     let state: Value = match serde_json::from_slice(&bytes) {
         Ok(state) => state,
         Err(error) => {
-            eprintln!("pi-gpui: ignoring unreadable {}: {error}", path.display());
+            eprintln!("iqpi: ignoring unreadable {}: {error}", path.display());
             return Vec::new();
         }
     };

@@ -504,7 +504,7 @@ impl Element for SelectableText {
                 window,
                 cx,
             ) {
-                eprintln!("pi-gpui: failed to paint text: {error}");
+                eprintln!("iqpi: failed to paint text: {error}");
             }
         }
 
@@ -626,7 +626,7 @@ pub fn open_link(link: &str, base: Option<&Path>, cx: &App) {
     }
     match resolve_file_link(link, base) {
         Some(path) => cx.open_with_system(&path),
-        None => eprintln!("pi-gpui: link target not found: {link}"),
+        None => eprintln!("iqpi: link target not found: {link}"),
     }
 }
 

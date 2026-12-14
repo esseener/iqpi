@@ -85,7 +85,7 @@ pub const MIN_PI: Version = Version {
 /// major still run, with a note that they are untested.
 pub const TESTED_PI: Version = Version {
     major: 1,
-    minor: 5,
+    minor: 10,
     patch: 0,
 };
 
@@ -127,13 +127,38 @@ pub struct Launch {
     pub args: Vec<String>,
 }
 
+/// Isolated `<exe_dir>/agent` directory for iqpi when present next to the
+/// executable (ignored in unit tests so environment tests stay deterministic).
+fn bundled_agent_directory() -> Option<PathBuf> {
+    #[cfg(not(test))]
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent().map(|parent| parent.join("agent"))
+        && dir.is_dir()
+    {
+        return Some(dir);
+    }
+    None
+}
+
 impl Launch {
+    /// Returns `<exe_dir>/agent` when this launch uses iqpi's isolated
+    /// default agent directory instead of an explicit `agent_dir` or
+    /// `PI_CODING_AGENT_DIR`.
+    pub fn isolated_agent_directory(&self) -> Option<PathBuf> {
+        if self.agent_dir.is_some() || self.variable("PI_CODING_AGENT_DIR").is_some() {
+            return None;
+        }
+        bundled_agent_directory()
+    }
+
     /// The agent directory pi uses with this launch: the setup's, else the
-    /// one the environment names, else `~/.pi/agent`.
+    /// one the environment names, else `<exe_dir>/agent` when present, else
+    /// `~/.pi/agent`.
     pub fn agent_directory(&self) -> Option<PathBuf> {
         self.agent_dir
             .clone()
             .or_else(|| self.variable("PI_CODING_AGENT_DIR").map(PathBuf::from))
+            .or_else(bundled_agent_directory)
             .or_else(|| crate::sessions::home_directory().map(|home| home.join(".pi/agent")))
     }
 
@@ -178,6 +203,8 @@ impl Installation {
         )];
         // The variable, not `--agent-dir`: every supported pi reads it.
         if let Some(agent_dir) = &self.launch.agent_dir {
+            environment.push(("PI_CODING_AGENT_DIR".to_string(), agent_dir.into()));
+        } else if let Some(agent_dir) = self.launch.isolated_agent_directory() {
             environment.push(("PI_CODING_AGENT_DIR".to_string(), agent_dir.into()));
         }
         environment.extend(
@@ -571,6 +598,21 @@ pub fn spawn_pi(
 ) -> std::io::Result<(JsonlProcess, mpsc::Receiver<JsonlMessage>)> {
     let mut command = installation.command();
     command.args(["--mode", "rpc"]);
+    if let Some(agent_dir) = installation.launch.isolated_agent_directory()
+        && !installation
+            .launch
+            .args
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "--no-skills" | "-ns" | "--skill"))
+    {
+        // Keep iqpi isolated from ~/.agents/skills and ~/.pi/agent/skills;
+        // only load skills explicitly placed under <exe_dir>/agent/skills.
+        command.arg("--no-skills");
+        let skills_dir = agent_dir.join("skills");
+        if skills_dir.is_dir() {
+            command.arg("--skill").arg(skills_dir);
+        }
+    }
     if let Some(bridge) = bridge_extension() {
         command.arg("--extension").arg(bridge);
     }
@@ -604,7 +646,7 @@ pub fn bridge_extension() -> Option<&'static Path> {
             let written =
                 std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, SOURCE));
             if let Err(error) = written {
-                eprintln!("pi-gpui: could not write the bridge extension: {error}");
+                eprintln!("iqpi: could not write the bridge extension: {error}");
                 return None;
             }
         }
@@ -676,8 +718,8 @@ mod tests {
         assert!(supports(version("1.9.0")));
         assert!(!supports(version("2.0.0")));
         assert!(!is_untested(version("1.4.7")));
-        assert!(!is_untested(version("1.5.2")));
-        assert!(is_untested(version("1.6.0")));
+        assert!(!is_untested(version("1.10.0")));
+        assert!(is_untested(version("1.11.0")));
     }
 
     #[test]

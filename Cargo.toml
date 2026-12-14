@@ -1,7 +1,6 @@
 [package]
-name = "pi-gpui"
-# The app's own version; supported pi versions are in src/pi.rs (MIN_PI, TESTED_PI).
-version = "0.2.26"
+name = "iqpi"
+version = "0.1.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -40,7 +39,7 @@ block = "0.1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # Already comes with gpui; the Win32 calls gpui 0.2.2 does not wrap: the trash,
-# the clipboard's file list, process liveness, local time and ConPTY.
+# the clipboard's file list, window dragging, process liveness, local time and ConPTY.
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -51,7 +50,9 @@ windows = { version = "0.61", features = [
     "Win32_System_Pipes",
     "Win32_System_Threading",
     "Win32_System_Time",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(target_os = "windows")'.build-dependencies]

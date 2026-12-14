@@ -9,8 +9,8 @@ fn main() {
         let mut resource = winresource::WindowsResource::new();
         // Resource id 1 by default, which is the one gpui asks for.
         resource.set_icon("resources/windows/pi-gpui.ico");
-        resource.set("ProductName", "Pi GPUI");
-        resource.set("FileDescription", "Pi GPUI");
+        resource.set("ProductName", "iqpi");
+        resource.set("FileDescription", "iqpi");
         if let Err(error) = resource.compile() {
             panic!("could not put the icon into the .exe: {error}");
         }
