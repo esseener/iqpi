@@ -1783,18 +1783,18 @@ impl Render for TextInput {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
-            .text_size(px(if self.single_line { 13. } else { 15. }))
+            .text_size(px(if self.single_line { 13. } else { 14. }))
             .line_height(px(LINE_HEIGHT))
             .child(
                 div()
                     .id("text-input-scroll")
                     .w_full()
-                    .max_h(px(LINE_HEIGHT * max_lines + 18.))
+                    .max_h(px(LINE_HEIGHT * max_lines + 10.))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll_handle)
-                    // Single-line fields sit inside other controls: compact.
-                    .px(px(if self.single_line { 8. } else { 12. }))
-                    .py(px(if self.single_line { 3. } else { 9. }))
+                    // Compact padding keeps the idle composer a sleek single-line bar.
+                    .px(px(if self.single_line { 8. } else { 8. }))
+                    .py(px(if self.single_line { 3. } else { 4. }))
                     .child(TextElement { input: cx.entity() }),
             )
     }

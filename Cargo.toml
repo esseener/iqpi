@@ -30,7 +30,7 @@ regex = "1"
 libc = "0.2"
 # Already comes with gpui; decodes plugin view frames without the async asset cache.
 # BMP and TIFF are what Windows and macOS screenshots put on the clipboard.
-image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png", "tiff"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png", "tiff", "webp"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc = "0.2"

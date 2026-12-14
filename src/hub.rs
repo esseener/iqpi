@@ -65,6 +65,7 @@ actions!(
 mod login;
 mod search;
 mod setups_page;
+mod wallpaper_page;
 
 /// ⌘1…⌘9: the n-th open session tab (1-based).
 #[derive(Clone, PartialEq, Debug, gpui::Action)]
@@ -377,6 +378,7 @@ pub struct HubView {
     /// Linux has no menu bar: Settings, updates and Quit live in this menu,
     /// opened from the title bar. Holds where it opens.
     app_menu: Option<Point<Pixels>>,
+    app_menu_closed_at: Option<std::time::Instant>,
     renaming: Option<Renaming>,
     /// Sessions being renamed through a short-lived pi process.
     renaming_sessions: HashSet<PathBuf>,
@@ -422,6 +424,7 @@ pub struct HubView {
     focus_handle: FocusHandle,
     plugins: Entity<PluginRegistry>,
     _plugin_subscriptions: Vec<Subscription>,
+    _wallpaper_subscription: Subscription,
     _prompt_task: Task<()>,
     _open_task: Task<()>,
     /// The projects whose pi is checked before their open sessions get a
@@ -569,9 +572,21 @@ impl HubView {
         cx.observe_window_activation(window, |this: &mut Self, window, cx| {
             if window.is_window_active() {
                 this.refresh_visible_panels(cx);
+                if let Some(store) = crate::wallpaper::WallpaperStore::try_global(cx) {
+                    store.update(cx, |wp, cx| wp.refresh_folders(false, cx));
+                }
             }
         })
         .detach();
+        let wallpaper_store = crate::wallpaper::WallpaperStore::global(cx);
+        let wallpaper_subscription = cx.observe(&wallpaper_store, |this, _, cx| {
+            for workspace in &this.workspaces {
+                for chat in &workspace.chats {
+                    chat.view.update(cx, |_, cx| cx.notify());
+                }
+            }
+            cx.notify();
+        });
         let mut this = Self {
             workspaces: Vec::new(),
             active_chat: None,
@@ -587,6 +602,7 @@ impl HubView {
             show_hidden: HashSet::new(),
             session_menu: None,
             app_menu: None,
+            app_menu_closed_at: None,
             renaming: None,
             renaming_sessions: HashSet::new(),
             command_held: false,
@@ -614,6 +630,7 @@ impl HubView {
             focus_handle: cx.focus_handle(),
             plugins,
             _plugin_subscriptions: plugin_subscriptions,
+            _wallpaper_subscription: wallpaper_subscription,
             _prompt_task: Task::ready(()),
             _open_task: Task::ready(()),
             reloading: HashSet::new(),
@@ -2626,30 +2643,46 @@ impl HubView {
                 )
                 .children(keys.map(KeyHint::new))
         };
-        let settings = item("app-menu-settings", t!("hub-settings"), Some("⌘,")).on_click(
+        let settings = item("app-menu-settings", t!("hub-settings"), Some("⌘,")).on_mouse_down(
+            MouseButton::Left,
             cx.listener(|this, _, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
                 this.app_menu = None;
                 this.open_settings(&OpenSettings, window, cx);
             }),
         );
-        let updates = item("app-menu-updates", t!("hub-check-for-updates"), None).on_click(
-            cx.listener(|this, _, _, cx| {
+        let updates = item("app-menu-updates", t!("hub-check-for-updates"), None).on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
                 this.app_menu = None;
                 AutoUpdater::global(cx).update(cx, |updater, cx| updater.check(true, cx));
                 cx.notify();
             }),
         );
-        let about = item("app-menu-about", t!("hub-about"), None).on_click(cx.listener(
-            |this, _, _, cx| {
+        let about = item("app-menu-about", t!("hub-about"), None).on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
                 this.app_menu = None;
                 this.notice = Some((
                     t!("hub-about-iqpi", version = env!("CARGO_PKG_VERSION")),
                     Color::Default,
                 ));
                 cx.notify();
+            }),
+        );
+        let quit = item("app-menu-quit", t!("hub-quit"), Some("⌘Q")).on_mouse_down(
+            MouseButton::Left,
+            |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+                cx.quit();
             },
-        ));
-        let quit = item("app-menu-quit", t!("hub-quit"), Some("⌘Q")).on_click(|_, _, cx| cx.quit());
+        );
         deferred(
             anchored()
                 .position(position)
@@ -2665,8 +2698,13 @@ impl HubView {
                         .bg(colors.elevated_surface_background)
                         .shadow_lg()
                         .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                             this.app_menu = None;
+                            this.app_menu_closed_at = Some(std::time::Instant::now());
                             cx.notify();
                         }))
                         .child(settings)
@@ -4523,6 +4561,8 @@ impl HubView {
                     .py(px(28.))
                     .child(header)
                     .children(error_banner)
+                    .child(group(t!("wallpaper-title").into()))
+                    .children(self.render_wallpaper_section(cx))
                     .child(group(t!("setups-title").into()))
                     .children(self.render_setups(cx))
                     .child(group(t!("settings-model-providers").into()))
@@ -5321,16 +5361,7 @@ impl HubView {
                     .children(plugin_statuses)
                     .children(status)
                     .children(self.render_update_chip(cx))
-                    .when_some(self.active_chat.clone(), |this, chat| {
-                        this.child(
-                            IconButton::new("session-tree", IconName::ListTree)
-                                .tooltip(Tooltip::with_keys(t!("titlebar-session-tree"), "⌘⇧T"))
-                                .on_click(move |_, window, cx| {
-                                    chat.update(cx, |chat, cx| chat.toggle_tree(window, cx))
-                                }),
-                        )
-                    })
-                    .child({
+                    .child(titlebar_control({
                         let expanded = cx.global::<DetailsExpanded>().expanded;
                         IconButton::new(
                             "toggle-details",
@@ -5351,21 +5382,41 @@ impl HubView {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.toggle_details(&ToggleDetails, window, cx)
                         }))
-                    })
+                    }))
                     .children(self.render_dock_toggle(DockSide::Right, cx))
+                    .child(titlebar_control(
+                        IconButton::new("titlebar-settings", IconName::Settings)
+                            .toggle_state(self.showing_settings())
+                            .tooltip(Tooltip::with_keys(t!("hub-settings"), "⌘,"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.app_menu = None;
+                                this.open_settings(&OpenSettings, window, cx);
+                            })),
+                    ))
                     .when(!cfg!(target_os = "macos"), |this| {
-                        this.child(
+                        this.child(titlebar_control(
                             IconButton::new("app-menu", IconName::Ellipsis)
                                 .toggle_state(self.app_menu.is_some())
                                 .tooltip(Tooltip::text(t!("titlebar-settings-and-more")))
                                 .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
-                                    // Below the button, right edges roughly aligned.
-                                    let click = event.position();
-                                    this.app_menu =
-                                        Some(point(click.x + px(14.), click.y + px(18.)));
+                                    if this.app_menu_closed_at.is_some_and(|at| {
+                                        at.elapsed() < std::time::Duration::from_millis(250)
+                                    }) {
+                                        return;
+                                    }
+                                    if this.app_menu.is_some() {
+                                        this.app_menu = None;
+                                    } else {
+                                        // Strictly below the title bar, right-aligned to the button.
+                                        let click = event.position();
+                                        this.app_menu = Some(point(
+                                            click.x + px(14.),
+                                            px(TITLE_BAR_HEIGHT + 4.),
+                                        ));
+                                    }
                                     cx.notify();
                                 })),
-                        )
+                        ))
                     })
                     .children(render_window_controls(window, cx)),
             )
@@ -5410,14 +5461,16 @@ impl HubView {
             ),
         };
         Some(
-            IconButton::new(id, icon)
-                .toggle_state(dock.open)
-                .tooltip(Tooltip::with_keys(title, keys))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let open = !this.docks.dock(side).open;
-                    this.set_dock_open(side, open, cx);
-                }))
-                .into_any_element(),
+            titlebar_control(
+                IconButton::new(id, icon)
+                    .toggle_state(dock.open)
+                    .tooltip(Tooltip::with_keys(title, keys))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let open = !this.docks.dock(side).open;
+                        this.set_dock_open(side, open, cx);
+                    })),
+            )
+            .into_any_element(),
         )
     }
 
@@ -5524,6 +5577,12 @@ impl Render for HubView {
             self.panels_follow = active_id;
             cx.defer_in(window, |this, _, cx| this.refresh_visible_panels(cx));
         }
+        let gallery_open = self.showing_settings();
+        cx.defer_in(window, move |_, _, cx| {
+            if let Some(store) = crate::wallpaper::WallpaperStore::try_global(cx) {
+                store.update(cx, |wp, cx| wp.set_gallery_open(gallery_open, cx));
+            }
+        });
         let colors = cx.theme().colors.clone();
         self.animation.set_active(self.sidebar_is_animating(cx), cx);
 
@@ -5586,7 +5645,30 @@ impl Render for HubView {
             }
         };
 
+        let wallpaper_layer = crate::wallpaper::WallpaperStore::try_global(cx).and_then(|store| {
+            let wp = store.read(cx);
+            let image = wp.current_image()?;
+            let fit = wp.fit().object_fit();
+            let dim = f32::from(wp.current_dim()) / 100.0;
+            Some(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .overflow_hidden()
+                    .bg(gpui::black())
+                    .child(gpui::img(image).size_full().object_fit(fit))
+                    .child(div().absolute().inset_0().bg(gpui::black().opacity(dim))),
+            )
+        });
+        let root_bg = if wallpaper_layer.is_some() {
+            gpui::black()
+        } else {
+            colors.editor_background
+        };
+
         let content = v_flex()
+            .relative()
+            .overflow_hidden()
             .key_context(KEY_CONTEXT)
             .on_action(cx.listener(Self::prompt_add_workspace))
             .on_action(cx.listener(Self::new_chat))
@@ -5646,7 +5728,7 @@ impl Render for HubView {
             }))
             .size_full()
             .font_family(crate::settings::Settings::get(cx).ui_font_family.clone())
-            .bg(colors.editor_background)
+            .bg(root_bg)
             .rounded_tl(corners.top_left)
             .rounded_tr(corners.top_right)
             .rounded_bl(corners.bottom_left)
@@ -5654,6 +5736,7 @@ impl Render for HubView {
             .text_color(colors.text)
             .text_size(px(14.))
             .line_height(px(21.))
+            .children(wallpaper_layer)
             .child(self.render_title_bar(window, cx))
             .child(
                 div()
@@ -5694,6 +5777,20 @@ impl Render for HubView {
             );
         crate::window_frame::decorate(content, window, cx)
     }
+}
+
+/// Wraps an interactive button inside the custom title bar so Windows hit-tests
+/// it as `HTCLIENT` (via `occlude`) instead of `HTCAPTION` and mouse-down never
+/// bubbles into the title bar's manual drag fallback.
+fn titlebar_control(child: impl IntoElement) -> impl IntoElement {
+    div()
+        .flex_none()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+        })
+        .child(child)
 }
 
 /// Minimize, maximize and close, when the app draws its own frame (Linux

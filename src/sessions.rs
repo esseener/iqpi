@@ -586,7 +586,7 @@ mod tests {
 
         // The variables of a case, its project and the session folder it expects.
         type Case<'a> = (Vec<(&'a str, std::ffi::OsString)>, &'a Path, PathBuf);
-        let mut cases: Vec<Case> = vec![
+        let cases: Vec<Case> = vec![
             (vec![], &plain, agent.join("sessions")),
             (vec![], &custom, custom.join("here")),
             (

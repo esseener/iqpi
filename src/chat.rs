@@ -2803,10 +2803,14 @@ impl ChatView {
                     div()
                         .px(px(12.))
                         .py(px(8.))
-                        .rounded(px(8.))
+                        .rounded(px(12.))
                         .border_1()
-                        .border_color(colors.border)
-                        .bg(colors.panel_background)
+                        .border_color(if colors.is_wallpaper_mode() {
+                            colors.border_variant
+                        } else {
+                            colors.border
+                        })
+                        .bg(colors.user_bubble_background())
                         .map(|this| {
                             // The skills the message loads are shown by name;
                             // their instructions are for pi, not for reading.
@@ -3539,10 +3543,11 @@ impl ChatView {
         let chip = h_flex()
             .id("model-chip")
             .gap(px(4.))
-            .h(px(22.))
-            .px(px(6.))
+            .h(px(24.))
+            .px(px(7.))
+            .max_w(px(200.))
             .min_w(px(0.))
-            .rounded(px(5.))
+            .rounded(px(12.))
             .cursor_pointer()
             .when(open, |this| this.bg(colors.ghost_element_selected))
             .hover(|style| style.bg(colors.ghost_element_hover))
@@ -3578,12 +3583,12 @@ impl ChatView {
             .min_w(px(0.))
             .child(chip)
             .when_some(picker, |this, picker| {
-                // Anchored at the chip's top-left corner, opening upwards.
+                // Anchored above the chip, opening upwards without clipping off-screen.
                 this.child(
-                    div().absolute().top_0().left_0().child(
+                    div().absolute().top_0().right_0().child(
                         deferred(
                             anchored()
-                                .anchor(Corner::BottomLeft)
+                                .anchor(Corner::BottomRight)
                                 .snap_to_window_with_margin(px(8.))
                                 .child(picker),
                         )
@@ -3604,26 +3609,30 @@ impl ChatView {
             (!slash_matches.is_empty()).then(|| self.render_slash_menu(&slash_matches, cx));
         let has_text = !self.composer.read(cx).text().trim().is_empty();
 
-        // Fixed height, so the list does not jump when activity appears.
-        let activity_line = h_flex()
-            .h(px(22.))
-            .gap(px(6.))
-            .when_some(self.activity(), |this, activity| {
-                this.child(Spinner::new().size(IconSize::XSmall).color(Color::Accent))
-                    .child(LoadingLabel::new(activity).size(LabelSize::Small))
-            })
-            .when(self.running, |this| {
-                this.child(div().flex_1()).child(
-                    h_flex()
-                        .gap(px(4.))
-                        .child(
-                            Label::new(t!("chat-to-stop"))
-                                .size(LabelSize::XSmall)
-                                .color(Color::Placeholder),
-                        )
-                        .child(KeyHint::new("Esc")),
-                )
-            });
+        // Compact status strip: only shown while the agent is actively working.
+        let activity = self.activity();
+        let activity_line = (activity.is_some() || self.running).then(|| {
+            h_flex()
+                .h(px(20.))
+                .px(px(6.))
+                .gap(px(6.))
+                .when_some(activity, |this, activity| {
+                    this.child(Spinner::new().size(IconSize::XSmall).color(Color::Accent))
+                        .child(LoadingLabel::new(activity).size(LabelSize::Small))
+                })
+                .when(self.running, |this| {
+                    this.child(div().flex_1()).child(
+                        h_flex()
+                            .gap(px(4.))
+                            .child(
+                                Label::new(t!("chat-to-stop"))
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Placeholder),
+                            )
+                            .child(KeyHint::new("Esc")),
+                    )
+                })
+        });
 
         let send_tooltip = if self.running {
             t!("chat-steer-the-run")
@@ -3648,7 +3657,7 @@ impl ChatView {
                         ElementId::Name(format!("plugin-command:{}", command.id).into()),
                         command.icon,
                     )
-                    .size(ButtonSize::Medium)
+                    .size(ButtonSize::Compact)
                     .when(active, |this| {
                         this.style(ButtonStyle::Tinted(TintColor::Error))
                     })
@@ -3662,13 +3671,14 @@ impl ChatView {
         };
 
         let actions = h_flex()
+            .flex_none()
             .gap(px(4.))
             .children(plugin_buttons)
             .when(self.running, |this| {
                 this.child(
                     IconButton::new("stop-run", IconName::Stop)
                         .style(ButtonStyle::Tinted(TintColor::Error))
-                        .size(ButtonSize::Medium)
+                        .size(ButtonSize::Compact)
                         .icon_size(IconSize::XSmall)
                         .tooltip(Tooltip::with_keys(t!("chat-stop"), "Esc"))
                         .on_click(cx.listener(|this, _, _, cx| this.request_abort(cx))),
@@ -3681,12 +3691,14 @@ impl ChatView {
                     } else {
                         ButtonStyle::Filled
                     })
-                    .size(ButtonSize::Medium)
+                    .size(ButtonSize::Compact)
                     .disabled(!has_text || !ready)
                     .loading(self.pending_prompt && !self.running)
                     .tooltip(Tooltip::with_keys(send_tooltip, "Enter"))
                     .on_click(cx.listener(|this, _, window, cx| this.submit(&Submit, window, cx))),
             );
+
+        let show_compact = self.can_compact() || self.compacting;
 
         div()
             .flex_none()
@@ -3694,8 +3706,8 @@ impl ChatView {
             .flex()
             .justify_center()
             .px(px(20.))
-            .pt(px(2.))
-            .pb(px(14.))
+            .pt(px(4.))
+            .pb(px(16.))
             .child(
                 v_flex()
                     .w_full()
@@ -3703,11 +3715,15 @@ impl ChatView {
                         crate::settings::Settings::get(cx).content_max_width,
                         |this, width| this.max_w(px(width)),
                     )
-                    .gap(px(6.))
-                    .child(activity_line)
+                    .gap(px(4.))
+                    .children(activity_line)
                     .child(
-                        v_flex()
+                        h_flex()
                             .relative()
+                            .items_end()
+                            .gap(px(6.))
+                            .px(px(10.))
+                            .py(px(5.))
                             .when(slash_menu.is_some(), |this| this.key_context(SLASH_CONTEXT))
                             // Files dropped from Finder become chips, like pasted ones.
                             .on_drop(cx.listener(
@@ -3725,48 +3741,46 @@ impl ChatView {
                             })
                             .children(slash_menu)
                             .w_full()
-                            .rounded(px(8.))
+                            .rounded(px(20.))
                             .border_1()
                             .border_color(if focused {
                                 colors.border_focused
                             } else {
-                                colors.border
+                                colors.border_variant
                             })
-                            .bg(colors.panel_background)
+                            .bg(colors.composer_background())
                             .when(!ready, |this| this.opacity(0.6))
                             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                 window.focus(&composer_focus);
                                 cx.stop_propagation();
                             })
-                            .child(self.composer.clone())
+                            .child(div().flex_1().min_w(px(0.)).child(self.composer.clone()))
                             .child(
                                 h_flex()
-                                    .gap(px(8.))
-                                    .px(px(8.))
-                                    .pb(px(6.))
-                                    .child(
-                                        h_flex()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .gap(px(2.))
-                                            .child(self.render_model_chip(cx))
-                                            .children(self.render_usage_ring(cx))
-                                            .child(
-                                                IconButton::new("compact", IconName::Compact)
-                                                    .icon_size(IconSize::Small)
-                                                    .disabled(!self.can_compact())
-                                                    .loading(self.compacting)
-                                                    .tooltip(Tooltip::with_keys(
-                                                        t!("chat-compact-context"),
-                                                        "⌘⇧C",
-                                                    ))
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.compact(&Compact, window, cx)
-                                                        },
-                                                    )),
-                                            ),
-                                    )
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(px(3.))
+                                    .pb(px(2.))
+                                    .child(self.render_model_chip(cx))
+                                    .children(self.render_usage_ring(cx))
+                                    .when(show_compact, |this| {
+                                        this.child(
+                                            IconButton::new("compact", IconName::Compact)
+                                                .size(ButtonSize::Compact)
+                                                .icon_size(IconSize::XSmall)
+                                                .disabled(!self.can_compact())
+                                                .loading(self.compacting)
+                                                .tooltip(Tooltip::with_keys(
+                                                    t!("chat-compact-context"),
+                                                    "⌘⇧C",
+                                                ))
+                                                .on_click(cx.listener(
+                                                    |this, _, window, cx| {
+                                                        this.compact(&Compact, window, cx)
+                                                    },
+                                                )),
+                                        )
+                                    })
                                     .child(actions),
                             ),
                     ),

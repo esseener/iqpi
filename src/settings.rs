@@ -557,7 +557,7 @@ pub fn apply_theme_for(appearance: gpui::WindowAppearance, cx: &mut App) {
         gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
     );
     let name = Settings::get(cx).theme.clone();
-    let (theme, theme_error) =
+    let (mut theme, theme_error) =
         match ThemeChoice::from_setting(&name, &cx.global::<UserThemes>().themes) {
             ThemeChoice::Builtin(theme) => (theme.theme(system_is_dark), None),
             ThemeChoice::Custom(theme) => (theme.theme(), None),
@@ -566,6 +566,16 @@ pub fn apply_theme_for(appearance: gpui::WindowAppearance, cx: &mut App) {
                 Some(t!("settings-no-such-theme", name = name)),
             ),
         };
+    if let Some(wp) = cx
+        .try_global::<crate::wallpaper::WallpaperThemeOverride>()
+        .copied()
+    {
+        if wp.wallpaper_active {
+            theme = theme.apply_wallpaper(wp.accent);
+        } else if wp.solid_black {
+            theme = theme.apply_solid_black();
+        }
+    }
     cx.global_mut::<UserThemes>().theme_error = theme_error;
     platform::set_app_appearance(theme.is_dark());
     cx.set_global(theme);

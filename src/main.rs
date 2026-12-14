@@ -39,6 +39,7 @@ mod single_instance;
 mod text_input;
 mod ui;
 mod updater;
+mod wallpaper;
 mod window_frame;
 
 use std::path::PathBuf;
@@ -123,6 +124,7 @@ fn main() {
         url_sender.unbounded_send(urls).ok();
     });
     app.run(move |cx: &mut App| {
+        wallpaper::WallpaperStore::init(cx);
         settings::init(cx);
         text_input::bind_keys(cx);
         chat::bind_keys(cx);

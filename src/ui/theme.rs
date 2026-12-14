@@ -207,10 +207,121 @@ pub struct Theme {
 
 impl Global for Theme {}
 
+impl ThemeColors {
+    /// True when the active theme is translucent over a live wallpaper backdrop.
+    pub fn is_wallpaper_mode(&self) -> bool {
+        self.editor_background.a < 0.01
+    }
+
+    /// Surface fill for user message bubbles.
+    pub fn user_bubble_background(&self) -> Hsla {
+        if self.is_wallpaper_mode() {
+            hex(0x0a0a0e8c)
+        } else {
+            self.panel_background
+        }
+    }
+
+    /// Surface fill for the compact bottom composer capsule.
+    pub fn composer_background(&self) -> Hsla {
+        if self.is_wallpaper_mode() {
+            hex(0x0c0c10cc)
+        } else {
+            self.panel_background
+        }
+    }
+}
+
 impl Theme {
     /// Dark themes have a dark editor background.
     pub fn is_dark(&self) -> bool {
         self.colors.editor_background.l < 0.5
+    }
+
+    /// Translucent frameless skin layered over a live wallpaper backdrop.
+    /// Keeps popups, menus, dialogs, and sub-panels high-contrast and legible.
+    pub fn apply_wallpaper(mut self, accent: Option<Hsla>) -> Self {
+        let was_light = !self.is_dark();
+        let c = &mut self.colors;
+        c.title_bar_background = hex(0x0000001c);
+        c.title_bar_inactive_background = hex(0x00000014);
+        c.panel_background = hex(0x00000032);
+        c.editor_background = gpui::transparent_black();
+        c.elevated_surface_background = hex(0x141418f2);
+        c.element_background = hex(0x16161cb8);
+        c.element_hover = hex(0xffffff1a);
+        c.element_active = hex(0xffffff26);
+        c.element_selected = hex(0xffffff20);
+        c.ghost_element_hover = hex(0xffffff14);
+        c.ghost_element_active = hex(0xffffff20);
+        c.ghost_element_selected = hex(0xffffff1c);
+        c.border = hex(0xdcdfe82b);
+        c.border_variant = hex(0xdcdfe816);
+        c.text = hex(0xebedf2ff);
+        c.text_muted = hex(0xb8bcc8ff);
+        c.text_placeholder = hex(0x8c91a0ff);
+        c.text_disabled = hex(0x6b7080ff);
+        c.icon = hex(0xe2e4ecff);
+        c.icon_muted = hex(0xa8adbcff);
+        c.icon_disabled = hex(0x6b7080ff);
+        c.code_block_background = hex(0x0c0c10cc);
+        if was_light {
+            c.syntax = SyntaxColors::github_dark();
+            c.error = hex(0xef7177ff);
+            c.error_background = hex(0x48161bd9);
+            c.warning = hex(0xfeb454ff);
+            c.warning_background = hex(0x572815d9);
+            c.success = hex(0xaad84cff);
+            c.success_background = hex(0x294113d9);
+            c.info = hex(0x68b8f8ff);
+            c.info_background = hex(0x0d2f4ed9);
+            c.text_accent = hex(0x68b8f8ff);
+            c.icon_accent = hex(0x68b8f8ff);
+            c.border_focused = hex(0x68b8f8aa);
+        }
+        if let Some(accent) = accent {
+            c.text_accent = accent;
+            c.icon_accent = accent;
+            c.border_focused = accent.opacity(0.75);
+        } else {
+            c.border_focused = c.text_accent.opacity(0.65);
+        }
+        self
+    }
+
+    /// Pure black surface mode without a wallpaper image (library preserved).
+    pub fn apply_solid_black(mut self) -> Self {
+        let was_light = !self.is_dark();
+        let c = &mut self.colors;
+        c.title_bar_background = hex(0x000000ff);
+        c.title_bar_inactive_background = hex(0x000000ff);
+        c.panel_background = hex(0x060608ff);
+        c.editor_background = hex(0x000000ff);
+        c.elevated_surface_background = hex(0x141418ff);
+        c.element_background = hex(0x141418ff);
+        c.element_hover = hex(0x202026ff);
+        c.element_active = hex(0x2a2a32ff);
+        c.element_selected = hex(0x24242cff);
+        c.ghost_element_hover = hex(0x1a1a20ff);
+        c.ghost_element_active = hex(0x24242cff);
+        c.ghost_element_selected = hex(0x1f1f26ff);
+        c.border = hex(0x2c2c34ff);
+        c.border_variant = hex(0x1a1a20ff);
+        c.text = hex(0xe8e9eeff);
+        c.text_muted = hex(0xa4a8b4ff);
+        c.text_placeholder = hex(0x767a86ff);
+        c.text_disabled = hex(0x5c606cff);
+        c.icon = hex(0xdce0e8ff);
+        c.icon_muted = hex(0x989ca8ff);
+        c.icon_disabled = hex(0x5c606cff);
+        c.code_block_background = hex(0x0c0c10ff);
+        if was_light {
+            c.syntax = SyntaxColors::github_dark();
+            c.text_accent = hex(0x68b8f8ff);
+            c.icon_accent = hex(0x68b8f8ff);
+            c.border_focused = hex(0x68b8f8aa);
+        }
+        self
     }
 }
 
