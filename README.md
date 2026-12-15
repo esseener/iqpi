@@ -17,14 +17,15 @@ iqpi 用 Rust 和 [GPUI](https://www.gpui.rs/) 为 [Pi](https://github.com/earen
 2. 找到 Pi 后沿用原安装。未找到时，选官方源、国内镜像或离线包安装 Pi 1.10.0 和配套 Node.js。已有安装支持 Pi 1.4.0 起的 1.x，已测试到 1.10.x。
 3. 打开「模型与账户」登录或选择已配置的账户，添加项目，按 `Ctrl+N` 开始对话。输入 `/` 查看当前可用命令。
 
-便携包的 `data/` 只保存界面设置和壁纸偏好。iqpi 默认与终端 Pi 共用 `~/.pi/agent` 里的账户、模型、设置、扩展和会话，尊重 `PI_CODING_AGENT_DIR` 和明确指定的项目启动配置。旧版程序旁的 `agent/` 保留在原处，不再自动读取或覆盖。
+便携包的 `data/` 保存界面设置、壁纸偏好和侧栏布局。iqpi 默认与终端 Pi 共用 `~/.pi/agent` 里的账户、模型、设置、扩展和会话，尊重 `PI_CODING_AGENT_DIR` 和明确指定的项目启动配置。旧版程序旁的 `agent/` 保留在原处，不再自动读取或覆盖。
 
 启动时即可查看本机可用模型，无需发消息。打开会话后，模型、思考等级和命令以该会话的 Pi 为准。外部修改配置后，当前会话空闲时自动重读。也可点模型选择器搜索框旁的刷新按钮。鼠标悬停可核对目录。
 
 ## 交互
 
-- **对话**　默认收起工具和思考过程。点进度行查看每一步，点结果复制正文。编辑已发消息并重新发送会创建分支，原会话仍保留。
-- **工作区**　单击左上角标志收起或展开项目栏。拖动边界调宽度，双击恢复默认值。右键标志可打开助理菜单。
+- **对话**　默认收起执行过程。进度行显示当前工具和公开说明，点开查看步骤、参数和结果。回答下方可复制正文。编辑已发消息会创建分支，原会话仍保留。
+- **图文输入**　在输入框右键或按 `Ctrl+V` 粘贴文字和截图。也可以直接把图片拖到目标会话。检查草稿后按 `Enter` 发送。
+- **工作区**　单击左上角标志切换项目栏，右键打开助理菜单。按 `Ctrl+K` 查找会话或分组，按 `Ctrl+Shift+F` 搜索消息。会话支持置顶、分组、拖动排序、稍后处理和归档。
 - **个性化**　整张壁纸铺满窗口。每张图能单独调整压暗程度，透明度和玻璃模糊程度也可分开调节。
 - **Pi 引擎**　在设置里查看已安装版本和更新提醒。内核、模型目录、扩展分开更新。新增的 Pi 交互仍需外壳支持，兼容性说明见[使用指南](docs/README.zh-CN.md#版本和更新)。
 
@@ -59,4 +60,4 @@ pwsh -File script/bundle-pi-offline.ps1
 
 iqpi 基于 [Miroslaw Shpak 的 Pi GPUI](https://github.com/bytesbay/pi-gpui) 开发，沿用 [MIT 许可证](LICENSE) 并保留原作者署名。依赖项和字体的许可随发行包提供。Pi CLI 独立安装，模型服务和用户添加的扩展由 Pi 配置。
 
-**English** · iqpi is a native Rust desktop client for the Pi agent. It uses the same Pi profile as your terminal and keeps desktop settings in `data/`. The main branch includes a Windows x64 setup guide for machines without Pi. Open the model picker and use Refresh to reload the local Pi configuration.
+**English** · iqpi is a native Rust desktop client for the Pi agent. It uses the same Pi profile as your terminal and keeps desktop settings in `data/`. The main branch includes a Windows x64 setup guide for machines without Pi. Refresh the model picker to reload Pi configuration. Use `Ctrl+K` to switch sessions, `Ctrl+Shift+F` to search messages, and `Ctrl+V` to paste text or images. Expand a turn to inspect the tool calls and results.
