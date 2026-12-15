@@ -786,6 +786,8 @@ plugin-key-submit = надіслати
 plugin-key-next = далі
 plugin-key-cancel = скасувати
 plugin-key-move = переміщення
+log-extension = Стан розширень
+log-extension-limit = Забагато записів або хибні ключі. Частину записів приховано.
 plugin-key-toggle = перемкнути
 plugin-key-pick = вибрати
 # Under a field for a secret such as an API key.

@@ -786,6 +786,8 @@ plugin-key-submit = wyślij
 plugin-key-next = dalej
 plugin-key-cancel = anuluj
 plugin-key-move = ruch
+log-extension = Szczegóły rozszerzeń
+log-extension-limit = Za dużo wpisów lub błędne klucze. Część wpisów ukryto.
 plugin-key-toggle = przełącz
 plugin-key-pick = wybierz
 # Under a field for a secret such as an API key.

@@ -1446,7 +1446,7 @@ impl ChatView {
                         if self
                             .log_viewer
                             .as_ref()
-                            .is_some_and(|viewer| viewer.row == index)
+                            .is_some_and(|viewer| viewer.row == Some(index))
                         {
                             self.log_finished = Some(index);
                         }

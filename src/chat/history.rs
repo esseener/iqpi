@@ -1,5 +1,5 @@
 //! [INPUT]: Pi 历史消息、增量行号和会话链接规则。
-//! [OUTPUT]: 插入历史与完整工具记录。按 Pi 接收顺序定位队列消息，校正行号。
+//! [OUTPUT]: 插入历史与完整工具记录。校正队列和工具行号。跳过独立的扩展状态。
 //! [POS]: 全量载入时扫描一次，流式更新只访问变化的行。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -106,7 +106,11 @@ impl ChatView {
             .chain(self.runtime.row_indices())
             .chain(self.dialog.as_mut().map(|dialog| &mut dialog.row))
             .chain(self.pending_draft.as_mut().map(|draft| &mut draft.row))
-            .chain(self.log_viewer.as_mut().map(|viewer| &mut viewer.row))
+            .chain(
+                self.log_viewer
+                    .as_mut()
+                    .and_then(|viewer| viewer.row.as_mut()),
+            )
             .chain(self.log_finished.iter_mut())
             .chain(self.reveal_within.as_mut().map(|(row, _)| row));
         (&mut self.rows, positions)

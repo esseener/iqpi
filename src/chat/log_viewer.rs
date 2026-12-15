@@ -1,5 +1,5 @@
-//! [INPUT]: 工具行保留的输出、调用参数、附加数据与 Pi 临时日志路径。
-//! [OUTPUT]: 按页查看和复制工具记录。仅为输出页异步加载本机 Pi 日志。
+//! [INPUT]: 工具行输出、参数、附加数据、Pi 临时日志与扩展状态。
+//! [OUTPUT]: 分页查看和复制工具记录。实时查看扩展文本。只有工具输出页读取临时文件。
 //! [POS]: 预览行与弹层共用原始记录。切页时取消旧读取，防止回执覆盖其他页。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -36,7 +36,8 @@ impl Page {
 }
 
 pub(super) struct LogViewer {
-    pub row: usize,
+    /// 扩展面板没有历史行。插入历史消息时只修正工具行号。
+    pub row: Option<usize>,
     page: Page,
     lines: Vec<SharedString>,
     /// The row text the lines were split from; `None` once they come from
@@ -104,6 +105,24 @@ impl ChatView {
         } else {
             ListAlignment::Top
         };
+        self.start_viewer(Some(row), page, alignment, window, cx);
+        if load_file {
+            self.load_log_file(cx);
+        }
+    }
+
+    pub(super) fn show_extension_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_viewer(None, Page::Output, ListAlignment::Top, window, cx);
+    }
+
+    fn start_viewer(
+        &mut self,
+        row: Option<usize>,
+        page: Page,
+        alignment: ListAlignment,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let focus = cx.focus_handle();
         window.focus(&focus);
         self.log_viewer = Some(LogViewer {
@@ -120,9 +139,6 @@ impl ChatView {
             _load: Task::ready(()),
         });
         self.sync_log_viewer();
-        if load_file {
-            self.load_log_file(cx);
-        }
         cx.notify();
     }
 
@@ -142,7 +158,13 @@ impl ChatView {
         let Some(viewer) = &mut self.log_viewer else {
             return;
         };
-        let Some(Row::Tool { log, .. }) = self.rows.get(viewer.row) else {
+        let Some(row) = viewer.row else {
+            if viewer.source.is_none() {
+                viewer.set_content(Arc::from(self.runtime.extension_text()));
+            }
+            return;
+        };
+        let Some(Row::Tool { log, .. }) = self.rows.get(row) else {
             return;
         };
         if viewer.loading || (viewer.source.is_none() && !viewer.lines.is_empty()) {
@@ -170,34 +192,47 @@ impl ChatView {
         {
             return;
         }
+        viewer.set_content(text);
+    }
+}
+
+impl LogViewer {
+    pub(super) fn invalidate_extension(&mut self) {
+        if self.row.is_none() {
+            self.source = None;
+        }
+    }
+
+    fn set_content(&mut self, text: Arc<str>) {
         let lines: Vec<SharedString> = text
             .lines()
             .map(|line| SharedString::from(line.to_string()))
             .collect();
-        let previous = viewer.lines.len();
+        let previous = self.lines.len();
         // Appended lines keep the scroll position; a moved window (pi sends
         // only the newest lines of a long run) starts over at the bottom.
         let appended = lines.len() >= previous
             && previous > 0
-            && lines[..previous - 1] == viewer.lines[..previous - 1];
+            && lines[..previous - 1] == self.lines[..previous - 1];
         if appended {
-            viewer
-                .list
+            self.list
                 .splice(previous - 1..previous, lines.len() - previous + 1);
         } else {
-            viewer.list.reset(lines.len());
+            self.list.reset(lines.len());
         }
-        viewer.lines = lines;
-        viewer.text = text.clone();
-        viewer.source = Some(text);
+        self.lines = lines;
+        self.text = text.clone();
+        self.source = Some(text);
     }
+}
 
+impl ChatView {
     /// Reads the complete output pi saved, in the background.
     pub(super) fn load_log_file(&mut self, cx: &mut Context<Self>) {
         let Some(viewer) = &mut self.log_viewer else {
             return;
         };
-        let Some(Row::Tool { log, .. }) = self.rows.get(viewer.row) else {
+        let Some(Row::Tool { log, .. }) = viewer.row.and_then(|row| self.rows.get(row)) else {
             return;
         };
         let Some(file) = log.file.clone() else {
@@ -249,31 +284,41 @@ impl ChatView {
             && self
                 .log_viewer
                 .as_ref()
-                .is_some_and(|viewer| viewer.row == row)
+                .is_some_and(|viewer| viewer.row == Some(row))
         {
             self.load_log_file(cx);
         }
         self.sync_log_viewer();
         let viewer = self.log_viewer.as_ref()?;
-        let Some(Row::Tool {
-            name,
-            detail,
-            status,
-            log,
-            ..
-        }) = self.rows.get(viewer.row)
-        else {
-            return None;
+        let empty = ToolLog::default();
+        let (name, detail, status, log) = match viewer.row {
+            Some(row) => {
+                let Row::Tool {
+                    name,
+                    detail,
+                    status,
+                    log,
+                    ..
+                } = self.rows.get(row)?
+                else {
+                    return None;
+                };
+                (name.clone(), detail.as_str(), *status, log)
+            }
+            None => (t!("log-extension"), "", ToolStatus::Done, &empty),
         };
         let colors = cx.theme().colors.clone();
-        let running = *status == ToolStatus::Running;
+        let running = status == ToolStatus::Running;
         let row = viewer.row;
 
-        let mut facts = vec![match status {
-            ToolStatus::Running => t!("titlebar-working"),
-            ToolStatus::Done => t!("log-done"),
-            ToolStatus::Failed => t!("log-failed"),
-        }];
+        let mut facts = Vec::new();
+        if row.is_some() {
+            facts.push(match status {
+                ToolStatus::Running => t!("titlebar-working"),
+                ToolStatus::Done => t!("log-done"),
+                ToolStatus::Failed => t!("log-failed"),
+            });
+        }
         facts.extend(log.outcome());
         match (running, log.started, log.duration_ms) {
             (true, Some(started), _) => {
@@ -342,7 +387,7 @@ impl ChatView {
                         .px(px(14.))
                         .child(
                             SelectableText::new(
-                                SharedString::from(format!("log:{row}:{index}")),
+                                SharedString::from(format!("log:{row:?}:{index}")),
                                 if line.is_empty() {
                                     SharedString::new_static(" ")
                                 } else {
@@ -404,6 +449,10 @@ impl ChatView {
                                     el.bg(colors.panel_background)
                                 })
                                 .child(match status {
+                                    _ if row.is_none() => Icon::new(IconName::Info)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Brand)
+                                        .into_any_element(),
                                     ToolStatus::Running => Spinner::new()
                                         .size(IconSize::XSmall)
                                         .color(Color::Accent)
@@ -417,7 +466,7 @@ impl ChatView {
                                         .color(Color::Error)
                                         .into_any_element(),
                                 })
-                                .child(Label::new(name.clone()).weight(FontWeight::MEDIUM))
+                                .child(Label::new(name).weight(FontWeight::MEDIUM))
                                 .child(
                                     div().flex_1().min_w(px(0.)).child(
                                         Label::new(attachments::display_text(detail))
@@ -477,9 +526,9 @@ impl ChatView {
                                 )
                                 .child(Label::new(note).size(LabelSize::XSmall).color(Color::Muted))
                         }))
-                        .when(
-                            !log.arguments.is_empty() || !log.details.is_empty(),
-                            |panel| {
+                        .when_some(
+                            row.filter(|_| !log.arguments.is_empty() || !log.details.is_empty()),
+                            |panel, row| {
                                 panel.child(
                                     h_flex()
                                         .flex_none()

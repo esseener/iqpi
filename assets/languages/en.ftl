@@ -791,6 +791,8 @@ plugin-key-next = next
 plugin-key-cancel = cancel
 plugin-key-move = move
 plugin-key-toggle = toggle
+log-extension = Extension details
+log-extension-limit = Too many extension items or invalid keys. Some items are hidden.
 plugin-key-pick = pick
 # Under a field for a secret such as an API key.
 plugin-secret-note = Goes to the plugin, not to the model or the chat

@@ -1,5 +1,5 @@
 //! [INPUT]: 队列、命令输出、扩展状态与本配置的思考显示偏好。
-//! [OUTPUT]: 配对队列与草稿。撤回时保留图片。区分命令输出增量和最终回执。
+//! [OUTPUT]: 配对队列与草稿。拼接命令增量。扩展状态同时提供短预览与完整文本。
 //! [POS]: 状态只属于本次连接。临时组件不进入历史，不改写用户命名。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -34,36 +34,56 @@ pub(super) struct Runtime {
     title: Option<String>,
     statuses: BTreeMap<String, String>,
     widgets: BTreeMap<String, (bool, String)>,
+    ui_overflow: bool,
     unknown: std::collections::HashSet<String>,
 }
 
 const MAX_ITEMS: usize = 24;
+const MAX_EXTENSION_CHARS: usize = 256 * 1024;
 
 fn clean(text: &str, limit: usize) -> String {
+    clean_lines(std::iter::once(text), limit)
+}
+
+fn clean_lines<'a>(lines: impl Iterator<Item = &'a str>, limit: usize) -> String {
     static ESC: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))").unwrap()
     });
-    let plain = ESC.replace_all(text, "");
-    plain
-        .chars()
-        .filter(|c| *c == '\n' || !c.is_control())
-        .take(limit)
-        .collect::<String>()
-        .trim()
-        .to_owned()
+    let mut text = String::new();
+    let mut remaining = limit;
+    for (i, line) in lines.enumerate() {
+        let plain = ESC.replace_all(line, "");
+        let newline = (i > 0).then_some('\n');
+        for c in newline
+            .into_iter()
+            .chain(plain.chars())
+            .filter(|c| matches!(c, '\n' | '\t') || !c.is_control())
+        {
+            if remaining == 0 {
+                text.push('…');
+                return text;
+            }
+            text.push(c);
+            remaining -= 1;
+        }
+    }
+    text
 }
 
-fn replace<T>(map: &mut BTreeMap<String, T>, key: &Value, value: Option<T>) {
+fn replace<T>(map: &mut BTreeMap<String, T>, key: &Value, value: Option<T>) -> bool {
     let Some(key) = key.as_str().filter(|v| !v.is_empty() && v.len() <= 256) else {
-        return;
+        return false;
     };
     if let Some(item) = value {
         if map.len() < MAX_ITEMS || map.contains_key(key) {
             map.insert(key.to_owned(), item);
+        } else {
+            return false;
         }
     } else {
         map.remove(key);
     }
+    true
 }
 
 impl Runtime {
@@ -170,31 +190,25 @@ impl Runtime {
             Some("setStatus") => {
                 let text = record["statusText"]
                     .as_str()
-                    .map(|s| clean(s, 512))
-                    .filter(|s| !s.is_empty());
-                replace(&mut self.statuses, &record["statusKey"], text);
+                    .map(|s| clean(s, MAX_EXTENSION_CHARS))
+                    .filter(|s| !s.trim().is_empty());
+                self.ui_overflow |= !replace(&mut self.statuses, &record["statusKey"], text);
             }
             Some("setTitle") => {
                 self.title = record["title"]
                     .as_str()
-                    .map(|s| clean(s, 160))
-                    .filter(|s| !s.is_empty())
+                    .map(|s| clean(s, MAX_EXTENSION_CHARS))
+                    .filter(|s| !s.trim().is_empty())
             }
             Some("setWidget") => {
                 let below = record["widgetPlacement"] == "belowEditor";
                 let lines = record["widgetLines"]
                     .as_array()
                     .map(|lines| {
-                        lines
-                            .iter()
-                            .take(48)
-                            .filter_map(Value::as_str)
-                            .map(|line| clean(line, 512))
-                            .collect::<Vec<_>>()
-                            .join("\n")
+                        clean_lines(lines.iter().filter_map(Value::as_str), MAX_EXTENSION_CHARS)
                     })
                     .filter(|s| !s.trim().is_empty());
-                replace(
+                self.ui_overflow |= !replace(
                     &mut self.widgets,
                     &record["widgetKey"],
                     lines.map(|s| (below, s)),
@@ -203,6 +217,25 @@ impl Runtime {
             _ => return false,
         }
         true
+    }
+
+    /// 仅在打开查看器或扩展更新时构造全文。日常输入只绘制两处短预览。
+    pub(super) fn extension_text(&self) -> String {
+        let mut parts: Vec<_> = self
+            .title
+            .iter()
+            .chain(self.statuses.values())
+            .map(String::as_str)
+            .collect();
+        for below in [false, true] {
+            parts.extend(
+                self.widgets
+                    .values()
+                    .filter(|(b, _)| *b == below)
+                    .map(|(_, text)| text.as_str()),
+            );
+        }
+        parts.join("\n\n")
     }
 
     pub fn abort_command(&self) -> &'static str {
@@ -330,7 +363,11 @@ impl ChatView {
     }
 
     pub(super) fn receive_runtime_ui(&mut self, record: &Value) {
-        if !self.runtime.update_ui(record) {
+        if self.runtime.update_ui(record) {
+            if let Some(viewer) = &mut self.log_viewer {
+                viewer.invalidate_extension();
+            }
+        } else {
             let name = record["method"].as_str().unwrap_or("?");
             if self.runtime.unknown.len() < MAX_ITEMS
                 && self.runtime.unknown.insert(clean(name, 80))
@@ -394,7 +431,7 @@ impl ChatView {
             if self
                 .log_viewer
                 .as_ref()
-                .is_some_and(|view| view.row == index)
+                .is_some_and(|view| view.row == Some(index))
             {
                 self.log_finished = Some(index);
             }
@@ -464,8 +501,9 @@ impl ChatView {
         }
         let rt = &self.runtime;
         let show_queue = !below && rt.pending() > 0;
-        let show_info = below && (rt.title.is_some() || !rt.statuses.is_empty());
-        if !show_queue && !show_info && !rt.widgets.values().any(|(b, _)| *b == below) {
+        let show_info = below && (rt.title.is_some() || !rt.statuses.is_empty() || rt.ui_overflow);
+        let show_text = show_info || rt.widgets.values().any(|(b, _)| *b == below);
+        if !show_queue && !show_text {
             return None;
         }
         let colors = cx.theme().colors.clone();
@@ -474,11 +512,7 @@ impl ChatView {
             .min_w(px(0.))
             .gap(px(4.))
             .px(px(12.))
-            .py(px(6.))
-            .when(!colors.is_wallpaper_mode(), |row| {
-                row.bg(colors.element_background).rounded(px(10.))
-            })
-            .map(|row| colors.wallpaper_block(row));
+            .py(px(6.));
         if show_queue {
             body = body.child(
                 h_flex()
@@ -501,18 +535,77 @@ impl ChatView {
                     ),
             );
         }
-        if show_info {
-            let text = rt
-                .title
-                .iter()
-                .chain(rt.statuses.values())
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join("  ·  ");
-            body = body.child(Label::new(text).size(LabelSize::Small).color(Color::Muted));
-        }
-        for (_, text) in rt.widgets.values().filter(|(b, _)| *b == below) {
-            body = body.child(Label::new(text.clone()).size(LabelSize::Small));
+        if show_text {
+            let mut preview = v_flex().flex_1().min_w(px(0.)).gap(px(3.));
+            if show_info {
+                if rt.ui_overflow {
+                    preview = preview.child(
+                        Label::new(t!("log-extension-limit"))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Warning),
+                    );
+                }
+                if rt.title.is_some() || !rt.statuses.is_empty() {
+                    let text = rt
+                        .title
+                        .iter()
+                        .chain(rt.statuses.values())
+                        .map(|s| truncate_chars(s, 160))
+                        .collect::<Vec<_>>()
+                        .join("  ·  ");
+                    preview = preview.child(
+                        div()
+                            .w_full()
+                            .flex_none()
+                            .line_clamp(1)
+                            .text_ellipsis()
+                            .text_size(LabelSize::Small.pixels())
+                            .line_height(LabelSize::Small.line_height())
+                            .text_color(Color::Muted.text(cx))
+                            .child(text),
+                    );
+                }
+            }
+            for (_, text) in rt.widgets.values().filter(|(b, _)| *b == below) {
+                let mut lines = text.lines();
+                let mut sample = lines
+                    .by_ref()
+                    .take(3)
+                    .map(|line| truncate_chars(line, 160))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if lines.next().is_some() {
+                    sample.push('…');
+                }
+                preview = preview.child(
+                    div()
+                        .w_full()
+                        .flex_none()
+                        .line_clamp(3)
+                        .text_ellipsis()
+                        .text_size(LabelSize::Small.pixels())
+                        .line_height(LabelSize::Small.line_height())
+                        .child(sample),
+                );
+            }
+            body = body.child(
+                h_flex().items_start().gap(px(4.)).child(preview).child(
+                    IconButton::new(
+                        if below {
+                            "inspect-pi-below"
+                        } else {
+                            "inspect-pi-above"
+                        },
+                        IconName::Maximize,
+                    )
+                    .size(ButtonSize::Compact)
+                    .icon_size(IconSize::XSmall)
+                    .tooltip(Tooltip::text(t!("log-extension")))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.show_extension_text(window, cx)),
+                    ),
+                ),
+            );
         }
         Some(
             h_flex()
@@ -523,12 +616,21 @@ impl ChatView {
                 .pb(px(6.))
                 .child(
                     div()
-                        .id(if below { "pi-below" } else { "pi-above" })
-                        .w_full()
-                        .max_w(px(self.transcript_width.max(1.)))
-                        .max_h(px(if self.narrow_composer { 64. } else { 96. }))
-                        .overflow_y_scroll()
-                        .child(body),
+                        .w(px(self.transcript_width.max(1.)))
+                        .max_w_full()
+                        .when(!colors.is_wallpaper_mode(), |row| {
+                            row.bg(colors.element_background).rounded(px(10.))
+                        })
+                        .map(|row| colors.wallpaper_block(row))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id(if below { "pi-below" } else { "pi-above" })
+                                .w_full()
+                                .max_h(px(if self.narrow_composer { 64. } else { 96. }))
+                                .overflow_y_scroll()
+                                .child(body),
+                        ),
                 )
                 .into_any_element(),
         )
@@ -538,6 +640,24 @@ impl ChatView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn expanded_widgets_keep_long_status_indentation_and_lines_after_48() {
+        let mut state = Runtime::default();
+        let long = format!("{}结尾", "中".repeat(880));
+        let mut lines = vec!["  标题".to_owned(); 70];
+        lines.push(format!("\t\u{1b}[32m{long}\u{1b}[0m"));
+        state.update_ui(&json!({"method":"setWidget","widgetKey":"large","widgetLines":lines}));
+        state.update_ui(&json!({"method":"setStatus","statusKey":"a","statusText":long}));
+        let all = state.extension_text();
+        assert!(all.starts_with(&long));
+        assert!(all.ends_with(&format!("\t{long}")));
+        assert_eq!(all.matches("  标题").count(), 70);
+        assert!(!all.contains('\u{1b}'));
+        state.update_ui(&json!({"method":"setWidget","widgetKey":"large"}));
+        assert_eq!(state.extension_text(), long);
+        assert_eq!(clean_lines(["你好", "我"].into_iter(), 3), "你好\n…");
+    }
+
     #[test]
     fn widgets_have_identity_placement_and_removal() {
         let mut state = Runtime::default();

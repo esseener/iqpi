@@ -760,6 +760,8 @@ plugin-key-toggle = 切换
 plugin-key-pick = 选择
 # Under a field for a secret such as an API key.
 plugin-secret-note = 只会交给插件，不会发给模型，也不会出现在聊天中
+log-extension = 扩展状态详情
+log-extension-limit = 扩展状态项过多或标识无效，部分未显示。
 plugin-next = 下一步
 plugin-back = 上一步
 # On a view a plugin draws in a tool call, such as a game.
