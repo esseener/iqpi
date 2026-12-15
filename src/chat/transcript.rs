@@ -1,6 +1,6 @@
 //! [INPUT]: 会话行、思考显示偏好、角色气泡样式、Markdown 缓存和选区。
 //! [OUTPUT]: 每轮只显示结果气泡。展开时加载中途说明、思考与工具。
-//! [POS]: 同一条 Pi 回复共享一个限宽容器，短段落和清单复用测量结果。
+//! [POS]: 虚拟列表测高前给正文确定列宽。短段落和清单复用测量结果。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 use super::*;
@@ -12,6 +12,12 @@ const REPLY_LEFT: f32 = 12.;
 const REPLY_RIGHT: f32 = 16.;
 const AVATAR_SIZE: f32 = 32.;
 const AVATAR_GAP: f32 = 8.;
+
+// 列表用最小内容尺寸测高。百分比列宽会让长段落按单字换行测量，
+// 到绘制时才取得真实宽度，导致行尾空出数千像素。
+fn transcript_column(width: f32) -> gpui::Div {
+    v_flex().w(px(width)).min_w(px(0.)).max_w_full()
+}
 
 impl ChatView {
     pub(super) fn render_row(
@@ -45,7 +51,6 @@ impl ChatView {
         let settings = crate::settings::Settings::get(cx);
         let font_size = px(settings.agent_font_size);
         let line_height = px(settings.agent_line_height());
-        let max_width = settings.content_max_width;
         let default_open = details_expanded(cx);
         let key = |part: &str| SharedString::from(format!("{index}:{part}"));
 
@@ -229,10 +234,7 @@ impl ChatView {
                         .px(px(ROW_GUTTER))
                         .py(px(2.))
                         .child(
-                            div()
-                                .w_full()
-                                .min_w(px(0.))
-                                .max_w(px(self.transcript_width))
+                            transcript_column(self.transcript_width)
                                 .overflow_hidden()
                                 .child(details),
                         )
@@ -613,11 +615,8 @@ impl ChatView {
                 4.
             }))
             .child(
-                v_flex()
-                    .min_w(px(0.))
-                    .w_full()
+                transcript_column(self.transcript_width)
                     .gap(px(2.))
-                    .when_some(max_width, |view, width| view.max_w(px(width)))
                     .child(content)
                     .children(actions),
             )
@@ -697,5 +696,20 @@ impl ChatView {
             .border_color(colors.border_variant)
             .children(items)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transcript_height_is_measured_with_the_same_width_as_paint() {
+        for width in [496., 820., 1220.] {
+            let mut column = transcript_column(width);
+            let style = column.style();
+            assert_eq!(style.size.width, Some(px(width).into()));
+            assert_eq!(style.max_size.width, Some(gpui::relative(1.).into()));
+        }
     }
 }

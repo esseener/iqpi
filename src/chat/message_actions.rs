@@ -1,5 +1,5 @@
 //! [INPUT]: 轮次索引、原始消息、Pi 活动状态、GPUI 剪贴板与分支入口。
-//! [OUTPUT]: 复制、编辑、按轮展开过程和动态工作提示。
+//! [OUTPUT]: 复制、编辑、按轮展开过程。折叠时用一行显示最近的公开说明。
 //! [POS]: 结果区只复制当前消息正文。活动提示复用会话时钟，不启动轮询。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -311,18 +311,20 @@ impl ChatView {
             .timeline
             .current()
             .filter(|t| t.details && self.running);
-        let colors = &cx.theme().colors;
         let count = turn.map_or(0, |t| t.tools);
-        let strip = h_flex()
+        let update = turn
+            .and_then(|t| t.update)
+            .and_then(|row| match self.rows.get(row) {
+                Some(Row::Assistant { text, .. }) => Some(sessions::one_line(text, 160)),
+                _ => None,
+            });
+        let status = h_flex()
             .min_w(px(0.))
             .max_w_full()
             .gap(px(8.))
             .pl(px(12.))
             .pr(px(8.))
             .h(px(32.))
-            .when(colors.is_wallpaper_mode(), |bar| {
-                colors.reply_with_radius(bar, 16.)
-            })
             .child(Spinner::new().size(IconSize::Medium).color(Color::Brand))
             .child(
                 div().min_w(px(0.)).child(
@@ -343,6 +345,34 @@ impl ChatView {
                 )
             })
             .when_some(turn, |bar, turn| bar.child(self.process_toggle(turn, cx)));
+        let colors = &cx.theme().colors;
+        let strip = v_flex()
+            .min_w(px(0.))
+            .max_w_full()
+            .when(update.is_some(), |bar| {
+                bar.w(px(self.transcript_width.min(408.)))
+            })
+            .when(colors.is_wallpaper_mode(), |bar| {
+                colors.reply_with_radius(bar, 16.)
+            })
+            .child(status)
+            .when_some(update, |bar, text| {
+                bar.child(
+                    div()
+                        .min_w(px(0.))
+                        .w_full()
+                        .flex_none()
+                        .px(px(14.))
+                        .pb(px(8.))
+                        // 列布局先按最小宽度测量。单行限高让文字在实际宽度下重新排版。
+                        .line_clamp(1)
+                        .text_ellipsis()
+                        .text_size(LabelSize::Small.pixels())
+                        .line_height(LabelSize::Small.line_height())
+                        .text_color(colors.text)
+                        .child(text),
+                )
+            });
         Some(
             h_flex()
                 .w_full()

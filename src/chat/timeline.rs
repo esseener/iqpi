@@ -1,5 +1,5 @@
 //! [INPUT]: 原始会话行、Pi 运行状态、用户展开选择和工具交互。
-//! [OUTPUT]: 增量生成可见列表、活动轮次和原始行到可见位置的映射。
+//! [OUTPUT]: 维护可见行、当前进度短讯和新答复的阅读起点。
 //! [POS]: RPC、会话搜索与分支一直使用原始行号。折叠不删消息，也不测量隐藏行。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -25,6 +25,7 @@ pub(super) struct Turn {
     pub start: usize,
     offset: usize,
     pub answer: Option<usize>,
+    pub update: Option<usize>,
     pub tools: usize,
     pub running_tool: Option<usize>,
     pub stopped: bool,
@@ -181,9 +182,22 @@ impl Timeline {
                         text,
                         thinking,
                         error,
+                        calls_tools,
+                        streaming,
                         ..
                     } => {
                         let thoughts = has_thoughts(thinking, hidden);
+                        // 等消息结束、确认带工具调用后，才把公开说明放进进度条。
+                        // 不预播最终答案，不提取思考或工具输出。
+                        if active
+                            && !turn.open
+                            && !streaming
+                            && *calls_tools
+                            && error.is_none()
+                            && !text.trim().is_empty()
+                        {
+                            turn.update = Some(index);
+                        }
                         if turn.answer == Some(index) {
                             turn.details |= thoughts;
                             if thoughts && turn.open {
@@ -339,7 +353,20 @@ impl ChatView {
             .copied()
             .unwrap_or(previous_len)
             .min(previous_len);
+        let following = self.timeline.live
+            && !self.running
+            && self.list_state.logical_scroll_top().item_ix == self.list_state.item_count();
         self.refresh_rows(dirty, &changed);
+        // 只对原本跟随底部的会话定位。短答复仍由 GPUI 向上补齐，长答复从首行读起。
+        if following
+            && let Some(answer) = self.timeline.current().and_then(|turn| turn.answer)
+            && let Some(item_ix) = self.timeline.position(answer)
+        {
+            self.list_state.scroll_to(gpui::ListOffset {
+                item_ix,
+                offset_in_item: px(0.),
+            });
+        }
     }
 
     fn refresh_rows(&mut self, dirty: usize, changed: &[usize]) {
@@ -439,6 +466,30 @@ mod tests {
         t.rebuild(&rows, 0, false, true, |_| false);
         assert!(!t.items.iter().any(|item| item.kind == Kind::Thoughts));
         assert_eq!(t.position(4), Some(4));
+    }
+
+    #[test]
+    fn progress_uses_only_the_latest_finished_public_tool_preamble() {
+        let mut rows = trip();
+        let mut t = Timeline::default();
+        t.rebuild(&rows, 0, true, false, |_| false);
+        assert_eq!(t.current().unwrap().update, Some(1));
+        assert_eq!(visible(&t), [(0, Kind::Message)]);
+        if let Row::Assistant { streaming, .. } = &mut rows[1] {
+            *streaming = true;
+        }
+        t.rebuild(&rows, 1, true, false, |_| false);
+        assert_eq!(t.current().unwrap().update, None);
+        rows.insert(4, trip().remove(1));
+        t.rebuild(&rows, 4, true, true, |_| false);
+        assert_eq!(t.current().unwrap().update, Some(4));
+        t.choices.insert(0, true);
+        t.rebuild(&rows, 0, true, false, |_| false);
+        assert_eq!(t.current().unwrap().update, None);
+        t.choices.clear();
+        t.rebuild(&rows, rows.len(), false, false, |_| false);
+        assert_eq!(t.current().unwrap().update, None);
+        assert_eq!(visible(&t), [(0, Kind::Message), (5, Kind::Message)]);
     }
 
     #[test]
