@@ -1,5 +1,5 @@
 //! [INPUT]: Pi 工具参数、partialResult、toolResult 与手动 bash 的流式输出。
-//! [OUTPUT]: 保留输出、参数、结构化详情和退出状态。手动命令按增量计行，预览不改正文。
+//! [OUTPUT]: 保留输出、参数、用量与执行阶段专有数据。手动命令按增量计行，预览不改正文。
 //! [POS]: 实时事件与 get_messages 共用同一转换。只在用户查看日志时读取文件。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -35,7 +35,7 @@ pub(super) struct ToolLog {
     // bash_execution_update 是增量，工具的 partialResult 则是快照。
     stream: String,
     breaks: usize,
-    receipt: Option<u64>,
+    receipt: Option<(u64, u64)>,
     pub omitted: usize,
 }
 
@@ -48,15 +48,46 @@ fn describe(value: &Value) -> Arc<str> {
     }
 }
 
+fn result_details(result: &Value) -> Arc<str> {
+    let extra = ["structuredContent", "usage", "terminate"];
+    if extra.iter().all(|key| result[*key].is_null()) {
+        return describe(&result["details"]);
+    }
+    // 只展示 Pi 的公开结果字段。参数、图片和会话标识不在这里重复序列化。
+    let fields = ["details"]
+        .into_iter()
+        .chain(extra)
+        .filter(|key| !result[*key].is_null())
+        .map(|key| (key, &result[key]))
+        .collect::<BTreeMap<_, _>>();
+    Arc::from(serde_json::to_string_pretty(&fields).unwrap_or_default())
+}
+
 impl ToolLog {
     /// 终态只记内容摘要。大图片不会为了和相邻回执比较而另存一份。
     pub fn accept_result(&mut self, result: &Value) -> bool {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut hasher = DefaultHasher::new();
         result.as_str().hash(&mut hasher);
-        result["content"].hash(&mut hasher);
+        // 无正文的工具在 Pi 的最终消息里会补上空数组。
+        result
+            .get("content")
+            .filter(|value| !value.is_null() && !value.as_array().is_some_and(Vec::is_empty))
+            .hash(&mut hasher);
         result["details"].hash(&mut hasher);
-        let key = hasher.finish();
+        result["usage"].hash(&mut hasher);
+        let common = hasher.finish();
+        // 1.10 的 toolResult 省略结构化结果和提前结束标记。同一回执保留执行时的完整记录。
+        if result["role"] == "toolResult"
+            && result.get("structuredContent").is_none()
+            && result.get("terminate").is_none()
+            && self.receipt.is_some_and(|(previous, _)| previous == common)
+        {
+            return false;
+        }
+        result["structuredContent"].hash(&mut hasher);
+        result["terminate"].hash(&mut hasher);
+        let key = (common, hasher.finish());
         self.receipt.replace(key) != Some(key)
     }
 
@@ -94,7 +125,7 @@ impl ToolLog {
         };
         self.text = Arc::from(text);
         let details = &result["details"];
-        self.details = describe(details);
+        self.details = result_details(result);
         self.exit_code = details["exitCode"].as_i64();
         self.cancelled = details["cancelled"] == true;
         self.file = details["fullOutputPath"].as_str().map(PathBuf::from);
@@ -200,6 +231,50 @@ mod tests {
         assert!(log.accept_result(&receipt));
         receipt["details"]["n"] = json!(2);
         assert!(log.accept_result(&receipt));
+    }
+
+    #[test]
+    fn execution_only_fields_survive_the_shorter_pi_message() {
+        let mut log = ToolLog::default();
+        let mut result = json!({
+            "details":{"exitCode":0}, "content":[{"type":"text","text":"完成"}],
+            "structuredContent":{"rows":[1,2]}, "terminate":true, "usage":{"totalTokens":18}
+        });
+        assert!(log.accept_result(&result));
+        assert_eq!(log.record(&result, false), "完成");
+        assert_eq!(log.exit_code, Some(0));
+        let extra = serde_json::from_str::<Value>(&log.details).unwrap();
+        for key in ["details", "structuredContent", "terminate", "usage"] {
+            assert_eq!(extra[key], result[key], "{key}");
+        }
+        assert!(!log.accept_result(&result));
+        result["structuredContent"]["rows"] = json!([3]);
+        assert!(log.accept_result(&result));
+        log.record(&result, false);
+        let mut message = result.as_object().unwrap().clone();
+        message.remove("structuredContent");
+        message.remove("terminate");
+        message.insert("role".into(), json!("toolResult"));
+        let mut message = Value::Object(message);
+        assert!(!log.accept_result(&message));
+        message["usage"]["totalTokens"] = json!(21);
+        assert!(log.accept_result(&message));
+        log.record(&message, false);
+        let revised = serde_json::from_str::<Value>(&log.details).unwrap();
+        assert_eq!(revised["usage"]["totalTokens"], 21);
+    }
+
+    #[test]
+    fn normalized_empty_content_keeps_a_data_only_tool_visible() {
+        let mut log = ToolLog::default();
+        let result = json!({"structuredContent":{"value":"0"}, "terminate":false});
+        assert!(log.accept_result(&result));
+        assert!(log.record(&result, false).is_empty());
+        assert!(log.has_fields());
+        assert!(!log.accept_result(&json!({"role":"toolResult", "content":[]})));
+        let extra = serde_json::from_str::<Value>(&log.details).unwrap();
+        assert_eq!(extra["structuredContent"], result["structuredContent"]);
+        assert_eq!(extra["terminate"], false);
     }
 
     #[test]
