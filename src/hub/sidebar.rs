@@ -1,5 +1,5 @@
 //! [INPUT]: 已核对的 Pi 会话路径、活动状态和本机 state.json。
-//! [OUTPUT]: 计算分区、顺序、未读与到期时间。发送后绑定组内草稿。单条和批量整理共用撤销。
+//! [OUTPUT]: 计算分区、分组、顺序、未读与到期时间。绑定组内草稿和新分支。整理操作共用撤销。
 //! [POS]: 分区和分组不移动 Pi 文件。旧 hiddenSessions 兼容映射为本地归档。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -317,6 +317,23 @@ impl Sidebar {
         file.and_then(|path| self.marks.get(path))
             .cloned()
             .unwrap_or_default()
+    }
+
+    pub fn inherit_group(&mut self, parent: &Path, file: &Path) -> bool {
+        if parent.parent() != file.parent() || self.marks.contains_key(file) {
+            return false;
+        }
+        let source = self.marks.get(parent);
+        let lane = match source.map(|mark| mark.lane) {
+            None | Some(Lane::Archived) => return false,
+            Some(Lane::Pinned) => Lane::Pinned,
+            _ => Lane::Active,
+        };
+        let Some(child) = source.and_then(|m| Mark::group_draft(lane, &m.group)) else {
+            return false;
+        };
+        self.store(file.to_owned(), child);
+        true
     }
 
     pub fn forget(&mut self, file: &Path) {
@@ -642,6 +659,22 @@ mod tests {
         for lane in [Lane::Archived, Lane::Snoozed, Lane::Settled, Lane::Working] {
             assert!(Mark::group_draft(lane, "日程").is_none());
         }
+    }
+
+    #[test]
+    fn branch_inherits_only_the_group_in_its_own_session_directory() {
+        let mut state = Sidebar::from_state(&json!({"sessionLayout":{"items":[
+            {"file":"a/src","group":"日程","section":"snoozed","wakeAt":9,"unread":true}
+        ]}}));
+        let (source, child) = (Path::new("a/src"), Path::new("a/new"));
+        assert!(!state.inherit_group(source, Path::new("b/new")));
+        assert!(state.inherit_group(source, child));
+        assert!(!state.inherit_group(source, child));
+        assert_eq!(
+            state.mark(Some(child)),
+            Mark::group_draft(Lane::Active, "日程").unwrap()
+        );
+        assert!(state.mark(Some(source)).unread);
     }
 
     #[test]

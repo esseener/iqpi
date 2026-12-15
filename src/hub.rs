@@ -1,5 +1,5 @@
 //! [INPUT]: GPUI 窗口尺寸、壁纸投影与调节控件、会话、Pi 安装信息和设置。
-//! [OUTPUT]: 按 Pi 事件更新侧栏。多选和组内草稿只在窗口中生效。关闭前由 closing 核对未发内容。
+//! [OUTPUT]: 按 Pi 事件更新侧栏并继承分组。多选和组内草稿只在窗口生效。关闭前核对未发内容。
 //! [POS]: 按启动配置隔离首页状态。Windows 会话每帧重新登记输入焦点。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -2056,6 +2056,14 @@ impl HubView {
             ChatEvent::NewSession => {
                 let workspace = chat.read(cx).workspace().to_path_buf();
                 self.start_chat(&workspace, None, cx);
+            }
+            ChatEvent::Branched { parent, file } => {
+                if chat.read(cx).session_file() == Some(file.as_path())
+                    && self.sidebar.inherit_group(parent, file)
+                {
+                    self.save(cx);
+                    cx.notify();
+                }
             }
             ChatEvent::InstallationChanged => {
                 let key = self.setup_key(chat.read(cx).workspace(), cx);

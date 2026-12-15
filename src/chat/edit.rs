@@ -1,5 +1,5 @@
 //! [INPUT]: 会话正文、输入栏独立草稿和 Pi 活动分支回执。
-//! [OUTPUT]: 编辑、取消和从选中消息重发。区分保留的原图和本次新增的图片。
+//! [OUTPUT]: 编辑、取消和从选中消息重发。分叉后携带原会话路径。区分原图和新增图片。
 //! [POS]: 确认发送前不改变会话。按请求编号匹配查找、分叉和回放三个阶段。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -291,12 +291,13 @@ impl ChatView {
                     return true;
                 }
                 // 等新会话状态和历史回执到达再发送，防止行号错位或在旧会话误发。
-                self.reload_transcript(cx).map(|id| Request {
-                    id,
-                    stage: Stage::History,
-                    text,
-                    images,
-                })
+                self.reload_transcript(self.session_file.clone(), cx)
+                    .map(|id| Request {
+                        id,
+                        stage: Stage::History,
+                        text,
+                        images,
+                    })
             }
             Stage::History => {
                 let Some(messages) = data["messages"].as_array() else {

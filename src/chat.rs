@@ -1,5 +1,5 @@
 //! [INPUT]: 单个 Pi RPC 进程、编辑器、壁纸主题和插件事件。
-//! [OUTPUT]: 查询会话、模型和命令。同步图文草稿与工具回执。向侧栏提供等待状态和未发内容标记。
+//! [OUTPUT]: 同步会话、模型、命令、草稿和工具回执。向侧栏报告分叉、等待和未发内容。
 //! [POS]: 会话限制渲染缓存。内核更新后只重启空闲会话。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -264,6 +264,8 @@ pub enum ChatEvent {
     InstallationChanged,
     /// `/new`: start a new session in the same project.
     NewSession,
+    /// Pi 已确认分叉后的文件。仅用于当前项目的分组继承。
+    Branched { parent: PathBuf, file: PathBuf },
     /// A session link in a tool call was clicked; `workspace` is a project
     /// in the sidebar.
     OpenSession { workspace: PathBuf, file: PathBuf },
@@ -523,6 +525,7 @@ pub struct ChatView {
     jumping: Option<Jumping>,
     /// The session switched to a fork; the sidebar should reload its list.
     forked: bool,
+    branch_state: Option<(String, PathBuf)>,
     /// Built-in commands plus pi's (`get_commands`).
     slash_commands: Vec<slash::SlashCommand>,
     dynamic_commands: Option<usize>,
@@ -709,6 +712,7 @@ impl ChatView {
             forking: None,
             jumping: None,
             forked: false,
+            branch_state: None,
             slash_commands: slash::builtin(),
             dynamic_commands: None,
             runtime: runtime::Runtime::default(),
@@ -1184,6 +1188,7 @@ impl ChatView {
         self.forking = None;
         self.jumping = None;
         self.forked = false;
+        self.branch_state = None;
         self.compacting = false;
         self.navigating = None;
         self.answer_clock = None;
@@ -1611,6 +1616,9 @@ impl ChatView {
             .navigating
             .as_ref()
             .is_some_and(|(id, _)| record["id"].as_str() == Some(id.as_str()));
+        let branch = self.branch_state.take_if(|(id, _)| {
+            command == "get_state" && record["id"].as_str() == Some(id.as_str())
+        });
         if record["success"].as_bool() == Some(false) {
             if command == "get_messages" {
                 self.loading_history = false;
@@ -1649,6 +1657,15 @@ impl ChatView {
                 self.session_name = data["sessionName"].as_str().map(str::to_string);
                 self.session_file = data["sessionFile"].as_str().map(PathBuf::from);
                 self.session_id = data["sessionId"].as_str().map(str::to_owned);
+                if let Some((_, parent)) = branch
+                    && let Some(file) = &self.session_file
+                    && file != &parent
+                {
+                    cx.emit(ChatEvent::Branched {
+                        parent,
+                        file: file.clone(),
+                    });
+                }
                 if first_state {
                     self.poll_model_profile(cx);
                 }
@@ -1703,7 +1720,7 @@ impl ChatView {
                         self.composer
                             .update(cx, |composer, cx| composer.set_text(text, cx));
                     }
-                    self.reload_transcript(cx);
+                    self.reload_transcript(None, cx);
                 }
             }
             "get_commands" => {
@@ -2060,7 +2077,11 @@ impl ChatView {
     }
 
     /// Reloads the transcript after pi moved to another point or session.
-    fn reload_transcript(&mut self, cx: &mut Context<Self>) -> Option<String> {
+    fn reload_transcript(
+        &mut self,
+        parent: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
         self.log_viewer = None;
         self.first_user_title = None;
         self.history_loaded = false;
@@ -2072,7 +2093,14 @@ impl ChatView {
             .update(cx, |selection, cx| selection.clear(cx));
         self.needs_list_reset = true;
         self.forked = true;
-        self.send_all([json!({ "type": "get_state" })]);
+        // 仅分叉或复制携带父会话。树跳转、配置刷新和其他状态回执不能触发分组继承。
+        self.branch_state = match self.send(json!({ "type": "get_state" })) {
+            Ok(id) => parent.map(|file| (id, file)),
+            Err(error) => {
+                self.push_notice(Tone::Error, error);
+                None
+            }
+        };
         self.request_history()
     }
 
@@ -2478,7 +2506,7 @@ impl ChatView {
                 composer.clear(cx);
             }
         });
-        self.reload_transcript(cx);
+        self.reload_transcript(self.session_file.clone(), cx);
     }
 
     fn toggle_thought(&mut self, row: usize, thought: usize, cx: &mut Context<Self>) {
