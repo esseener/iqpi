@@ -1,6 +1,6 @@
-<p align="center"><img src="site/img/icon-512.png" width="112" height="112" alt="iqpi"></p>
-
-<h1 align="center">iqpi</h1>
+<p align="center">
+  <img src="site/img/iqpi-lockup.png" width="392" alt="iqpi">
+</p>
 
 <p align="center">让 Pi 住进你的桌面。</p>
 <p align="center">
