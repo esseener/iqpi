@@ -1,5 +1,5 @@
 //! [INPUT]: 活动会话、左右面板、系统窗口命中区、金箔贴图和主题。
-//! [OUTPUT]: 单击标志切换左栏。右键和更多菜单共用当前会话的助理菜单。
+//! [OUTPUT]: 单击标志切换左栏。右键和更多菜单共用助理菜单。自绘关闭按钮交给主窗口确认。
 //! [POS]: 标题栏空白可拖动。Windows 按钮保留系统命中区，高亮内收至圆角底板。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -651,7 +651,7 @@ fn render_window_controls(window: &Window, cx: &App) -> Option<AnyElement> {
             .child(
                 IconButton::new("window-close", IconName::Close)
                     .tooltip(Tooltip::text(t!("titlebar-close")))
-                    .on_click(|_, window, _| window.remove_window()),
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::Quit), cx)),
             )
             .into_any_element(),
     )

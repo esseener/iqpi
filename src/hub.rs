@@ -1,5 +1,5 @@
 //! [INPUT]: GPUI 窗口尺寸、壁纸投影与调节控件、会话、Pi 安装信息和设置。
-//! [OUTPUT]: 协调工作区和会话。按 Pi 事件更新侧栏。多选和未发送的组内草稿只在窗口中生效。
+//! [OUTPUT]: 按 Pi 事件更新侧栏。多选和组内草稿只在窗口中生效。关闭前由 closing 核对未发内容。
 //! [POS]: 按启动配置隔离首页状态。Windows 会话每帧重新登记输入焦点。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -69,6 +69,7 @@ actions!(
     ]
 );
 
+mod closing;
 mod login;
 mod panels;
 mod pi_engine;
@@ -480,6 +481,7 @@ pub struct HubView {
     session_menu: Option<SessionMenu>,
     /// 未打开会话时，删除确认框暂时取代居中的项目欢迎卡片。
     confirming_delete: bool,
+    confirming_close: bool,
     /// Linux has no menu bar: Settings, updates and Quit live in this menu,
     /// opened from the title bar. Holds where it opens.
     app_menu: Option<title_bar::TitleMenu>,
@@ -549,6 +551,7 @@ impl HubView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::protect_window(window, cx);
         // "theme": "system" follows the system light and dark mode.
         cx.observe_window_appearance(window, |_, window, cx| {
             settings::apply_theme_for(window.appearance(), cx)
@@ -722,6 +725,7 @@ impl HubView {
             selection: session_selection::Selection::default(),
             session_menu: None,
             confirming_delete: false,
+            confirming_close: false,
             app_menu: None,
             app_menu_closed_at: None,
             renaming: None,
@@ -2367,11 +2371,12 @@ impl HubView {
         );
         let quit = item("app-menu-quit", t!("hub-quit"), Some("⌘Q")).on_mouse_down(
             MouseButton::Left,
-            |_, window, cx| {
+            cx.listener(|this, _, window, cx| {
                 window.prevent_default();
                 cx.stop_propagation();
-                cx.quit();
-            },
+                this.app_menu = None;
+                this.request_quit(window, cx);
+            }),
         );
         deferred(
             anchored()
@@ -2788,81 +2793,6 @@ impl HubView {
         }
     }
 
-    /// Closes every open session, asking first while pi is working in any.
-    fn confirm_close_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let chats = self.open_chats();
-        if chats.iter().any(|chat| chat.read(cx).in_terminal()) {
-            self.notice = Some((t!("terminal-in-use"), Color::Warning));
-            cx.notify();
-            return;
-        }
-        let running = chats
-            .iter()
-            .filter(|chat| chat.read(cx).is_running())
-            .count();
-        if running == 0 {
-            for chat in &chats {
-                self.close_chat(chat, cx);
-            }
-            return;
-        }
-        let question = t!("hub-close-all-question", count = running);
-        let answer = window.prompt(
-            gpui::PromptLevel::Warning,
-            &question,
-            Some(&t!("hub-close-all-about")),
-            &crate::ui::prompt::confirm_actions(t!("hub-close-all")),
-            cx,
-        );
-        cx.spawn(async move |this, cx| {
-            if answer.await.ok() != Some(0) {
-                return;
-            }
-            this.update(cx, |this, cx| {
-                for chat in &chats {
-                    this.close_chat(chat, cx);
-                }
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Closes an open session, asking first while pi is working in it.
-    fn confirm_close(
-        &mut self,
-        view: Entity<ChatView>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if view.read(cx).in_terminal() {
-            self.notice = Some((t!("terminal-in-use"), Color::Warning));
-            cx.notify();
-            return;
-        }
-        if !view.read(cx).is_running() {
-            self.close_chat(&view, cx);
-            return;
-        }
-        let answer = window.prompt(
-            gpui::PromptLevel::Warning,
-            &t!(
-                "hub-close-question",
-                title = sessions::one_line(&view.read(cx).title(), 60)
-            ),
-            Some(&t!("hub-close-about")),
-            &crate::ui::prompt::confirm_actions(t!("hub-close")),
-            cx,
-        );
-        cx.spawn(async move |this, cx| {
-            if answer.await.ok() != Some(0) {
-                return;
-            }
-            this.update(cx, |this, cx| this.close_chat(&view, cx)).ok();
-        })
-        .detach();
-    }
-
     /// Stops the session's pi (dropping the chat closes its stdin) and keeps
     /// the session file, so it can be opened again from the sidebar.
     fn close_chat(&mut self, view: &Entity<ChatView>, cx: &mut Context<Self>) {
@@ -2917,13 +2847,22 @@ impl HubView {
         }
         self.confirming_delete = true;
         cx.notify();
+        let mut detail = t!("hub-delete-about");
+        if row
+            .open_chat
+            .as_ref()
+            .is_some_and(|chat| chat.read(cx).has_unsent(cx))
+        {
+            detail.push('\n');
+            detail.push_str(&t!("hub-unsent-warning"));
+        }
         let answer = window.prompt(
             gpui::PromptLevel::Critical,
             &t!(
                 "hub-delete-question",
                 title = sessions::one_line(&row.title, 60)
             ),
-            Some(&t!("hub-delete-about")),
+            Some(&detail),
             &crate::ui::prompt::confirm_actions(t!("hub-delete-confirm")),
             cx,
         );

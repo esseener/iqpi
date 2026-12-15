@@ -1,6 +1,6 @@
 //! [INPUT]: GPUI 应用、HubView、主题确认框与各模块初始化入口。
 //! [OUTPUT]: 创建 iqpi 主窗口。Linux 使用已注册的桌面图标标识。
-//! [POS]: 进程入口把菜单动作交给当前窗口。
+//! [POS]: 进程入口把菜单和退出动作交给主窗口。保留未发送内容的确认机会。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 // A release build is a window app: started from Explorer it must not open a
@@ -152,7 +152,18 @@ fn main() {
         cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
         cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
         cx.on_action(|_: &About, _cx| {});
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &Quit, cx| {
+            // 菜单和 Alt+F4 共用会话检查。等按键派发结束再借用窗口。
+            cx.defer(|cx| {
+                if let Some(window) = cx.windows().iter().find_map(|w| w.downcast::<HubView>()) {
+                    window
+                        .update(cx, |hub, window, cx| hub.request_quit(window, cx))
+                        .ok();
+                } else {
+                    cx.quit();
+                }
+            });
+        });
         updater::AutoUpdater::init(cx);
         cx.set_menus(app_menus());
         // The menus are in the language of the interface.

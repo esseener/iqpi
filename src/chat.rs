@@ -1,5 +1,5 @@
 //! [INPUT]: 单个 Pi RPC 进程、编辑器、壁纸主题和插件事件。
-//! [OUTPUT]: 连接即查询会话、模型和命令。同步图文草稿、工具回执和侧栏等待状态。
+//! [OUTPUT]: 查询会话、模型和命令。同步图文草稿与工具回执。向侧栏提供等待状态和未发内容标记。
 //! [POS]: 会话限制渲染缓存。内核更新后只重启空闲会话。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -1070,11 +1070,23 @@ impl ChatView {
         }
     }
 
+    pub fn has_unsent(&self, cx: &App) -> bool {
+        let composer = self.composer.read(cx);
+        self.editing.is_some()
+            || self.attaching
+            || self.pending_draft.is_some()
+            || self.runtime.pending() > 0
+            || !composer.text().is_empty()
+            || composer.images().next().is_some()
+            || self
+                .dialog
+                .as_ref()
+                .is_some_and(|d| !d.saved_draft.text().is_empty())
+            || self.rows.iter().any(|r| matches!(r, Row::Unsent { .. }))
+    }
+
     pub fn can_archive(&self, cx: &App) -> bool {
-        self.can_reload_after_update()
-            && !self.in_terminal()
-            && self.composer.read(cx).text().is_empty()
-            && !self.rows.iter().any(|r| matches!(r, Row::Unsent { .. }))
+        self.can_reload_after_update() && !self.in_terminal() && !self.has_unsent(cx)
     }
 
     pub fn can_reload_after_update(&self) -> bool {

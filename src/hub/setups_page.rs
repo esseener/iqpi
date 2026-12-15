@@ -1,5 +1,5 @@
 //! [INPUT]: 项目路径、启动配置和提供方状态。
-//! [OUTPUT]: 提供项目菜单中的重载和移除操作。切换、编辑启动配置。
+//! [OUTPUT]: 重载项目、切换或编辑启动配置。移除项目前核对未发送的会话内容。
 //! [POS]: 项目菜单与模型设置共用同一配置源。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -202,9 +202,9 @@ impl HubView {
         .when(!running, |item| {
             item.on_click(cx.listener({
                 let project = menu.project.clone();
-                move |this, _, _, cx| {
+                move |this, _, window, cx| {
                     this.project_menu = None;
-                    this.remove_workspace(&project, cx);
+                    this.confirm_remove(project.clone(), window, cx);
                     cx.notify();
                 }
             }))
