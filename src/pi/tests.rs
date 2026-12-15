@@ -6,6 +6,25 @@
 use super::*;
 
 #[test]
+fn default_launch_leaves_the_terminal_profile_in_control() {
+    let launch = Launch::default();
+    assert!(
+        !launch
+            .environment(Path::new("pi"))
+            .iter()
+            .any(|(key, _)| key == "PI_CODING_AGENT_DIR")
+    );
+    let expected = std::env::var_os("PI_CODING_AGENT_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| crate::setups::expand(&dir.to_string_lossy()))
+        .or_else(|| crate::sessions::home_directory().map(|p| p.join(".pi/agent")));
+    assert_eq!(launch.agent_directory(), expected);
+    let scope = crate::pi_config::PiScope::for_project(None, &launch, None);
+    assert_eq!(scope.agent_dir(), expected);
+    assert!(!scope.has_distinct_scopes());
+}
+
+#[test]
 fn agent_directory_matches_process_precedence_and_honors_end_of_options() {
     let launch = Launch {
         agent_dir: Some("own".into()),

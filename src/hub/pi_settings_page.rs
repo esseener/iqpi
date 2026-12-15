@@ -1,6 +1,6 @@
 //! [INPUT]: PiScope、pi_config 与设置弹窗状态。
 //! [OUTPUT]: 按项目校验并保存字段，把本轮最后的即时选项发给同目录会话。
-//! [POS]: 内核页和包页共用配置。只同步可移植偏好。
+//! [POS]: 默认配置即终端 Pi。仅显式另选目录时才提供跨目录同步。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 use std::collections::HashMap;
@@ -558,7 +558,7 @@ impl HubView {
         };
         let from = &page.pi.scope;
         let to = match from {
-            PiScope::IqpiAgent | PiScope::Setup { .. } => &PiScope::TerminalGlobal,
+            PiScope::Setup { .. } => &PiScope::TerminalGlobal,
             PiScope::TerminalGlobal => &page.pi.project_scope,
         };
         match pi_config::sync_preferences(from, to) {
@@ -613,11 +613,10 @@ impl HubView {
         };
 
         let other_label = match scope {
-            PiScope::IqpiAgent | PiScope::Setup { .. } => t!("pi-cfg-sync-to-terminal"),
-            PiScope::TerminalGlobal if matches!(page.pi.project_scope, PiScope::Setup { .. }) => {
+            PiScope::Setup { .. } => t!("pi-cfg-sync-to-terminal"),
+            PiScope::TerminalGlobal => {
                 t!("pi-cfg-sync-profile", name = page.pi.project_scope.label())
             }
-            PiScope::TerminalGlobal => t!("pi-cfg-sync-to-iqpi"),
         };
 
         v_flex()

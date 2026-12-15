@@ -5,7 +5,7 @@
 - `brand-frame.rs` 金色笔触等宽拉高 10%。红点保持圆形。线性光保留纸纹。
 - `brand-icons.rs` 生成并校验应用图标、站点箔面和分享图。
 - `bundle-linux.sh` 从 iqpi 构建 Linux 包。保留桌面入口与图标名。
-- `bundle-windows.ps1` 构建 iqpi 便携包。只归档程序、许可和空目录。
+- `bundle-windows.ps1` 只归档程序、许可和空 data 目录。沿用终端 Pi。
 - `bundle.sh` 从 iqpi 构建 macOS 应用。保留包内程序名。
 - `changelog-template.html` 提供更新日志页面布局。
 - `changelog.py` 从提交信息提取发行变更。

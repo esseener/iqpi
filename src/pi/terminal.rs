@@ -1,5 +1,5 @@
 //! [INPUT]: 已确认的 Pi 进程路径、配置环境、当前项目和会话文件。
-//! [OUTPUT]: 为原生会话和资源选择器构造独立终端。会话沿用 RPC 的技能隔离规则。
+//! [OUTPUT]: 校验会话交接参数。为原生会话和资源选择器构造独立终端。
 //! [POS]: 只接收结构化启动参数。聊天内容和动态命令名绝不进入命令行。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -9,8 +9,12 @@ use std::process::Command;
 use super::Installation;
 
 pub fn supported(installation: &Installation) -> bool {
+    supports_handoff(&installation.launch.args)
+}
+
+pub(crate) fn supports_handoff(args: &[String]) -> bool {
     // 不能将启动配置中的会话选择器或批处理模式带入第二个写入者。
-    !installation.launch.args.iter().any(|arg| {
+    !args.iter().any(|arg| {
         let flag = arg.split('=').next().unwrap_or("");
         matches!(
             flag,
@@ -80,7 +84,6 @@ pub fn interactive(
     }
     let mut command = console(installation)?;
     command.current_dir(workspace);
-    super::apply_skill_scope(&mut command, installation);
     command
         .args(&installation.launch.args)
         .arg("--session")

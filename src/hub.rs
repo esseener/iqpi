@@ -1,6 +1,6 @@
 //! [INPUT]: GPUI 窗口尺寸、壁纸投影与调节控件、会话、Pi 安装信息和设置。
 //! [OUTPUT]: 协调工作区、会话、主题确认框、顶部菜单和设置。按配置记录上次确认的 Pi 版本。
-//! [POS]: 主窗口持有各启动配置独立的运行状态。
+//! [POS]: 主窗口按启动配置隔离安装、更新与首页模型状态。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 //! Root view: side panels (projects and sessions, files, changes)
@@ -74,6 +74,7 @@ mod pi_engine;
 mod pi_extra;
 mod pi_monitor;
 mod pi_packages;
+mod pi_profile;
 mod pi_settings_page;
 mod pi_status;
 mod reload;
@@ -222,6 +223,7 @@ static CHECKING: InstallationState = InstallationState::Checking;
 /// What the app knows about the pi of one setup (see `setups.rs`).
 struct SetupState {
     installation: InstallationState,
+    profile: pi_profile::Home,
     /// Available pi and extension updates (applied only on request).
     updates: pi_updates::Updates,
     monitor: pi_monitor::Monitor,
@@ -234,6 +236,7 @@ impl SetupState {
     fn new() -> Self {
         Self {
             installation: InstallationState::Checking,
+            profile: pi_profile::Home::default(),
             updates: pi_updates::Updates::default(),
             monitor: pi_monitor::Monitor::default(),
             changed_from: None,
@@ -552,10 +555,12 @@ impl HubView {
         cx.observe_window_activation(window, |this: &mut Self, window, cx| {
             if window.is_window_active() {
                 this.poll_pi(cx);
+                this.poll_visible_profile(cx);
             }
         })
         .detach();
         Self::start_pi_monitor(cx);
+        Self::start_profile_monitor(cx);
         let state_path = state_file_path();
         let expanded = state_path.as_deref().is_some_and(load_expand_details);
         cx.set_global(DetailsExpanded { expanded });
@@ -933,6 +938,7 @@ impl HubView {
             setup._updates_task = Task::ready(());
             setup.updates = pi_updates::Updates::default();
             setup.monitor = pi_monitor::Monitor::default();
+            setup.profile = pi_profile::Home::default();
         }
         setup.installation = state;
         // The app only updates itself to a release that supports every pi
@@ -1086,6 +1092,9 @@ impl HubView {
                                     Some((path, None)) => this.start_chat(&path, None, cx),
                                     None => {}
                                 }
+                            }
+                            if this.viewed_setup(cx) == key {
+                                this.poll_visible_profile(cx);
                             }
                         }
                         Err(error) => {
@@ -1983,6 +1992,15 @@ impl HubView {
     /// Spinners in the sidebar. A running active chat already re-renders the
     /// hub (notifying a view also dirties its ancestors), so it does not count.
     fn sidebar_is_animating(&self, cx: &App) -> bool {
+        if self.active_chat.is_none()
+            && !self.showing_settings()
+            && self
+                .setups
+                .get(&self.viewed_setup(cx))
+                .is_some_and(|s| s.profile.loading())
+        {
+            return true;
+        }
         self.setups
             .values()
             .any(|setup| matches!(setup.installation, InstallationState::Checking))

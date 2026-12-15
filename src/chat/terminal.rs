@@ -1,6 +1,6 @@
 //! [INPUT]: 终端切换请求、窗口内选择、当前进程、项目和会话文件。
 //! [OUTPUT]: 等待旧连接退出，按需运行原生终端，再用 RPC 读取同一会话。
-//! [POS]: 终端交接和普通重载共用进程互斥。终端命令由用户亲自输入。
+//! [POS]: 终端、模型刷新和普通重载共用进程互斥。仅刷新模型时保留选模器。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 use super::*;
@@ -155,7 +155,11 @@ impl ChatView {
         let Connection::Ready(process) = std::mem::replace(&mut self.connection, next) else {
             unreachable!()
         };
-        self.close_popovers(cx);
+        if matches!(self.available_models, Catalog::Reconnecting) {
+            self.close_usage(cx);
+        } else {
+            self.close_popovers(cx);
+        }
         self.tree = None;
         self.fail_plugin_calls(cx);
         self.received_state = false;
@@ -191,6 +195,8 @@ impl ChatView {
                             t!("pi-stop-failed")
                         };
                         this.connection = Connection::Failed(message);
+                        this.available_models = Catalog::Idle;
+                        this.model_picker = None;
                         this.running = false;
                         this.pending_prompt = false;
                         this.runtime = runtime::Runtime::default();

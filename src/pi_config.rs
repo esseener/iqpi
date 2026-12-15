@@ -3,7 +3,7 @@
 //! [POS]: 设置弹窗的配置边界，保留非目标字段。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
-//! 所有读写均以选中的配置目录为准。便携、命名、终端配置可以共存。
+//! 默认使用终端 Pi 的配置目录。仅显式命名配置可选择其他目录。
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -14,17 +14,14 @@ use crate::pi::registry::{download_json, npm_name};
 pub use crate::pi::settings_file::read as read_settings;
 use crate::pi::{Installation, Launch};
 use crate::platform;
-use crate::sessions;
 
 /// Which Pi configuration directory is being edited / managed.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum PiScope {
-    /// iqpi's isolated agent directory (`<exe_dir>/agent`, e.g. `D:\iqpi\agent`).
-    #[default]
-    IqpiAgent,
     /// 用户为当前项目选定的命名配置。
     Setup { name: String, directory: PathBuf },
-    /// Global terminal Pi directory (`~/.pi/agent`).
+    /// 终端 Pi 使用的环境变量或用户目录。
+    #[default]
     TerminalGlobal,
 }
 
@@ -36,14 +33,13 @@ impl PiScope {
                 directory: project.map_or_else(|| directory.clone(), |path| path.join(&directory)),
             }
         } else {
-            Self::IqpiAgent
+            Self::TerminalGlobal
         }
     }
 
     pub fn label(&self) -> String {
         match self {
             Self::Setup { name, .. } => name.clone(),
-            Self::IqpiAgent => t!("pi-scope-iqpi"),
             Self::TerminalGlobal => t!("pi-scope-terminal"),
         }
     }
@@ -51,10 +47,7 @@ impl PiScope {
     pub fn agent_dir(&self) -> Option<PathBuf> {
         match self {
             Self::Setup { directory, .. } => Some(directory.clone()),
-            Self::IqpiAgent => Launch::default().agent_directory(),
-            Self::TerminalGlobal => {
-                sessions::home_directory().map(|home| home.join(".pi").join("agent"))
-            }
+            Self::TerminalGlobal => Launch::default().agent_directory(),
         }
     }
 
@@ -62,7 +55,7 @@ impl PiScope {
         Some(self.agent_dir()?.join("settings.json"))
     }
 
-    /// True when `IqpiAgent` and `TerminalGlobal` point to two distinct folders.
+    /// 仅显式另选目录的项目需要跨配置操作。
     pub fn has_distinct_scopes(&self) -> bool {
         match (self.agent_dir(), Self::TerminalGlobal.agent_dir()) {
             (Some(a), Some(b)) => a != b,

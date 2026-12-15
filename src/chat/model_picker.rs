@@ -1,6 +1,6 @@
 //! [INPUT]: Pi RPC 模型列表、当前模型与键盘输入。
 //! [OUTPUT]: 输入栏选模和模型轮换面板共用同一份实时目录。
-//! [POS]: 列表和超时绑定到发出请求的 Pi 进程。
+//! [POS]: 列表和超时绑定至请求编号。手动重读配置由 model_sync 执行。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 use gpui::{
@@ -59,6 +59,7 @@ pub(super) struct ModelPicker {
 pub(super) enum Catalog {
     #[default]
     Idle,
+    Reconnecting,
     Loading {
         id: String,
         _timeout: Task<()>,
@@ -69,7 +70,7 @@ pub(super) enum Catalog {
 
 impl Catalog {
     pub(super) fn loading(&self) -> bool {
-        matches!(self, Self::Loading { .. })
+        matches!(self, Self::Reconnecting | Self::Loading { .. })
     }
 
     pub(super) fn entries(&self) -> &[ModelInfo] {
@@ -185,8 +186,10 @@ impl ChatView {
             scroll_to_highlight: std::cell::Cell::new(true),
             _filter_subscription: filter_subscription,
         });
-        self.request_models(cx);
-        self.send_all([json!({ "type":"get_available_thinking_levels" })]);
+        if matches!(self.available_models, Catalog::Idle | Catalog::Failed) {
+            self.request_models(cx);
+        }
+        self.poll_model_profile(cx);
         cx.notify();
     }
 
@@ -252,6 +255,9 @@ impl ChatView {
     }
 
     fn select_model(&mut self, model: ModelInfo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.available_models.loading() || self.model_sync.pending {
+            return;
+        }
         self.close_model_picker(window, cx);
         if self
             .model
@@ -384,7 +390,16 @@ impl ChatView {
             }
         }
 
-        let body = if matches!(self.available_models, Catalog::Failed) {
+        let body = if self.model_sync.pending {
+            div()
+                .p(px(10.))
+                .child(
+                    Label::new(t!("chat-models-queued"))
+                        .color(Color::Muted)
+                        .size(LabelSize::Small),
+                )
+                .into_any_element()
+        } else if matches!(self.available_models, Catalog::Failed) {
             v_flex()
                 .gap(px(8.))
                 .p(px(12.))
@@ -396,7 +411,13 @@ impl ChatView {
                 .child(
                     Button::new("model-retry", t!("chat-retry-models"))
                         .icon(IconName::Refresh)
-                        .on_click(cx.listener(|this, _, _, cx| this.request_models(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.received_state && this.can_refresh_model_profile() {
+                                this.refresh_model_profile(cx);
+                            } else {
+                                this.request_models(cx);
+                            }
+                        })),
                 )
                 .into_any_element()
         } else if self.available_models.loading() {
@@ -478,6 +499,18 @@ impl ChatView {
                     )
                     .child(div().flex_1().min_w(px(0.)).child(picker.filter.clone()))
                     .child(
+                        IconButton::new("picker-refresh", IconName::Refresh)
+                            .size(ButtonSize::Compact)
+                            .disabled(
+                                !self.received_state
+                                    || self.available_models.loading()
+                                    || self.model_sync.pending
+                                    || !self.can_refresh_model_profile(),
+                            )
+                            .tooltip(Tooltip::text(self.model_refresh_tip()))
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_model_profile(cx))),
+                    )
+                    .child(
                         IconButton::new("picker-account-shortcut", IconName::Settings)
                             .size(ButtonSize::Compact)
                             .tooltip(Tooltip::text(t!("settings-sec-models")))
@@ -489,7 +522,9 @@ impl ChatView {
             )
             .child(colors.popup_block(div().overflow_hidden()).child(body))
             .when(
-                self.thinking_levels.len() > 1 && !self.available_models.entries().is_empty(),
+                !self.model_sync.pending
+                    && self.thinking_levels.len() > 1
+                    && !self.available_models.entries().is_empty(),
                 |view| {
                     let toggle = h_flex()
                         .id("model-thinking")

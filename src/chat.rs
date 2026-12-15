@@ -1,5 +1,5 @@
 //! [INPUT]: 单个 Pi RPC 进程、编辑器、壁纸主题和插件事件。
-//! [OUTPUT]: ChatView 协调原始消息、可见轮次、编辑分支、命令面板和会话重载。
+//! [OUTPUT]: 连接即查询会话、模型和命令。协调可见轮次、编辑、命令面板和重载。
 //! [POS]: 会话限制渲染缓存。内核更新后只重启空闲会话。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -15,6 +15,7 @@ mod log_viewer;
 mod markdown_cache;
 mod message_actions;
 mod model_picker;
+mod model_sync;
 mod overlays;
 mod plugin_form;
 mod plugin_prompt;
@@ -503,6 +504,7 @@ pub struct ChatView {
     thinking_level: Option<String>,
     thinking_levels: Vec<SharedString>,
     available_models: Catalog,
+    model_sync: model_sync::ModelSync,
     model_picker: Option<ModelPicker>,
     /// `set_model` was sent and not answered yet.
     switching_model: bool,
@@ -726,6 +728,7 @@ impl ChatView {
             thinking_level: None,
             thinking_levels: Vec::new(),
             available_models: Catalog::Idle,
+            model_sync: model_sync::ModelSync::default(),
             model_picker: None,
             switching_model: false,
             picker_closed_at: None,
@@ -1102,6 +1105,11 @@ impl ChatView {
         self._events_task = Task::ready(());
         self.connection = Connection::Failed(String::new());
         self.installation = installation;
+        // 模型刷新没有切换会话。原消息、滚动位置、草稿与搜索框都留在原处。
+        if matches!(self.available_models, Catalog::Reconnecting) {
+            self.start_process(cx);
+            return;
+        }
         self.fail_plugin_calls(cx);
         // Restores the composer if a question was using it; the rows go anyway.
         self.close_dialog(dialog::DialogState::Closed, &mut Vec::new(), cx);
@@ -1149,6 +1157,7 @@ impl ChatView {
         self.compaction_reserve = None;
         self.stats_notice = false;
         self.available_models = Catalog::Idle;
+        self.model_sync = model_sync::ModelSync::default();
         self.thinking_level = None;
         self.thinking_levels.clear();
         (self.slash_commands, self.dynamic_commands) =
@@ -1185,8 +1194,11 @@ impl ChatView {
                     json!({ "type": "get_commands" }),
                     json!({ "type": "get_available_thinking_levels" }),
                 ]);
+                self.request_models(cx);
                 if resume {
                     self.request_history();
+                } else {
+                    self.request_stats();
                 }
             }
             Err(error) => {
@@ -1197,6 +1209,7 @@ impl ChatView {
                 );
                 eprintln!("iqpi: {message}");
                 self.connection = Connection::Failed(message);
+                self.model_picker = None;
             }
         }
         cx.emit(ChatEvent::Changed);
@@ -1589,6 +1602,7 @@ impl ChatView {
         let data = &record["data"];
         match command {
             "get_state" => {
+                let first_state = !self.received_state;
                 self.received_state = true;
                 self.model = ModelInfo::from_value(&data["model"]);
                 self.thinking_level = data["thinkingLevel"].as_str().map(str::to_string);
@@ -1596,6 +1610,9 @@ impl ChatView {
                 self.session_name = data["sessionName"].as_str().map(str::to_string);
                 self.session_file = data["sessionFile"].as_str().map(PathBuf::from);
                 self.session_id = data["sessionId"].as_str().map(str::to_owned);
+                if first_state {
+                    self.poll_model_profile(cx);
+                }
             }
             "get_messages" if self.loading_history => {
                 self.loading_history = false;

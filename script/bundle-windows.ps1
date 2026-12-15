@@ -1,5 +1,5 @@
 # [INPUT]: Cargo 工程、Windows 目标和 cargo-about。
-# [OUTPUT]: 生成只含程序、许可和空配置目录的 iqpi 便携包。
+# [OUTPUT]: 只归档程序、许可和空 data 目录。Pi 配置由终端提供。
 # [POS]: 本地打包与 Windows CI 使用同一入口。
 # [PROTOCOL]: Update this header on change, then check AGENTS.md
 $ErrorActionPreference = 'Stop'
@@ -48,7 +48,6 @@ try {
             ) | Out-Null
         }
         $archive.CreateEntry('iqpi/data/') | Out-Null
-        $archive.CreateEntry('iqpi/agent/') | Out-Null
     } finally {
         $archive.Dispose()
     }

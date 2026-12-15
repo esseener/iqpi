@@ -1,5 +1,5 @@
 //! [INPUT]: 工作区、Pi 探测结果与主窗口操作。
-//! [OUTPUT]: 空白首页以独立黑金标志引导打开项目。选中项目时才显示名称。
+//! [OUTPUT]: 首页显示项目、Pi 模型状态及刷新入口。未选项目时引导打开目录。
 //! [POS]: 没有活动会话时引导打开目录、配置账户或修复 Pi。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -73,6 +73,7 @@ impl HubView {
                             }),
                     )
                     .child(Label::new(description).color(Color::Muted))
+                    .children(self.render_home_profile(cx))
                     .child(
                         h_flex()
                             .flex_wrap()
