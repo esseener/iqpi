@@ -1,5 +1,5 @@
 //! [INPUT]: 单个 Pi RPC 进程、编辑器、壁纸主题和插件事件。
-//! [OUTPUT]: 连接即查询会话、模型和命令。同步图文草稿、工具和侧栏等待状态。
+//! [OUTPUT]: 连接即查询会话、模型和命令。同步图文草稿、工具回执和侧栏等待状态。
 //! [POS]: 会话限制渲染缓存。内核更新后只重启空闲会话。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -368,7 +368,8 @@ enum Row {
         /// The tool call id when a plugin draws a live view in this row.
         view: Option<SharedString>,
         /// Everything the tool printed, for the log viewer.
-        log: ToolLog,
+        // 仅工具分配完整日志，普通气泡和状态行不为其保留空间。
+        log: Box<ToolLog>,
         /// Other pi sessions this call points to (see `session_links`).
         links: Vec<LinkSpec>,
     },
@@ -1432,32 +1433,14 @@ impl ChatView {
                 self.apply_assistant_end(&record["message"], changed);
             }
             "message_end" if record["message"]["role"] == "toolResult" => {
-                self.receive_tool_message(&record["message"], changed);
+                self.receive_tool_message(&record["message"], changed, cx);
             }
             "tool_execution_start" => {
-                self.runtime.stream.take_call(&record["toolCallId"]);
-                let name = record["toolName"].as_str().unwrap_or("tool").to_string();
-                let detail = tool_detail(&record["args"]);
-                self.rows.push(Row::Tool {
-                    manual: false,
-                    name,
-                    detail,
-                    status: ToolStatus::Running,
-                    output: String::new(),
-                    images: Vec::new(),
-                    expanded: None,
-                    view: None,
-                    log: ToolLog::start(&record["args"]),
-                    links: session_links::collect(
-                        self.plugins.read(cx).session_link_rules(),
-                        record["toolName"].as_str().unwrap_or_default(),
-                        &record["args"],
-                        &Value::Null,
-                    ),
-                });
+                let before = self.rows.len();
+                if self.tool_for_event(record, cx) != before {
+                    return;
+                }
                 if let Some(call_id) = record["toolCallId"].as_str() {
-                    self.tool_rows
-                        .insert(call_id.to_string(), self.rows.len() - 1);
                     self.open_plugin_view(record, call_id, cx);
                     let context = CommandContext {
                         workspace: Some(self.workspace.clone()),
@@ -1476,29 +1459,32 @@ impl ChatView {
                 } else {
                     &record["partialResult"]
                 };
-                let index = record["toolCallId"]
-                    .as_str()
-                    .and_then(|call_id| self.tool_rows.get(call_id).copied());
-                let rules = self.plugins.read(cx).session_link_rules().to_vec();
-                if let Some(index) = index
-                    && let Some(Row::Tool {
-                        name,
-                        status,
-                        output,
-                        images,
-                        log,
-                        links,
-                        ..
-                    }) = self.rows.get_mut(index)
+                let index = self.tool_for_event(record, cx);
+                let rules = self.plugins.read(cx).session_link_rules();
+                if let Some(Row::Tool {
+                    name,
+                    status,
+                    output,
+                    images,
+                    log,
+                    links,
+                    ..
+                }) = self.rows.get_mut(index)
                 {
                     for link in
-                        session_links::collect(&rules, name, &record["args"], &result["details"])
+                        session_links::collect(rules, name, &record["args"], &result["details"])
                     {
                         if !links.contains(&link) {
                             links.push(link);
                         }
                     }
-                    *output = log.record(result, !finished || is_shell(name));
+                    if !finished && *status != ToolStatus::Running {
+                        return;
+                    }
+                    let revised = !finished || log.accept_result(result);
+                    if revised {
+                        *output = log.record(result, !finished || is_shell(name));
+                    }
                     if finished {
                         log.duration_ms = record["durationMs"].as_u64().or_else(|| {
                             log.started
@@ -1513,9 +1499,11 @@ impl ChatView {
                         }
                     }
                     // Partial results may carry images too (a live preview, frames).
-                    let pictures = Picture::from_content(&result["content"]);
-                    if finished || !pictures.is_empty() {
-                        *images = pictures;
+                    if revised {
+                        let pictures = Picture::from_content(&result["content"]);
+                        if finished || !pictures.is_empty() {
+                            *images = pictures;
+                        }
                     }
                     if finished {
                         *status = if record["isError"].as_bool() == Some(true) {
@@ -2561,6 +2549,14 @@ impl ChatView {
             }
         }
         *calls_tools = has_tool_call(message);
+        // 部分提供方在不同轮次复用调用编号。新声明独占后续回执。
+        for call in message["content"].as_array().into_iter().flatten() {
+            if call["type"] == "toolCall"
+                && let Some(id) = call["id"].as_str()
+            {
+                self.tool_rows.remove(id);
+            }
+        }
         self.runtime.stream.complete(message);
         *error = finish_reply_text(text, final_text, message);
         if !final_thinking.is_empty() {
@@ -3334,17 +3330,25 @@ fn preview_lines(text: &str) -> String {
 
 /// 运行中的终端只展示末尾，单行超长时也只复制可见字符。
 fn tail_lines(text: &str) -> String {
-    let mut chars = text
+    tail_with_line_count(text, text.lines().count())
+}
+
+fn tail_with_line_count(text: &str, lines: usize) -> String {
+    // 每个字符最多四字节。按窗口取末尾，长单行持续输出时不从头扫描全部日志。
+    let mut start = text
+        .len()
+        .saturating_sub(4 * (TOOL_OUTPUT_PREVIEW_CHARS + 2));
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let mut chars = text[start..]
         .lines()
         .rev()
         .take(TOOL_OUTPUT_PREVIEW_LINES)
         .flat_map(|line| std::iter::once('\n').chain(line.chars().rev()))
         .skip(1);
     let reversed: String = chars.by_ref().take(TOOL_OUTPUT_PREVIEW_CHARS).collect();
-    let hidden = text
-        .lines()
-        .count()
-        .saturating_sub(TOOL_OUTPUT_PREVIEW_LINES);
+    let hidden = lines.saturating_sub(TOOL_OUTPUT_PREVIEW_LINES);
     let mut tail = String::new();
     if hidden > 0 {
         tail.push_str(&t!("chat-earlier-lines", count = hidden));

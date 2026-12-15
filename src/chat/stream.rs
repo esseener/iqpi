@@ -1,5 +1,5 @@
 //! [INPUT]: Pi 的消息块、完整助手消息和工具结果消息。
-//! [OUTPUT]: 校正增量预览。记录计划中的调用，补齐未出现执行事件的工具结果。
+//! [OUTPUT]: 校正增量预览。根据调用编号补齐缺失的开头。用最终工具消息核对执行结果。
 //! [POS]: message_end 决定最终正文。工具执行事件与历史消息共用调用编号去重。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -86,6 +86,34 @@ impl Blocks {
         let index = self.calls.iter().position(|call| call["id"] == *id)?;
         Some(self.calls.remove(index))
     }
+
+    fn execution_row(&mut self, event: &Value, rules: &[session_links::SessionLinkRule]) -> Row {
+        let call = self.take_call(&event["toolCallId"]).unwrap_or_default();
+        let name = event["toolName"]
+            .as_str()
+            .or_else(|| call["name"].as_str())
+            .unwrap_or("tool");
+        let args = event
+            .get("args")
+            .filter(|v| !v.is_null())
+            .unwrap_or(&call["arguments"]);
+        Row::Tool {
+            manual: false,
+            name: name.to_owned(),
+            detail: tool_detail(args),
+            status: ToolStatus::Running,
+            output: String::new(),
+            images: Vec::new(),
+            expanded: None,
+            view: None,
+            log: Box::new(if event["type"] == "tool_execution_start" {
+                ToolLog::start(args)
+            } else {
+                ToolLog::replay(args)
+            }),
+            links: session_links::collect(rules, name, args, &Value::Null),
+        }
+    }
 }
 
 fn missing_call(call: &Value) -> Row {
@@ -100,13 +128,30 @@ fn missing_call(call: &Value) -> Row {
     {
         *name = call["name"].as_str().unwrap_or("tool").to_owned();
         *detail = tool_detail(&call["arguments"]);
-        *log = ToolLog::replay(&call["arguments"]);
+        **log = ToolLog::replay(&call["arguments"]);
         *status = ToolStatus::Failed;
     }
     row
 }
 
 impl ChatView {
+    pub(super) fn tool_for_event(&mut self, event: &Value, cx: &App) -> usize {
+        let id = event["toolCallId"].as_str();
+        if let Some(&index) = id.and_then(|id| self.tool_rows.get(id)) {
+            return index;
+        }
+        let index = self.rows.len();
+        self.rows.push(
+            self.runtime
+                .stream
+                .execution_row(event, self.plugins.read(cx).session_link_rules()),
+        );
+        if let Some(id) = id {
+            self.tool_rows.insert(id.to_owned(), index);
+        }
+        index
+    }
+
     pub(super) fn begin_assistant(&mut self, message: &Value, changed: &mut Vec<usize>) {
         self.finish_streaming(changed);
         self.rows.push(Row::Assistant {
@@ -135,48 +180,59 @@ impl ChatView {
         }
     }
 
-    pub(super) fn receive_tool_message(&mut self, message: &Value, changed: &mut Vec<usize>) {
-        let id = message["toolCallId"].as_str();
-        let existing = id.and_then(|id| self.tool_rows.get(id).copied());
-        let index = match existing {
-            Some(index) => index,
-            None => {
-                let row = match self.runtime.stream.take_call(&message["toolCallId"]) {
-                    Some(call) => missing_call(&call),
-                    None => tool_trace::result_row(message),
-                };
-                let index = self.rows.len();
-                self.rows.push(row);
-                if let Some(id) = id {
-                    self.tool_rows.insert(id.to_owned(), index);
-                }
-                index
-            }
-        };
+    pub(super) fn receive_tool_message(
+        &mut self,
+        message: &Value,
+        changed: &mut Vec<usize>,
+        cx: &App,
+    ) {
+        let index = self.tool_for_event(message, cx);
         let Some(Row::Tool {
             name,
             status,
             output,
             images,
             log,
+            links,
             ..
         }) = self.rows.get_mut(index)
         else {
             return;
         };
-        // 通常先收到 tool_execution_end，再收到内容相同的 toolResult，不能重复解码大图。
-        if existing.is_some() && *status != ToolStatus::Running {
-            return;
+        // 扩展能在执行完成和落盘之间修订结果。重复回执只核对状态，不重复解码图片。
+        let revised = log.accept_result(message);
+        if revised {
+            *output = log.record(message, is_shell(name));
+            *images = Picture::from_content(&message["content"]);
+            for link in session_links::collect(
+                self.plugins.read(cx).session_link_rules(),
+                name,
+                &Value::Null,
+                &message["details"],
+            ) {
+                if !links.contains(&link) {
+                    links.push(link);
+                }
+            }
+            if self
+                .log_viewer
+                .as_ref()
+                .is_some_and(|v| v.row == Some(index))
+            {
+                self.log_finished = Some(index);
+            }
         }
-        *output = log.record(message, is_shell(name));
-        log.duration_ms = message["durationMs"].as_u64();
-        *images = Picture::from_content(&message["content"]);
-        *status = if message["isError"] == true {
-            ToolStatus::Failed
-        } else {
-            ToolStatus::Done
+        let duration = message["durationMs"].as_u64().or(log.duration_ms);
+        let result_status = match message["isError"].as_bool() {
+            Some(true) => ToolStatus::Failed,
+            None if *status == ToolStatus::Failed => ToolStatus::Failed,
+            _ => ToolStatus::Done,
         };
-        changed.push(index);
+        if revised || duration != log.duration_ms || *status != result_status {
+            *status = result_status;
+            log.duration_ms = duration;
+            changed.push(index);
+        }
     }
 }
 
@@ -203,6 +259,24 @@ mod tests {
         }
         assert_eq!(text, "第一段\n\n第二段");
         assert_eq!(thoughts, ["checked"]);
+    }
+
+    #[test]
+    fn tool_outcome_can_arrive_before_a_start_without_losing_its_arguments() {
+        let mut stream = Blocks::default();
+        stream.complete(&json!({"content":[{"type":"toolCall","id":"t","name":"calendar","arguments":{"query":"日程"}}]}));
+        let row = stream.execution_row(&json!({"type":"tool_execution_end","toolCallId":"t"}), &[]);
+        assert!(
+            matches!(row, Row::Tool{name,detail,log,..} if name=="calendar" && detail=="日程" && log.arguments.contains("日程") && log.started.is_none())
+        );
+        assert!(stream.calls.is_empty());
+        let row = stream.execution_row(
+            &json!({"toolName":"orphan","role":"toolResult","toolCallId":"z"}),
+            &[],
+        );
+        assert!(
+            matches!(row, Row::Tool{name,log,..} if name=="orphan" && log.arguments.is_empty())
+        );
     }
 
     #[test]

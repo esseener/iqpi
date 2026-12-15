@@ -1,5 +1,5 @@
 //! [INPUT]: Pi 工具参数、partialResult、toolResult 与手动 bash 的流式输出。
-//! [OUTPUT]: 保留原始输出、参数、结构化详情和退出状态。另给会话行生成短预览。
+//! [OUTPUT]: 保留输出、参数、结构化详情和退出状态。手动命令按增量计行，预览不改正文。
 //! [POS]: 实时事件与 get_messages 共用同一转换。只在用户查看日志时读取文件。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -17,7 +17,7 @@ pub(super) fn result_row(message: &Value) -> Row {
         images: Vec::new(),
         expanded: None,
         view: None,
-        log: ToolLog::default(),
+        log: Box::default(),
         links: Vec::new(),
     }
 }
@@ -34,6 +34,8 @@ pub(super) struct ToolLog {
     pub cancelled: bool,
     // bash_execution_update 是增量，工具的 partialResult 则是快照。
     stream: String,
+    breaks: usize,
+    receipt: Option<u64>,
     pub omitted: usize,
 }
 
@@ -47,6 +49,17 @@ fn describe(value: &Value) -> Arc<str> {
 }
 
 impl ToolLog {
+    /// 终态只记内容摘要。大图片不会为了和相邻回执比较而另存一份。
+    pub fn accept_result(&mut self, result: &Value) -> bool {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        result.as_str().hash(&mut hasher);
+        result["content"].hash(&mut hasher);
+        result["details"].hash(&mut hasher);
+        let key = hasher.finish();
+        self.receipt.replace(key) != Some(key)
+    }
+
     pub fn replay(args: &Value) -> Self {
         Self {
             arguments: describe(args),
@@ -89,6 +102,7 @@ impl ToolLog {
     }
 
     pub fn append(&mut self, delta: &str) {
+        self.breaks += delta.bytes().filter(|&c| c == b'\n').count();
         self.stream.push_str(delta);
         if self.stream.len() > MAX_LOG_BYTES {
             // 一次留出足够的余量，避免长命令的每次输出都平移整个缓冲区。
@@ -105,6 +119,12 @@ impl ToolLog {
         &self.stream
     }
 
+    pub fn live_preview(&self) -> String {
+        let lines =
+            self.breaks + usize::from(!self.stream.is_empty() && !self.stream.ends_with('\n'));
+        tail_with_line_count(&self.stream, lines)
+    }
+
     pub fn finish_bash(&mut self, result: &Value, error: Option<&str>) -> (ToolStatus, String) {
         self.cancelled = result["cancelled"] == true;
         self.exit_code = result["exitCode"].as_i64();
@@ -119,6 +139,7 @@ impl ToolLog {
         };
         let output = result["output"].as_str().unwrap_or_default();
         let mut live = std::mem::take(&mut self.stream);
+        self.breaks = 0;
         self.text = if !live.is_empty() && (result["truncated"] == true || output.is_empty()) {
             if let Some(error) = error {
                 live.push('\n');
@@ -165,6 +186,36 @@ mod tests {
             result["details"]
         );
         assert!(log.file.is_none());
+    }
+
+    #[test]
+    fn revised_result_changes_the_log_while_identical_echoes_skip_decoding() {
+        let mut log = ToolLog::default();
+        let mut receipt = json!({"content":[{"type":"text","text":"first"}],"details":{"n":1}});
+        assert!(log.accept_result(&receipt));
+        receipt["role"] = json!("toolResult");
+        receipt["durationMs"] = json!(10);
+        assert!(!log.accept_result(&receipt));
+        receipt["content"][0]["text"] = json!("last");
+        assert!(log.accept_result(&receipt));
+        receipt["details"]["n"] = json!(2);
+        assert!(log.accept_result(&receipt));
+    }
+
+    #[test]
+    fn live_preview_uses_real_lines_instead_of_adding_old_preview_markers() {
+        let mut log = ToolLog::default();
+        let mut full = String::new();
+        for n in 0..63 {
+            for part in [format!("第{n}行"), "\r".into(), "\n".into()] {
+                log.append(&part);
+                full.push_str(&part);
+                assert_eq!(log.live_preview(), tail_lines(&full));
+            }
+        }
+        log.append(&"界".repeat(20000));
+        assert_eq!(log.live_preview(), tail_lines(log.live()));
+        assert!(log.live_preview().starts_with("… 52 earlier lines"));
     }
 
     #[test]

@@ -384,7 +384,7 @@ impl ChatView {
     pub(super) fn start_bash(&mut self, command: Value) {
         let detail = tool_detail(&command);
         let private = command["excludeFromContext"] == true;
-        let log = ToolLog::start(&command["command"]);
+        let log = Box::new(ToolLog::start(&command["command"]));
         match self.send(command) {
             Ok(id) => {
                 self.runtime.bash = Some((id, self.rows.len()));
@@ -454,13 +454,12 @@ impl ChatView {
             Some("summarization_retry_finished") => self.runtime.summary_retry = false,
             Some("bash_execution_update") => {
                 if let Some((id, row)) = &self.runtime.bash
-                    && record["id"].as_str() == Some(id)
+                    && (record["id"].is_null() || record["id"].as_str() == Some(id))
                     && let Some(delta) = record["delta"].as_str()
                     && let Some(Row::Tool { output, log, .. }) = self.rows.get_mut(*row)
                 {
                     log.append(delta);
-                    output.push_str(delta);
-                    *output = tail_lines(output);
+                    *output = log.live_preview();
                     changed.push(*row);
                 }
             }

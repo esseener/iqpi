@@ -303,7 +303,7 @@ impl ChatView {
                 else {
                     return None;
                 };
-                (name.clone(), detail.as_str(), *status, log)
+                (name.clone(), detail.as_str(), *status, log.as_ref())
             }
             None => (t!("log-extension"), "", ToolStatus::Done, &empty),
         };

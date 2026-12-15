@@ -257,7 +257,7 @@ pub(super) fn history_rows(messages: &[Value], link_rules: &[SessionLinkRule]) -
                         images: Vec::new(),
                         expanded: None,
                         view: None,
-                        log: ToolLog::replay(&block["arguments"]),
+                        log: Box::new(ToolLog::replay(&block["arguments"])),
                     });
                     if let Some(id) = block["id"].as_str() {
                         tool_rows.insert(id.to_string(), rows.len() - 1);
@@ -301,7 +301,7 @@ pub(super) fn history_rows(messages: &[Value], link_rules: &[SessionLinkRule]) -
                 }
             }
             "bashExecution" => {
-                let mut log = ToolLog::replay(&message["command"]);
+                let mut log = Box::new(ToolLog::replay(&message["command"]));
                 let (status, output) = log.finish_bash(message, None);
                 rows.push(Row::Tool {
                     manual: true,

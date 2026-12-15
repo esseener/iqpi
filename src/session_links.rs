@@ -1,3 +1,8 @@
+//! [INPUT]: 工具调用参数、结果详情和插件指定的会话字段。
+//! [OUTPUT]: 提取去重的会话引用。按已知项目检查目标后才提供打开入口。
+//! [POS]: 工具实时事件与历史回放共用引用规则。会话打开和占用检查由主窗口执行。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+//!
 //! Links from a tool call to another pi session, for example the session of
 //! a subagent the tool started. A pi extension names them in its tool
 //! result (`details.piGpui.sessionLinks`); a plugin can point at a field of
