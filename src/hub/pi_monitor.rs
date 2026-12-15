@@ -1,4 +1,4 @@
-//! [INPUT]: 窗口激活、低频计时、本机安装、官方版本状态和各会话忙闲。
+//! [INPUT]: 窗口激活、单调时钟、本机安装、官方版本状态和各会话忙闲。
 //! [OUTPUT]: 发现终端升级，按配置切换空闲会话，保留上次确认的版本号。
 //! [POS]: 本机探测与联网提醒相互独立。安装仍通过 updates 由用户触发。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -43,14 +43,15 @@ impl Monitor {
         self.last_release.map(|t| t.elapsed().as_secs() / 60)
     }
 
-    fn due(&self, status: &CoreUpdate) -> bool {
+    fn due(&self, status: &CoreUpdate, now: Instant) -> bool {
         let delay = match status {
             CoreUpdate::Idle => return true,
             CoreUpdate::Checking => return false,
             CoreUpdate::Failed(_) => NETWORK_RETRY,
             _ => RELEASE_CHECK,
         };
-        self.last_release.is_none_or(|t| t.elapsed() >= delay)
+        self.last_release
+            .is_none_or(|t| now.duration_since(t) >= delay)
     }
 }
 
@@ -253,7 +254,7 @@ impl HubView {
             return;
         };
         if Settings::get(cx).pi_update_reminders
-            && setup.monitor.due(&setup.updates.pi)
+            && setup.monitor.due(&setup.updates.pi, Instant::now())
             && setup
                 .installation
                 .update_candidate()
@@ -411,14 +412,19 @@ mod tests {
     #[test]
     fn reminders_back_off_on_errors_and_never_overlap() {
         let mut monitor = Monitor::default();
-        assert!(monitor.due(&CoreUpdate::Idle));
+        assert!(monitor.due(&CoreUpdate::Idle, Instant::now()));
         monitor.checked();
-        assert!(!monitor.due(&CoreUpdate::Current));
-        monitor.last_release = Some(Instant::now() - NETWORK_RETRY);
-        assert!(monitor.due(&CoreUpdate::Failed("offline".into())));
-        assert!(!monitor.due(&CoreUpdate::Current));
-        monitor.last_release = Some(Instant::now() - RELEASE_CHECK);
-        assert!(monitor.due(&CoreUpdate::Current));
-        assert!(!monitor.due(&CoreUpdate::Checking));
+        // 从实际检查时刻向前推进，避免新开机的系统没有六小时历史。
+        let checked = monitor.last_release.unwrap();
+        let retry = checked + NETWORK_RETRY;
+        let regular = checked + RELEASE_CHECK;
+        let second = Duration::from_secs(1);
+        let error = CoreUpdate::Failed("offline".into());
+        assert!(!monitor.due(&error, retry - second));
+        assert!(monitor.due(&error, retry));
+        assert!(!monitor.due(&CoreUpdate::Current, retry));
+        assert!(!monitor.due(&CoreUpdate::Current, regular - second));
+        assert!(monitor.due(&CoreUpdate::Current, regular));
+        assert!(!monitor.due(&CoreUpdate::Checking, regular));
     }
 }

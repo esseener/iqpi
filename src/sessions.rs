@@ -701,20 +701,20 @@ mod tests {
                 &custom,
                 home.join("s"),
             ),
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let pi = home.join("bin/pi");
+                fs::create_dir_all(pi.parent().unwrap()).unwrap();
+                fs::write(&pi, format!("#!/bin/sh\necho {}\n", crate::pi::MIN_PI)).unwrap();
+                fs::set_permissions(&pi, fs::Permissions::from_mode(0o755)).unwrap();
+                (
+                    vec![("PI_EXECUTABLE", path(&pi))],
+                    &plain,
+                    agent.join("sessions"),
+                )
+            },
         ];
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let pi = home.join("bin/pi");
-            fs::create_dir_all(pi.parent().unwrap()).unwrap();
-            fs::write(&pi, format!("#!/bin/sh\necho {}\n", crate::pi::MIN_PI)).unwrap();
-            fs::set_permissions(&pi, fs::Permissions::from_mode(0o755)).unwrap();
-            cases.push((
-                vec![("PI_EXECUTABLE", path(&pi))],
-                &plain,
-                agent.join("sessions"),
-            ));
-        }
 
         for (variables, workspace, base) in cases {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
