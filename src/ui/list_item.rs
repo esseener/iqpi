@@ -1,5 +1,5 @@
 //! [INPUT]: GPUI 行交互、快捷键、主题和金箔贴图。
-//! [OUTPUT]: 可点击列表行、会话状态点、键位和提示。
+//! [OUTPUT]: 可点击列表行、会话状态点、键位和提示。行尾按状态与悬停按钮中较宽者留位。
 //! [POS]: 统一项目栏和菜单的槽位布局。品牌状态点复用金箔。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -148,32 +148,33 @@ impl RenderOnce for ListItem {
                         .group_hover(group, |style| style.opacity(1.))
                         .child(hover),
                 ),
-                // On hover the hover slot takes the end slot's place, as in Zed.
-                // The hover slot keeps its room; the end slot sits on top of it.
+                // 两层共占一个格子。时间比菜单宽时也参与测量，避免盖住标题。
+                // 悬停只切换透明度。按钮放在上层，整个点击区域始终不动。
                 (Some(slot), Some(hover)) => this.child(
                     div()
-                        .relative()
-                        .flex()
+                        .grid()
                         .flex_none()
                         .items_center()
                         .child(
                             div()
+                                .col_start(1)
+                                .row_start(1)
                                 .flex()
+                                .justify_end()
                                 .items_center()
-                                .opacity(0.)
-                                .group_hover(group.clone(), |style| style.opacity(1.))
-                                .child(hover),
+                                .group_hover(group.clone(), |style| style.opacity(0.))
+                                .child(slot),
                         )
                         .child(
                             div()
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .right_0()
+                                .col_start(1)
+                                .row_start(1)
                                 .flex()
+                                .justify_end()
                                 .items_center()
-                                .group_hover(group, |style| style.opacity(0.))
-                                .child(slot),
+                                .opacity(0.)
+                                .group_hover(group, |style| style.opacity(1.))
+                                .child(hover),
                         ),
                 ),
                 (None, None) => this,
