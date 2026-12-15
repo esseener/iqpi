@@ -1,7 +1,7 @@
 # docs/
 > L2 | Parent: ../AGENTS.md
 
-- `README.zh-CN.md` 对照 iqpi 发行包说明操作、兼容性和数据目录。
+- `README.zh-CN.md` 说明安装、模型同步、终端配置目录与兼容性。
 - `APP_PRINCIPLES.md` 记录上游应用设计原则。
 - `BENCHMARKS.md` 记录上游性能测试方法。
 - `GPUI_STYLE_GUIDE.md` 说明 GPUI 组件和交互约定。

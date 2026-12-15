@@ -1,4 +1,4 @@
-//! [INPUT]: 已验证的 Pi 安装目录、会话文件版本、活动分支与用户确认的选项。
+//! [INPUT]: 已验证的 Pi 与同版 Node、会话文件版本、活动分支与用户确认的选项。
 //! [OUTPUT]: 读取实际按键、解释轮换模式、调用 Pi 的分享和故障报告实现。
 //! [POS]: 按需运行 Pi 自带模块。快照走标准输入，命令行不包含聊天记录和描述。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -143,6 +143,14 @@ fn invoke(pi: &Installation, workspace: &Path, mut input: Value) -> Result<Value
         .parent()
         .map(|p| p.join(super::node_executable_name()))
         .filter(|p| p.is_file())
+        .or_else(|| {
+            let root = capabilities::managed_root(&pi.executable)?;
+            let node = root
+                .parent()?
+                .join("node")
+                .join(super::node_executable_name());
+            node.is_file().then_some(node)
+        })
         .or_else(|| super::find_executable("node"))
         .ok_or_else(missing)?;
     let agent = workspace.join(

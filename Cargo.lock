@@ -2757,12 +2757,14 @@ dependencies = [
  "raw-window-handle",
  "regex",
  "serde_json",
+ "sha2",
  "syntect",
  "sys-locale",
  "two-face",
  "unic-langid",
  "unicode-segmentation",
  "windows 0.61.3",
+ "winreg",
  "winresource",
 ]
 

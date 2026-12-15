@@ -1,7 +1,8 @@
 # pi/
 > L2 | Parent: ../AGENTS.md
 
-- `capabilities.rs` 定位匹配版本的包并比对协议。只采纳有限的显示选项。
+- `capabilities.rs` 定位 npm 或托管目录。切换发行版本后重新核对协议。
+- `installer.rs` Windows 首次安装共用锁定包。校验并试运行后才登记用户 PATH。
 - `sdk.rs` 校验包与会话文件版本。通过标准输入调用 Pi，按动作核对回执。
 - `session_import.rs` 只读校验 JSONL。确认后按快照独占创建会话副本。
 - `trust.rs` 读取最近的继承决定。持锁复核确认范围，再改写 trust.json。

@@ -1,5 +1,5 @@
 //! [INPUT]: 启动配置、PATH、子进程、配置文件及 JSONL 传输。
-//! [OUTPUT]: 发现终端 Pi，按会话配置启动 RPC。
+//! [OUTPUT]: 发现终端 Pi。缺失时提供安装入口。按会话配置启动 RPC。
 //! [POS]: 所有 Pi 子进程复用启动配置的环境。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -8,6 +8,8 @@
 //! Everything here blocks; call it from a background task.
 
 pub(crate) mod capabilities;
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub(crate) mod installer;
 mod process;
 pub(crate) mod profile;
 pub(crate) mod registry;
@@ -371,7 +373,10 @@ fn discover() -> Option<PathBuf> {
         let path = PathBuf::from(explicit);
         return path.is_file().then_some(path);
     }
-    find_executable("pi")
+    let found = find_executable("pi");
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    let found = found.or_else(installer::installed_launcher);
+    found
 }
 
 /// The inherited `PATH`, then the user's login shell. Apps started from Finder

@@ -114,6 +114,10 @@ impl HubView {
         error: &pi::CheckError,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        if matches!(error, pi::CheckError::NotFound) {
+            return self.render_pi_installer(cx);
+        }
         let colors = cx.theme().colors.clone();
         let (icon, icon_color, title, text): (IconName, Color, String, String) = match error {
             pi::CheckError::NotFound => (

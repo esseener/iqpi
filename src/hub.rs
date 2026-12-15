@@ -72,6 +72,8 @@ mod login;
 mod panels;
 mod pi_engine;
 mod pi_extra;
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+mod pi_install;
 mod pi_monitor;
 mod pi_packages;
 mod pi_profile;
@@ -481,6 +483,8 @@ pub struct HubView {
     update_popover_closed_at: Option<std::time::Instant>,
     /// What `pi update` is doing right now.
     pi_updating: Option<(SetupKey, String)>,
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    installer: pi_install::Installer,
     package_job: Option<String>,
     /// The setup whose providers Settings shows and logs in to.
     providers_setup: SetupKey,
@@ -703,6 +707,8 @@ impl HubView {
             update_popover: None,
             update_popover_closed_at: None,
             pi_updating: None,
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            installer: pi_install::Installer::default(),
             package_job: None,
             providers_setup: None,
             known_setups: Settings::get(cx).pi_setups.clone(),
@@ -1992,6 +1998,10 @@ impl HubView {
     /// Spinners in the sidebar. A running active chat already re-renders the
     /// hub (notifying a view also dirties its ancestors), so it does not count.
     fn sidebar_is_animating(&self, cx: &App) -> bool {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        if self.installer.busy() && !self.showing_settings() {
+            return true;
+        }
         if self.active_chat.is_none()
             && !self.showing_settings()
             && self

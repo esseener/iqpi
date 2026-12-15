@@ -13,11 +13,13 @@ iqpi 用 Rust 和 [GPUI](https://www.gpui.rs/) 为 [Pi](https://github.com/earen
 
 ## 开始使用
 
-1. 安装 Pi CLI，确认终端中 `pi --version` 能打印版本号。iqpi 1.0.0 支持 Pi 1.4.0 起的 1.x，本版在 1.10.0 上验证。使用 npm 版 Pi 时需要 Node.js。
-2. 从 [Releases](https://github.com/esseener/iqpi/releases) 下载 `iqpi-1.0.0-x86_64-windows.zip`，解压到可写目录。运行其中的 `iqpi.exe`。
+1. 解压 Windows x64 便携包，运行 `iqpi.exe`。当前主分支会自动查找本机 Pi，聊天无需另开终端。
+2. 找到 Pi 后沿用原安装。未找到时，选官方源、国内镜像或离线包安装 Pi 1.10.0 和配套 Node.js。已有安装支持 Pi 1.4.0 起的 1.x，已测试到 1.10.x。
 3. 打开「模型与账户」登录或选择已配置的账户，添加项目，按 `Ctrl+N` 开始对话。输入 `/` 查看当前可用命令。
 
-便携包自带两个空目录。`data/` 保存界面设置和壁纸偏好，`agent/` 供 Pi 存放账户、扩展和会话。想沿用终端配置，请在启动配置里指定已有的智能体目录，或设置 `PI_CODING_AGENT_DIR`。升级时退出程序，保留两个目录及原壁纸文件。
+便携包的 `data/` 只保存界面设置和壁纸偏好。iqpi 默认与终端 Pi 共用 `~/.pi/agent` 里的账户、模型、设置、扩展和会话，尊重 `PI_CODING_AGENT_DIR` 和明确指定的项目启动配置。旧版程序旁的 `agent/` 保留在原处，不再自动读取或覆盖。
+
+启动时即可查看本机可用模型，无需发消息。打开会话后，模型、思考等级和命令以该会话的 Pi 为准。外部修改配置后，当前会话空闲时自动重读。也可点模型选择器搜索框旁的刷新按钮。鼠标悬停可核对目录。
 
 ## 交互
 
@@ -43,8 +45,18 @@ cargo install cargo-about --locked --features cli --version 0.9.3
 pwsh -File script/bundle-windows.ps1
 ```
 
+### 制作 Windows x64 离线包
+
+在能联网的 Windows 电脑上用 PowerShell 7.2 或更高版本运行打包脚本。它从官方源下载固定版本，核对每个文件的校验值。
+
+```powershell
+pwsh -File script/bundle-pi-offline.ps1
+```
+
+把 `target/release/pi-1.10.0-windows-x64-offline.zip` 原样带到目标电脑，在首次启动页选择「导入离线包」。包内只有 Node.js 和 Pi 所需的原始依赖。模型服务仍需各自的连接方式与账户。
+
 ## 来源与许可
 
-iqpi 基于 [Miroslaw Shpak 的 Pi GPUI](https://github.com/bytesbay/pi-gpui) 开发，沿用 [MIT 许可证](LICENSE) 并保留原作者署名。依赖项和字体的许可随发行包提供。Pi CLI、模型服务和用户添加的扩展需单独安装或配置。
+iqpi 基于 [Miroslaw Shpak 的 Pi GPUI](https://github.com/bytesbay/pi-gpui) 开发，沿用 [MIT 许可证](LICENSE) 并保留原作者署名。依赖项和字体的许可随发行包提供。Pi CLI 独立安装，模型服务和用户添加的扩展由 Pi 配置。
 
-**English** · iqpi is a native Rust desktop client for the Pi agent. Install Pi first, then unpack the [Windows x64 release](https://github.com/esseener/iqpi/releases/latest) into a writable folder and launch `iqpi.exe`. Keep the `data` and `agent` directories when upgrading.
+**English** · iqpi is a native Rust desktop client for the Pi agent. It uses the same Pi profile as your terminal and keeps desktop settings in `data/`. The main branch includes a Windows x64 setup guide for machines without Pi. Open the model picker and use Refresh to reload the local Pi configuration.

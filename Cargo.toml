@@ -43,6 +43,9 @@ objc = "0.2"
 block = "0.1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
+# 首次安装校验下载内容，只向用户 PATH 追加 Pi 入口。复用锁文件已有版本。
+sha2 = "0.10"
+winreg = "0.55"
 # Already comes with gpui; the Win32 calls gpui 0.2.2 does not wrap: the trash,
 # the clipboard's file list, window dragging, process liveness, local time and ConPTY.
 windows = { version = "0.61", features = [

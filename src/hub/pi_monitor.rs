@@ -1,6 +1,6 @@
 //! [INPUT]: 窗口激活、单调时钟、本机安装、官方版本状态和各会话忙闲。
 //! [OUTPUT]: 发现终端升级，按配置切换空闲会话，保留上次确认的版本号。
-//! [POS]: 本机探测与联网提醒相互独立。安装仍通过 updates 由用户触发。
+//! [POS]: 本机探测与联网提醒相互独立。首次安装期间暂停重复探测。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 use super::{ChatView, HubView, InstallationState, Settings, SetupKey};
@@ -177,6 +177,10 @@ impl HubView {
     }
 
     pub(super) fn poll_pi(&mut self, cx: &mut Context<Self>) {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        if self.installer.busy() {
+            return;
+        }
         if self.pi_updating.is_some() || self.package_job.is_some() || !self.reloading.is_empty() {
             return;
         }

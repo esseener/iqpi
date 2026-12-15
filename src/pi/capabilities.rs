@@ -1,5 +1,5 @@
 //! [INPUT]: 已通过 --version 检测的本机 Pi 安装及随包协议说明。
-//! [OUTPUT]: 核对安装包目录和协议差异。提供更新日志与新增显示选项。
+//! [OUTPUT]: 核对 npm 与托管安装目录和协议差异。跟踪当前发行版本。
 //! [POS]: 随包说明只提供名称和有限选项。启动参数与 RPC 均由壳内代码定义。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -151,6 +151,15 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_str(&limited_read(path)?).ok()
 }
 
+pub(super) fn managed_root(executable: &Path) -> Option<PathBuf> {
+    let bin = executable.parent()?;
+    if !bin.ends_with("bin") {
+        return None;
+    }
+    let root = bin.parent()?.join("install");
+    root.join("managed-install.json").is_file().then_some(root)
+}
+
 pub(super) fn package_dir(executable: &Path, version: Version) -> Option<PathBuf> {
     let parent = executable.parent()?;
     let real = std::fs::canonicalize(executable).unwrap_or_else(|_| executable.to_owned());
@@ -161,6 +170,12 @@ pub(super) fn package_dir(executable: &Path, version: Version) -> Option<PathBuf
         parent.join("node_modules")
     };
     std::iter::once(modules.join(PACKAGE))
+        .chain(managed_root(executable).map(|root| {
+            root.join("releases")
+                .join(version.to_string())
+                .join("node_modules")
+                .join(PACKAGE)
+        }))
         .chain(real.ancestors().skip(1).take(3).map(Path::to_owned))
         .find(|root| {
             read_json(&root.join("package.json"))
@@ -292,6 +307,7 @@ impl Capabilities {
 pub struct Stamp {
     exe: Option<SystemTime>,
     package: Option<SystemTime>,
+    release: Option<SystemTime>,
 }
 
 impl Stamp {
@@ -300,6 +316,7 @@ impl Stamp {
         Self {
             exe: modified(exe),
             package: manifest.and_then(modified),
+            release: managed_root(exe).and_then(|root| modified(&root.join("current-version"))),
         }
     }
 }
