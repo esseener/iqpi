@@ -1,5 +1,5 @@
 //! [INPUT]: 会话索引、查询输入和 HubView。
-//! [OUTPUT]: 项目搜索、结果导航与会话定位。
+//! [OUTPUT]: 接收快速切换器的关键词。跳过归档，在结果中定位公开消息。
 //! [POS]: 搜索接管主视图时释放设置弹窗。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -77,6 +77,11 @@ impl HubView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let transfer = self
+            .switcher
+            .as_ref()
+            .map(|popup| popup.input.read(cx).text());
+        self.close_switcher(window, cx);
         if self.search.is_none() {
             let input = cx.new(|cx| TextInput::single_line(t!("search-placeholder"), cx));
             let subscription = cx.observe(&input, |this, _, cx| this.update_search(cx));
@@ -103,6 +108,13 @@ impl HubView {
         self.close_settings(cx);
         self.focus_active_chat = false;
         self.search_open = true;
+        if let Some(page) = &self.search
+            && let Some(query) = transfer
+            && !query.is_empty()
+        {
+            page.input.update(cx, |input, cx| input.set_text(query, cx));
+        }
+        self.invalidate_search(cx);
         if let Some(page) = &self.search {
             let input = page.input.clone();
             input.update(cx, |input, cx| input.select_all_text(cx));
@@ -115,7 +127,24 @@ impl HubView {
         if self.search_open {
             self.search_open = false;
             self.focus_active_chat = true;
+            if let Some(view) = self.active_chat.clone() {
+                self.mark_viewed(&view, cx);
+            }
             cx.notify();
+        }
+    }
+
+    pub(super) fn invalidate_search(&mut self, cx: &mut Context<Self>) {
+        if let Some(page) = &mut self.search {
+            page.cancel.store(true, Ordering::Relaxed);
+            page._task = Task::ready(());
+            page.query = Query::default();
+            page.results = None;
+            page.error = None;
+            page.searching = false;
+            if self.search_open {
+                self.update_search(cx);
+            }
         }
     }
 
@@ -129,6 +158,8 @@ impl HubView {
 
     /// Starts a search when the query or an option changed.
     fn update_search(&mut self, cx: &mut Context<Self>) {
+        let archived: std::collections::HashSet<_> =
+            self.sidebar.archived_files().into_iter().cloned().collect();
         let workspaces: Vec<PathBuf> = self
             .workspaces
             .iter()
@@ -142,6 +173,7 @@ impl HubView {
             return;
         }
         page.query = query.clone();
+        page.results = None;
         page.cancel.store(true, Ordering::Relaxed);
         page.selected = 0;
         page.scroll_to_selected = true;
@@ -175,7 +207,7 @@ impl HubView {
             let results = cx
                 .background_spawn({
                     let cancel = cancel.clone();
-                    async move { session_search::search(&workspaces, &regex, &cancel) }
+                    async move { session_search::search(&workspaces, &regex, &cancel, &archived) }
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -490,10 +522,11 @@ impl HubView {
                             this.open_search_result(session_index, Some(hit_index), cx)
                         }))
                         .child(
-                            div().w(px(26.)).flex_none().pt(px(1.)).child(
+                            div().w(px(45.)).flex_none().pt(px(1.)).child(
                                 Label::new(match hit.role {
-                                    Role::User => "you",
-                                    Role::Assistant => "pi",
+                                    Role::User => t!("sidebar-you"),
+                                    Role::Assistant => "Pi".to_owned(),
+                                    Role::Extension => t!("sidebar-extension"),
                                 })
                                 .size(LabelSize::XSmall)
                                 .color(Color::Placeholder),

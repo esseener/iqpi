@@ -1,5 +1,5 @@
 //! [INPUT]: 项目、会话、侧栏配置和 Pi 状态。
-//! [OUTPUT]: 绘制两侧面板、渐隐拖动条、会话标签及内核与外壳标识。
+//! [OUTPUT]: 绘制两侧面板、渐隐拖动条、边缘拉手、会话标签、整理撤销和版本标识。
 //! [POS]: 单会话复用标题栏。金箔描边指向活动标签，玻璃描边提示悬停和拖放。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -9,11 +9,11 @@ use gpui::{
 };
 
 use super::{
-    AddWorkspace, DraggedTab, HubView, InstallationState, SearchSessions, TAB_BAR_HEIGHT,
+    AddWorkspace, DraggedTab, HubView, InstallationState, SwitchSessions, TAB_BAR_HEIGHT,
     setups_page,
 };
 use crate::chat::{ChatStatus, ChatView};
-use crate::dock::{DockSide, PanelKind};
+use crate::dock::{DockDrag, DockSide, PanelKind};
 use crate::pi;
 use crate::ui::foil::Foil;
 use crate::ui::prelude::*;
@@ -72,8 +72,53 @@ impl HubView {
                     .pb(px(4.))
                     .children(workspaces),
             )
+            .children(self.render_sidebar_undo(cx))
             .child(self.render_installation_status(cx))
             .into_any_element()
+    }
+
+    /// 隐藏时仅在左缘中段悬停显示。避开无框窗口最外侧的缩放热区。
+    pub(super) fn render_closed_edge(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let side = DockSide::Left;
+        if self.docks.visible_width(side).is_some() || self.docks.left.panels.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .id("show-left-edge")
+                .absolute()
+                .left(px(4.))
+                .top(gpui::relative(0.25))
+                .h(gpui::relative(0.50))
+                .w(px(10.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .group("resize-dock")
+                .cursor_col_resize()
+                .tooltip(Tooltip::text(t!("titlebar-show-left")))
+                .child(
+                    div()
+                        .opacity(0.)
+                        .group_hover("resize-dock", |s| s.opacity(1.))
+                        .child(resize_grip(cx.theme().colors.text, false)),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        this.set_dock_open(side, true, cx);
+                        this.resizing_dock = Some(DockDrag {
+                            side,
+                            offset: 0.,
+                            original: this.docks.left.width,
+                            from_edge: true,
+                        });
+                    }),
+                )
+                .into_any_element(),
+        )
     }
 
     /// 拖拽热区固定在面板原边缘，视觉间距不改变宽度计算。
@@ -133,8 +178,7 @@ impl HubView {
             .tooltip(Tooltip::text(t!("panel-resize")))
             .child(resize_grip(
                 colors.text,
-                self.resizing_dock
-                    .is_some_and(|(dragging, _)| dragging == side),
+                self.resizing_dock.is_some_and(|drag| drag.side == side),
             ))
             .on_mouse_down(
                 MouseButton::Left,
@@ -151,7 +195,12 @@ impl HubView {
                             DockSide::Left => event.position.x,
                             DockSide::Right => window.viewport_size().width - event.position.x,
                         };
-                        this.resizing_dock = Some((side, width - f32::from(distance)));
+                        this.resizing_dock = Some(DockDrag {
+                            side,
+                            offset: width - f32::from(distance),
+                            original: this.docks.dock(side).width,
+                            from_edge: false,
+                        });
                     }
                     cx.notify();
                 }),
@@ -484,9 +533,9 @@ impl HubView {
                 .gap(px(2.))
                 .child(
                     IconButton::new("search-sessions", IconName::Search)
-                        .tooltip(Tooltip::with_keys(t!("hub-search-sessions"), "⌘⇧F"))
+                        .tooltip(Tooltip::with_keys(t!("sidebar-switch"), "⌘K"))
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_session_search(&SearchSessions, window, cx)
+                            this.open_switcher(&SwitchSessions, window, cx)
                         })),
                 )
                 .child(

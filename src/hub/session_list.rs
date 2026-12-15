@@ -1,0 +1,565 @@
+//! [INPUT]: 项目会话索引、活动 Pi 视图、分区偏好和外部拖入的文件。
+//! [OUTPUT]: 生成分组行、状态标记、重排目标和加载更多入口。
+//! [POS]: 只构造当前展开的行。点击与拖入都通过 HubView 的会话占用检查。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+
+use super::*;
+use sidebar::Lane;
+
+impl SessionRow {
+    pub(super) fn section(&self) -> Lane {
+        self.mark.section(self.activity)
+    }
+
+    fn badge(&self) -> Option<String> {
+        match self.activity {
+            SessionActivity::Waiting => Some(t!("sidebar-waiting")),
+            SessionActivity::Working => Some(t!("titlebar-working")),
+            SessionActivity::Terminal => Some(t!("sidebar-terminal")),
+            SessionActivity::Failed => Some(t!("log-failed")),
+            _ if self.mark.unread => Some(t!("sidebar-unread")),
+            _ if self.mark.lane == Lane::Snoozed => {
+                let minutes = self.mark.wake.saturating_sub(sidebar::now()).div_ceil(60);
+                Some(t!("sidebar-minutes", count = minutes.to_string()))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct DraggedSession {
+    file: PathBuf,
+    project: PathBuf,
+    title: SharedString,
+}
+
+impl Render for DraggedSession {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        cx.theme()
+            .colors
+            .popup_block(h_flex())
+            .px(px(10.))
+            .h(px(29.))
+            .max_w(px(230.))
+            .child(
+                Label::new(self.title.clone())
+                    .size(LabelSize::Small)
+                    .truncate(),
+            )
+    }
+}
+
+impl HubView {
+    /// Session rows of a workspace in sidebar order: open chats that are not
+    /// in the listing yet (new sessions), then the listing.
+    pub(super) fn session_rows(&self, entry: &WorkspaceEntry, cx: &App) -> Vec<SessionRow> {
+        let mut rows = Vec::with_capacity(entry.sessions.len() + entry.chats.len());
+        let mut opened = HashMap::new();
+        let listed: HashSet<_> = entry.sessions.iter().map(|s| s.path.as_path()).collect();
+        for chat in &entry.chats {
+            let view = chat.view.read(cx);
+            if let Some(file) = view.session_file()
+                && listed.contains(file)
+            {
+                opened.insert(file.to_owned(), chat.view.clone());
+            } else {
+                rows.push(SessionRow {
+                    id: ElementId::from(("open-chat", chat.view.entity_id())),
+                    title: view.title(),
+                    open_chat: Some(chat.view.clone()),
+                    workspace: entry.path.clone(),
+                    file: view.session_file().map(Path::to_path_buf),
+                    age: None,
+                    mark: self.sidebar.mark(view.session_file()),
+                    activity: view.session_activity(),
+                });
+            }
+        }
+        for summary in &entry.sessions {
+            let open = opened.remove(&summary.path);
+            let title = open
+                .as_ref()
+                .map_or_else(|| summary.title.clone(), |view| view.read(cx).title());
+            let activity = open
+                .as_ref()
+                .map(|view| view.read(cx).session_activity())
+                .unwrap_or_default();
+            rows.push(SessionRow {
+                id: ElementId::Path(summary.path.as_path().into()),
+                title,
+                open_chat: open,
+                workspace: entry.path.clone(),
+                file: Some(summary.path.clone()),
+                age: Some(sessions::relative_age(summary.modified)),
+                mark: self.sidebar.mark(Some(&summary.path)),
+                activity,
+            });
+        }
+        rows.sort_by(|a, b| {
+            let order = |r: &SessionRow| (r.section(), r.mark.group.is_empty());
+            order(a)
+                .cmp(&order(b))
+                .then_with(|| a.mark.group.cmp(&b.mark.group))
+                .then_with(|| {
+                    a.mark
+                        .order
+                        .unwrap_or(usize::MAX)
+                        .cmp(&b.mark.order.unwrap_or(usize::MAX))
+                })
+                .then_with(|| a.mark.wake.cmp(&b.mark.wake))
+        });
+        rows
+    }
+
+    pub(super) fn sidebar_rows(
+        &self,
+        index: usize,
+        entry: &WorkspaceEntry,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let all = self.session_rows(entry, cx);
+        let mut items = Vec::new();
+        let sections = all.chunk_by(|a, b| a.section() == b.section());
+        let compact = all.iter().all(|r| r.section() == Lane::Active);
+        for rows in sections {
+            let lane = rows[0].section();
+            let collapsed = !compact && self.sidebar.collapsed(&entry.path, lane, "");
+            if !compact {
+                items.push(self.section_heading(index, rows, "", collapsed, cx));
+            }
+            for group in rows.chunk_by(|a, b| a.mark.group == b.mark.group) {
+                let name = &group[0].mark.group;
+                let group_closed =
+                    !name.is_empty() && self.sidebar.collapsed(&entry.path, lane, name);
+                if !collapsed && !name.is_empty() {
+                    items.push(self.section_heading(index, group, name, group_closed, cx));
+                }
+                for row in group {
+                    let selected = row.open_chat.is_some() && row.open_chat == self.active_chat;
+                    if selected || (!collapsed && !group_closed) {
+                        items.push(self.render_session_row(row.clone(), narrow, cx));
+                    }
+                }
+            }
+        }
+        if entry.more {
+            items.push(
+                Button::new(("older-sessions", index), t!("sidebar-more"))
+                    .size(ButtonSize::Compact)
+                    .loading(entry.refreshing)
+                    .on_click(cx.listener({
+                        let path = entry.path.clone();
+                        move |this, _, _, cx| {
+                            if let Some(project) = this.entry_mut(&path)
+                                && !project.refreshing
+                            {
+                                project.limit =
+                                    project.limit.saturating_add(SESSIONS_PER_WORKSPACE);
+                                this.load_sessions(&path, cx);
+                                cx.notify();
+                            }
+                        }
+                    }))
+                    .into_any_element(),
+            );
+        }
+        items
+    }
+
+    fn section_heading(
+        &self,
+        index: usize,
+        rows: &[SessionRow],
+        group: &str,
+        collapsed: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let lane = rows[0].section();
+        let workspace = rows[0].workspace.clone();
+        let name = group.to_owned();
+        let text = if group.is_empty() {
+            lane.title()
+        } else {
+            name.clone()
+        };
+        let colors = &cx.theme().colors;
+        let alert = rows
+            .iter()
+            .any(|r| r.mark.unread || r.activity == SessionActivity::Waiting);
+        let count = rows.len();
+        let drop_workspace = workspace.clone();
+        let drop_name = name.clone();
+        let background = colors.ghost_element_hover;
+        h_flex()
+            .id(ElementId::Name(
+                format!("section:{index}:{lane:?}:{name}").into(),
+            ))
+            .h(px(25.))
+            .px(px(6.))
+            .when(!group.is_empty(), |header| header.pl(px(13.)))
+            .gap(px(5.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(background))
+            .child(
+                Icon::new(if collapsed {
+                    IconName::ChevronRight
+                } else {
+                    IconName::ChevronDown
+                })
+                .size(IconSize::XSmall)
+                .color(Color::Muted),
+            )
+            .when(!group.is_empty(), |row| {
+                row.child(
+                    Icon::new(IconName::Folder)
+                        .size(IconSize::XSmall)
+                        .color(Color::Muted),
+                )
+            })
+            .child(
+                div().flex_1().min_w(px(0.)).child(
+                    Label::new(text.clone())
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted)
+                        .truncate(),
+                ),
+            )
+            .when(collapsed && alert, |row| {
+                row.child(Indicator::dot(Color::Brand))
+            })
+            .child(
+                Label::new(count.to_string())
+                    .size(LabelSize::XSmall)
+                    .color(Color::Placeholder),
+            )
+            .tooltip(Tooltip::text(text))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.sidebar.toggle(&workspace, lane, &name);
+                this.save(cx);
+                cx.notify();
+            }))
+            .when(
+                matches!(lane, Lane::Active | Lane::Pinned | Lane::Settled),
+                |heading| {
+                    heading
+                        .drag_over::<DraggedSession>(move |s, _, _, _| s.bg(background))
+                        .on_drop(cx.listener(move |this, drag: &DraggedSession, _, cx| {
+                            if drag.project == drop_workspace {
+                                this.drop_session(drag, lane, &drop_name, None, cx)
+                            }
+                        }))
+                },
+            )
+            .into_any_element()
+    }
+
+    fn drop_session(
+        &mut self,
+        drag: &DraggedSession,
+        lane: Lane,
+        group: &str,
+        target: Option<&Path>,
+        cx: &mut Context<Self>,
+    ) {
+        if target == Some(drag.file.as_path())
+            || !matches!(lane, Lane::Pinned | Lane::Active | Lane::Settled)
+        {
+            return;
+        }
+        let Some(entry) = self.workspaces.iter().find(|e| e.path == drag.project) else {
+            return;
+        };
+        let rows = self.session_rows(entry, cx);
+        let Some(source) = rows.iter().find(|r| r.file.as_ref() == Some(&drag.file)) else {
+            return;
+        };
+        if lane == Lane::Settled
+            && matches!(
+                source.activity,
+                SessionActivity::Working | SessionActivity::Terminal | SessionActivity::Waiting
+            )
+        {
+            return;
+        }
+        let mut changes: Vec<_> = rows
+            .iter()
+            .filter(|row| row.mark.lane == lane && row.mark.group == group)
+            .filter_map(|row| Some((row.file.clone()?, row.mark.clone())))
+            .collect();
+        let to = target
+            .and_then(|target| changes.iter().position(|(file, _)| file == target))
+            .unwrap_or(0);
+        changes.retain(|(file, _)| file != &drag.file);
+        let mut mark = source.mark.clone();
+        mark.assign(lane, 0);
+        mark.group = group.to_owned();
+        changes.insert(to.min(changes.len()), (drag.file.clone(), mark));
+        for (i, (_, mark)) in changes.iter_mut().enumerate() {
+            mark.order = Some(i);
+        }
+        self.commit_layout(changes, cx);
+    }
+
+    fn render_session_row(
+        &self,
+        row: SessionRow,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_active = row
+            .open_chat
+            .as_ref()
+            .is_some_and(|view| self.active_chat.as_ref() == Some(view));
+        let is_running = row
+            .open_chat
+            .as_ref()
+            .is_some_and(|view| view.read(cx).is_running());
+        let is_busy = row.file.as_ref().is_some_and(|file| {
+            self.opening_session.as_ref() == Some(file) || self.renaming_sessions.contains(file)
+        });
+
+        let badge = row.badge();
+        let marker = if row.activity == SessionActivity::Waiting {
+            Icon::new(IconName::Message)
+                .size(IconSize::XSmall)
+                .color(Color::Brand)
+                .into_any_element()
+        } else if row.activity == SessionActivity::Failed {
+            Icon::new(IconName::Warning)
+                .size(IconSize::XSmall)
+                .color(Color::Warning)
+                .into_any_element()
+        } else if row.activity == SessionActivity::Terminal {
+            Icon::new(IconName::Terminal)
+                .size(IconSize::XSmall)
+                .color(Color::Muted)
+                .into_any_element()
+        } else if row.activity == SessionActivity::Working || is_busy {
+            Spinner::new()
+                .size(IconSize::XSmall)
+                .color(if is_running {
+                    Color::Accent
+                } else {
+                    Color::Muted
+                })
+                .into_any_element()
+        } else if row.mark.unread {
+            Indicator::dot(Color::Brand).into_any_element()
+        } else if row.mark.lane == Lane::Pinned {
+            Icon::new(IconName::Pin)
+                .size(IconSize::XSmall)
+                .color(Color::Brand)
+                .into_any_element()
+        } else if row.open_chat.is_some() {
+            Indicator::dot(if is_active {
+                Color::Brand
+            } else {
+                Color::Muted
+            })
+            .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+
+        let renaming = self
+            .renaming
+            .as_ref()
+            .filter(|renaming| renaming.matches(&row))
+            .map(|renaming| renaming.input.clone());
+
+        let editable = renaming.is_none();
+        let on_click = {
+            let row = row.clone();
+            cx.listener(move |this, event: &ClickEvent, window, cx| {
+                if !editable {
+                    return;
+                }
+                if row.mark.lane == Lane::Archived {
+                    this.open_session_menu(row.clone(), window.mouse_position(), cx);
+                } else if event.click_count() >= 2 {
+                    this.start_rename(row.clone(), window, cx);
+                } else if let Some(view) = &row.open_chat {
+                    this.activate(view.clone(), cx);
+                } else if let Some(file) = &row.file {
+                    this.open_session(&row.workspace, file.clone(), cx);
+                }
+            })
+        };
+
+        let title: AnyElement =
+            match renaming {
+                Some(input) => div()
+                    .flex_1()
+                    .key_context(RENAME_CONTEXT)
+                    .on_action(
+                        cx.listener(|this, _: &crate::chat::Submit, _, cx| this.commit_rename(cx)),
+                    )
+                    .on_action(cx.listener(|this, _: &CancelRename, window, cx| {
+                        this.cancel_rename(window, cx)
+                    }))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| this.commit_rename(cx)))
+                    .child(input)
+                    .into_any_element(),
+                None => Label::new(row.title.clone())
+                    .size(LabelSize::Small)
+                    .weight(if row.mark.unread {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .color(if is_active || row.mark.unread {
+                        Color::Default
+                    } else if row.mark.lane == Lane::Archived {
+                        Color::Placeholder
+                    } else {
+                        Color::Muted
+                    })
+                    .truncate()
+                    .into_any_element(),
+            };
+
+        let menu_button = IconButton::new(
+            ElementId::Name(format!("session-menu:{}", row.id).into()),
+            IconName::Ellipsis,
+        )
+        .size(ButtonSize::Compact)
+        .icon_size(IconSize::XSmall)
+        .tooltip(Tooltip::text(t!("hub-more")))
+        .on_click(cx.listener({
+            let row = row.clone();
+            move |this, _, window, cx| {
+                this.open_session_menu(row.clone(), window.mouse_position(), cx)
+            }
+        }));
+        let close_button = row.open_chat.clone().filter(|_| !narrow).map(|view| {
+            IconButton::new(
+                ElementId::Name(format!("session-close:{}", row.id).into()),
+                IconName::Close,
+            )
+            .size(ButtonSize::Compact)
+            .icon_size(IconSize::XSmall)
+            .tooltip(Tooltip::with_optional_keys(
+                t!("hub-close-session"),
+                is_active.then(|| "⌘W".into()),
+            ))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.confirm_close(view.clone(), window, cx);
+            }))
+        });
+        // 按住修饰键时也保留确认步骤，避免误删会话。
+        let hover_buttons = if self.command_held && row.file.is_some() && !is_running {
+            let row = row.clone();
+            h_flex().child(
+                IconButton::new(
+                    ElementId::Name(format!("session-delete:{}", row.id).into()),
+                    IconName::Trash,
+                )
+                .size(ButtonSize::Compact)
+                .icon_size(IconSize::XSmall)
+                .icon_color(Color::Error)
+                .tooltip(Tooltip::text(t!("hub-move-to-trash")))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.confirm_delete(row.clone(), false, window, cx);
+                })),
+            )
+        } else {
+            h_flex()
+                .gap(px(2.))
+                .child(menu_button)
+                .children(close_button)
+        };
+
+        let item = ListItem::new(row.id.clone())
+            .indent_level(usize::from(!narrow && !row.mark.group.is_empty()))
+            .toggle_state(is_active)
+            .start_slot(div().w(px(12.)).flex().justify_center().child(marker))
+            .child(div().flex_1().min_w(px(0.)).child(title))
+            .on_click(on_click);
+        let item = item
+            .when_some(
+                badge
+                    .clone()
+                    .filter(|_| {
+                        !narrow
+                            || matches!(
+                                row.activity,
+                                SessionActivity::Waiting | SessionActivity::Failed
+                            )
+                    })
+                    .or_else(|| {
+                        row.age
+                            .clone()
+                            .filter(|_| (!narrow || !is_active) && badge.is_none())
+                    }),
+                |item, age| {
+                    item.end_slot(
+                        Label::new(age)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Placeholder),
+                    )
+                },
+            )
+            .end_hover_slot(hover_buttons)
+            .tooltip(Tooltip::text(match badge {
+                Some(b) => format!("{} · {b}", row.title),
+                None => row.title.clone(),
+            }));
+        let background = cx.theme().colors.ghost_element_selected;
+        let drop_row = row.clone();
+        let target = row.clone();
+        let can_reorder = editable && row.mark.lane != Lane::Archived;
+        div()
+            .id(ElementId::Name(format!("session-target:{}", row.id).into()))
+            .rounded(px(7.))
+            .when(!row.mark.group.is_empty() && narrow, |item| {
+                item.pl(px(10.))
+            })
+            .when_some(row.file.clone().filter(|_| can_reorder), |item, file| {
+                let drag = DraggedSession {
+                    file,
+                    project: row.workspace.clone(),
+                    title: row.title.clone().into(),
+                };
+                item.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+            })
+            .when(can_reorder, |item| {
+                item.drag_over::<DraggedSession>(move |s, _, _, _| s.bg(background))
+                    .on_drop(cx.listener(move |this, drag: &DraggedSession, _, cx| {
+                        if target.workspace == drag.project {
+                            this.drop_session(
+                                drag,
+                                target.mark.lane,
+                                &target.mark.group,
+                                target.file.as_deref(),
+                                cx,
+                            )
+                        }
+                    }))
+                    .drag_over::<gpui::ExternalPaths>(move |s, _, _, _| s.bg(background))
+                    .on_drop(
+                        cx.listener(move |this, paths: &gpui::ExternalPaths, _, cx| {
+                            cx.stop_propagation();
+                            let paths = paths.paths().to_vec();
+                            if let Some(view) = &drop_row.open_chat {
+                                this.activate(view.clone(), cx);
+                                this.attach_to_session(view, paths, cx);
+                            } else if let Some(file) = &drop_row.file {
+                                this.open_and_attach(&drop_row.workspace, file.clone(), paths, cx);
+                            }
+                        }),
+                    )
+            })
+            .child(item)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_session_menu(row.clone(), event.position, cx);
+                }),
+            )
+            .into_any_element()
+    }
+}

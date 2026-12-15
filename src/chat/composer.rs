@@ -1,5 +1,5 @@
 //! [INPUT]: 会话编辑器、模型选择、附件、Pi 运行状态、命令与主题样式。
-//! [OUTPUT]: 同栏编辑、换模型、查看用量、补充、排队和停止。按状态区分发送与重发。
+//! [OUTPUT]: 接收输入栏与侧栏附件。同栏编辑、换模型、补充、排队和停止。
 //! [POS]: 文件选择、拖放和粘贴共用后台队列。输入栏空白区也能唤起编辑菜单。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -135,6 +135,19 @@ impl ChatView {
         } else {
             self.prepare_batch(std::future::ready(Ok(batch)), cx);
         }
+    }
+
+    pub fn attach_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) -> bool {
+        if self.dialog.is_some()
+            || self.action_panel.is_some()
+            || self.revision_pending()
+            || self.in_terminal()
+            || paths.is_empty()
+        {
+            return false;
+        }
+        self.enqueue_attachments(AttachmentBatch::Files(paths), cx);
+        true
     }
 
     fn prepare_batch(
@@ -537,8 +550,9 @@ impl ChatView {
             .on_drop(
                 cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
                     let paths = paths.paths().to_vec();
-                    this.enqueue_attachments(AttachmentBatch::Files(paths), cx);
-                    window.focus(&this.composer.read(cx).focus_handle(cx));
+                    if this.attach_paths(paths, cx) {
+                        window.focus(&this.composer.read(cx).focus_handle(cx));
+                    }
                 }),
             )
             .drag_over::<gpui::ExternalPaths>({

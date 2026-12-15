@@ -1,8 +1,8 @@
 # src/chat/
 > L2 | Parent: ../AGENTS.md
 
-- `composer.rs` 排布模型与编辑区。选择、拖放和粘贴共用附件队列。右键打开编辑菜单。
-- `submission.rs` 核对模型的图片能力。图片写入 prompt.images。拒收保留完整草稿。
+- `composer.rs` 排布模型和编辑区。选图、粘贴和拖入会话行共用附件队列。右键打开编辑菜单。
+- `submission.rs` 核对图片能力并填入 prompt.images。提交后唤醒侧栏会话。拒收保留草稿。
 - `commands.rs` 优先分派本机面板。手动命令和指定路径导出复用窗口内确认框。
 - `action_panel.rs` 绑定六项菜单操作与命令。按进程和会话隔离异步结果。
 - `action_view.rs` 绘制面板、复核和回执。复核按钮独立于正文滚动区。
@@ -26,7 +26,7 @@
 - `plugin_form.rs` 将多项表单问题逐项提交给插件。
 - `plugin_prompt.rs` 接受插件向用户发出的单项提问。
 - `plugin_view.rs` 在工具消息内渲染插件视图。
-- `remote.rs` 校验插件会话命令，复用消息行并关联 RPC 回应。
+- `remote.rs` 校验插件会话命令，复用消息行并关联 RPC 回应。插件提问也唤醒会话。
 - `slash.rs` 合并助理菜单、壳内动作、运行时资源和终端入口。拦截失效命令。
 - `tree.rs` 将 get_entries 分支展开为平面行。
 - `usage.rs` 汇总会话上下文、缓存、用量及限额。

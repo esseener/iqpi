@@ -1,5 +1,5 @@
 //! [INPUT]: 保存的侧栏布局和当前窗口宽度。
-//! [OUTPUT]: 计算实际可见面板、拖动范围、双击复位和切换顺序。
+//! [OUTPUT]: 计算实际可见面板、越界收起、边缘拉出、双击复位和切换顺序。
 //! [POS]: 布局缩放不覆盖用户保存的偏好宽度。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -120,6 +120,14 @@ pub struct Docks {
     preferred: DockSide,
 }
 
+#[derive(Clone, Copy)]
+pub struct DockDrag {
+    pub side: DockSide,
+    pub offset: f32,
+    pub original: f32,
+    pub from_edge: bool,
+}
+
 const MIN_CHAT_WIDTH: f32 = 360.;
 
 impl Default for Docks {
@@ -198,6 +206,23 @@ impl Docks {
         }
         dock.width = width;
         true
+    }
+
+    /// 先留一小段缓冲。贴到最窄时仍可松手，继续向左才收起。
+    pub fn drag_resize(&mut self, drag: &mut DockDrag, distance: f32) -> bool {
+        let side = drag.side;
+        let width = distance + drag.offset;
+        if drag.from_edge {
+            if width < side.min_width() {
+                return false;
+            }
+            drag.from_edge = false;
+        }
+        if side == DockSide::Left && width < side.min_width() - 28. {
+            self.resize(side, drag.original);
+            return self.set_open(side, false);
+        }
+        self.resize(side, width)
     }
 
     pub fn set_open(&mut self, side: DockSide, open: bool) -> bool {
@@ -319,6 +344,29 @@ impl Docks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dragging_past_the_left_limit_restores_the_previous_width_on_reopen() {
+        let mut docks = Docks::default();
+        let side = DockSide::Left;
+        docks.resize(side, 242.);
+        let mut drag = DockDrag {
+            side,
+            offset: 3.,
+            original: 242.,
+            from_edge: false,
+        };
+        assert!(docks.drag_resize(&mut drag, 156.));
+        assert_eq!(docks.visible_width(side), Some(side.min_width()));
+        assert!(docks.drag_resize(&mut drag, 110.));
+        assert_eq!(docks.visible_width(side), None);
+        assert!(docks.set_open(side, true));
+        drag.from_edge = true;
+        assert!(!docks.drag_resize(&mut drag, 14.));
+        assert_eq!(docks.visible_width(side), Some(242.));
+        assert!(docks.drag_resize(&mut drag, 237.));
+        assert_eq!(docks.visible_width(side), Some(240.));
+    }
 
     #[test]
     fn narrow_window_keeps_chat_usable_and_restores_both_preferences() {

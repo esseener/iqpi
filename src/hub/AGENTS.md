@@ -3,7 +3,11 @@
 
 - `start.rs` 首页显示当前项目和模型概览。安装异常时提供修复入口。
 - `title_bar.rs` 单击标志切换左栏。右键和更多菜单按会话打开助理菜单。保留更新入口和窗口命中区。
-- `panels.rs` 两侧拖动条从中点渐隐。整条边缘可拖动，双击复位。底部显示 Pi 版本与外壳名。
+- `panels.rs` 两侧拖动条从中点渐隐。左栏收起后可从窗口边缘拉出。底部显示整理撤销和 Pi 版本。
+- `sidebar.rs` 保存会话分区、排序和未读。按到期时间与 Pi 事件唤醒会话。
+- `session_list.rs` 绘制会话分区、状态和折叠行。把拖入的附件交给目标会话。
+- `session_menu.rs` 会话菜单共用分区操作。归档和移动可撤销，删除单独确认。
+- `quick_switch.rs` 按项目、分组或标题切换会话。按需检索未载入的旧会话。
 - `settings_frame.rs` 标记当前分类。按窗口高度布置壁纸控件。承接玻璃重置和滑轨拖动。
 - `settings_page.rs` 切换七个分类，渲染助理口吻、外观和语言。
 - `pi_settings_page.rs` 默认显示终端配置。保存后向同目录会话同步即时选项。
@@ -21,6 +25,6 @@
 - `wallpaper_page.rs` 并列展示默认压暗、全部统一开关与玻璃选项。按需展开来源、缩放与轮换。
 - `wallpaper_controls.rs` 全局设置和单图压暗共用滑轨与步进。单图拖动绑定原路径。
 - `wallpaper_gallery.rs` 在选中图上调节压暗值。其他缩略图显示已启用的独立值。
-- `search.rs` 维护跨会话搜索条件并打开匹配消息。
+- `search.rs` 复用快速切换的关键词。归档后废弃旧结果。打开匹配消息。
 
 [PROTOCOL]: Update this header on change, then check AGENTS.md

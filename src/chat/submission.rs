@@ -1,5 +1,5 @@
 //! [INPUT]: 输入栏草稿、问答、命令、Pi 请求编号和回执。
-//! [OUTPUT]: 分流命令、编辑重发与普通提交。按请求编号恢复完整图文草稿。
+//! [OUTPUT]: 分流命令、编辑重发与普通提交。发出提问时通知侧栏。拒收时恢复图文草稿。
 //! [POS]: 按钮与回车共用 Pi 的 prompt.images。先校验模型，再提交或分叉。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -275,7 +275,7 @@ impl ChatView {
                     self.sync_list(previous_len, Vec::new());
                     self.list_state.reset(self.timeline.len());
                 }
-                cx.emit(ChatEvent::Changed);
+                cx.emit(ChatEvent::Submitted);
                 true
             }
             Err(error) => {

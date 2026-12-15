@@ -1,5 +1,5 @@
 //! [INPUT]: 内置 SVG、金箔贴图、屏幕缩放比和透明头像。
-//! [OUTPUT]: 功能图标、无描边助理头像和加载指示器。
+//! [OUTPUT]: 功能图标、会话置顶和稍后标记、无描边助理头像和加载指示器。
 //! [POS]: 品牌图标以 SVG 为蒙版。按像素尺寸和曝光缓存，旋转复用预绘帧。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -107,6 +107,8 @@ macro_rules! icons {
 icons! {
     ArrowUp => "arrow_up",
     Archive => "archive",
+    Pin => "pin",
+    Clock => "clock",
     Check => "check",
     ChevronDown => "chevron_down",
     ChevronRight => "chevron_right",

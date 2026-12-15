@@ -1,5 +1,5 @@
 //! [INPUT]: GPUI 窗口尺寸、壁纸投影与调节控件、会话、Pi 安装信息和设置。
-//! [OUTPUT]: 协调工作区、会话、主题确认框、顶部菜单和设置。按配置记录上次确认的 Pi 版本。
+//! [OUTPUT]: 协调工作区和会话。按 Pi 事件更新侧栏，保存窗口和会话布局。
 //! [POS]: 按启动配置隔离首页状态。Windows 会话每帧重新登记输入焦点。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -21,9 +21,9 @@ use gpui::{
 };
 use serde_json::{Value, json};
 
-use crate::chat::{ChatEvent, ChatView, DetailsExpanded, TreePreviewHeight};
+use crate::chat::{ChatEvent, ChatView, DetailsExpanded, SessionActivity, TreePreviewHeight};
 use crate::diff::DiffPanel;
-use crate::dock::{DockSide, Docks, PanelKind};
+use crate::dock::{DockDrag, DockSide, Docks, PanelKind};
 use crate::file_tree::{FilesEvent, FilesPanel};
 use crate::pi::{self, Installation};
 use crate::pi_updates;
@@ -60,6 +60,7 @@ actions!(
         ToggleChanges,
         ReloadSessions,
         ReloadAllSessions,
+        SwitchSessions,
         SearchSessions,
         CloseSessionSearch,
         ToggleSearchCase,
@@ -79,11 +80,15 @@ mod pi_packages;
 mod pi_profile;
 mod pi_settings_page;
 mod pi_status;
+mod quick_switch;
 mod reload;
 mod search;
+mod session_list;
+mod session_menu;
 mod settings_frame;
 mod settings_page;
 mod setups_page;
+mod sidebar;
 mod start;
 mod title_bar;
 mod updates;
@@ -127,12 +132,25 @@ pub fn bind_keys(cx: &mut App) {
             }
             return;
         }
-        if event.keystroke.key != "escape" {
-            return;
-        }
         let Some(Some(hub)) = window.root::<HubView>() else {
             return;
         };
+        if hub.read(cx).sidebar.accepts_undo()
+            && hub.update(cx, |hub, cx| {
+                hub.sidebar_undo_keys(&event.keystroke, window, cx)
+            })
+        {
+            return;
+        }
+        if event.keystroke.key != "escape" {
+            return;
+        }
+        if hub.read(cx).switcher.is_some() {
+            window.prevent_default();
+            cx.stop_propagation();
+            hub.update(cx, |hub, cx| hub.close_switcher(window, cx));
+            return;
+        }
         if hub.read(cx).has_open_menu() {
             window.prevent_default();
             cx.stop_propagation();
@@ -147,6 +165,11 @@ pub fn bind_keys(cx: &mut App) {
             Some(KEY_CONTEXT),
         ),
         KeyBinding::new(&crate::keys::binding("cmd-n"), NewChat, Some(KEY_CONTEXT)),
+        KeyBinding::new(
+            &crate::keys::binding("cmd-k"),
+            SwitchSessions,
+            Some(KEY_CONTEXT),
+        ),
         KeyBinding::new(&crate::keys::binding("cmd-w"), CloseChat, Some(KEY_CONTEXT)),
         KeyBinding::new(
             &crate::keys::binding("cmd-shift-e"),
@@ -265,12 +288,14 @@ struct SessionRow {
     file: Option<PathBuf>,
     /// "3h" for listed sessions.
     age: Option<String>,
-    hidden: bool,
+    mark: sidebar::Mark,
+    activity: SessionActivity,
 }
 
 struct SessionMenu {
     row: SessionRow,
     position: Point<Pixels>,
+    page: session_menu::MenuPage,
 }
 
 struct Renaming {
@@ -383,6 +408,8 @@ struct WorkspaceEntry {
     name: SharedString,
     expanded: bool,
     sessions: Vec<SessionSummary>,
+    limit: usize,
+    more: bool,
     sessions_state: SessionsState,
     /// A listing is in flight; the previous list stays visible meanwhile.
     refreshing: bool,
@@ -401,6 +428,8 @@ impl WorkspaceEntry {
             name: name.into(),
             expanded,
             sessions: Vec::new(),
+            limit: SESSIONS_PER_WORKSPACE,
+            more: false,
             sessions_state: SessionsState::NotLoaded,
             refreshing: false,
             chats: Vec::new(),
@@ -435,10 +464,7 @@ pub struct HubView {
     focus_active_chat: bool,
     /// Mouse went down in the title bar; the next move starts a window drag.
     title_bar_drag_pending: bool,
-    /// Hidden from the sidebar by the user (app state, pi's files untouched).
-    hidden_sessions: HashSet<PathBuf>,
-    /// Workspaces whose hidden sessions are shown for now.
-    show_hidden: HashSet<PathBuf>,
+    sidebar: sidebar::Sidebar,
     session_menu: Option<SessionMenu>,
     /// 未打开会话时，删除确认框暂时取代居中的项目欢迎卡片。
     confirming_delete: bool,
@@ -461,6 +487,7 @@ pub struct HubView {
     pending_login: Option<Option<String>>,
     /// Session search (⌘⇧F); kept when hidden, so it comes back as it was.
     search: Option<search::SearchPage>,
+    switcher: Option<quick_switch::Switcher>,
     /// The search page replaces the main area.
     search_open: bool,
     /// A session opened from search: scroll to this line once it is shown.
@@ -473,7 +500,7 @@ pub struct HubView {
     /// Right-click on a project: which setup it runs on.
     project_menu: Option<setups_page::ProjectMenu>,
     /// 拖动开始时记录指针和分隔线的偏移，点击热区不会让面板跳动。
-    resizing_dock: Option<(DockSide, f32)>,
+    resizing_dock: Option<DockDrag>,
     /// The chat the panels last followed; they catch up in the next render.
     panels_follow: Option<gpui::EntityId>,
     /// Tab order set by dragging; open sessions missing here go last.
@@ -679,8 +706,7 @@ impl HubView {
             pending_open: None,
             focus_active_chat: false,
             title_bar_drag_pending: false,
-            hidden_sessions: HashSet::new(),
-            show_hidden: HashSet::new(),
+            sidebar: sidebar::Sidebar::default(),
             session_menu: None,
             confirming_delete: false,
             app_menu: None,
@@ -693,6 +719,7 @@ impl HubView {
             providers: None,
             pending_login: None,
             search: None,
+            switcher: None,
             search_open: false,
             pending_reveal: None,
             docks,
@@ -735,11 +762,8 @@ impl HubView {
         {
             this.workspaces.push(WorkspaceEntry::new(path, expanded));
         }
-        this.hidden_sessions = this
-            .state_path
-            .as_deref()
-            .map(load_hidden_sessions)
-            .unwrap_or_default();
+        this.sidebar = sidebar::Sidebar::load(this.state_path.as_deref());
+        this.schedule_wake(cx);
         if let Some(path) = initial_workspace {
             this.add_workspace(path.clone(), cx);
             this.pending_open = Some((path, None));
@@ -1283,15 +1307,22 @@ impl HubView {
 
     fn load_sessions(&mut self, workspace: &Path, cx: &mut Context<Self>) {
         let path = workspace.to_path_buf();
+        let Some(entry) = self.workspaces.iter().find(|e| e.path == path) else {
+            return;
+        };
+        let previous = entry.sessions.clone();
+        let keep = self.sidebar.keep_visible();
+        let limit = entry.limit;
         let listing = cx.background_spawn({
             let path = path.clone();
-            async move { sessions::list_sessions(&path, SESSIONS_PER_WORKSPACE) }
+            async move { sessions::sidebar_sessions(&path, limit, &keep, previous) }
         });
         let task = cx.spawn(async move |this, cx| {
-            let summaries = listing.await;
+            let (summaries, more) = listing.await;
             this.update(cx, |this, cx| {
                 if let Some(entry) = this.entry_mut(&path) {
                     entry.sessions = summaries;
+                    entry.more = more;
                     entry.sessions_state = SessionsState::Loaded;
                     entry.refreshing = false;
                     cx.notify();
@@ -1323,6 +1354,21 @@ impl HubView {
     /// Activates an already open chat for `session`, otherwise starts pi on it
     /// unless pi-gui currently holds the session.
     fn open_session(&mut self, workspace: &Path, session: PathBuf, cx: &mut Context<Self>) {
+        self.open_and_attach(workspace, session, Vec::new(), cx)
+    }
+
+    fn open_and_attach(
+        &mut self,
+        workspace: &Path,
+        session: PathBuf,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sidebar.archived(&session) {
+            self.notice = Some((t!("sidebar-restore-first"), Color::Warning));
+            cx.notify();
+            return;
+        }
         let existing = self.entry_mut(workspace).and_then(|entry| {
             entry
                 .chats
@@ -1331,7 +1377,8 @@ impl HubView {
                 .map(|chat| chat.view.clone())
         });
         if let Some(view) = existing {
-            self.activate(view, cx);
+            self.activate(view.clone(), cx);
+            self.attach_to_session(&view, paths, cx);
             return;
         }
 
@@ -1352,11 +1399,33 @@ impl HubView {
                             Some((t!("hub-open-elsewhere", holder = holder), Color::Warning));
                         cx.notify();
                     }
-                    None => this.start_chat(&workspace, Some(session), cx),
+                    None if this.sidebar.archived(&session) => {
+                        this.notice = Some((t!("sidebar-restore-first"), Color::Warning));
+                        cx.notify();
+                    }
+                    None => {
+                        if let Some(view) =
+                            this.start_chat_with(&workspace, Some(session), true, cx)
+                        {
+                            this.attach_to_session(&view, paths, cx);
+                        }
+                    }
                 }
             })
             .ok();
         });
+    }
+
+    fn attach_to_session(
+        &mut self,
+        view: &Entity<ChatView>,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if !paths.is_empty() && !view.update(cx, |chat, cx| chat.attach_paths(paths, cx)) {
+            self.notice = Some((t!("sidebar-attach-busy"), Color::Warning));
+            cx.notify();
+        }
     }
 
     fn start_chat(&mut self, workspace: &Path, session: Option<PathBuf>, cx: &mut Context<Self>) {
@@ -1371,6 +1440,23 @@ impl HubView {
         activate: bool,
         cx: &mut Context<Self>,
     ) -> Option<Entity<ChatView>> {
+        if let Some(file) = session.as_deref() {
+            if self.sidebar.archived(file) {
+                return None;
+            }
+            if let Some(view) = self
+                .entry_mut(workspace)?
+                .chats
+                .iter()
+                .find(|chat| chat.view.read(cx).session_file() == Some(file))
+                .map(|chat| chat.view.clone())
+            {
+                if activate {
+                    self.activate(view.clone(), cx);
+                }
+                return Some(view);
+            }
+        }
         // The main area shows what is wrong with this project's pi, if
         // anything is.
         self.last_project = Some(workspace.to_path_buf());
@@ -1773,7 +1859,7 @@ impl HubView {
                                         .duration_since(std::time::UNIX_EPOCH)
                                         .map(|age| age.as_millis() as u64)
                                         .unwrap_or_default(),
-                                    "hidden": this.hidden_sessions.contains(&summary.path),
+                                    "hidden": this.sidebar.archived(&summary.path),
                                     "open": handle,
                                 })
                             })
@@ -1807,6 +1893,17 @@ impl HubView {
             .as_str()
             .filter(|file| !file.is_empty())
             .map(PathBuf::from);
+        if file
+            .as_ref()
+            .is_some_and(|file| self.sidebar.archived(file))
+        {
+            reply.finish(
+                &plugins,
+                Err("restore the archived session before opening it".into()),
+                cx,
+            );
+            return;
+        }
         if let Some(file) = &file
             && let Some(chat) = self
                 .workspaces
@@ -1877,13 +1974,26 @@ impl HubView {
     }
 
     fn activate(&mut self, view: Entity<ChatView>, cx: &mut Context<Self>) {
+        // 已经切到其他会话时，旧的占用检查不能再抢走焦点。
+        if self.opening_session.take().is_some() {
+            self._open_task = Task::ready(());
+            self.pending_reveal = None;
+        }
         if let Some(previous) = &self.active_chat
             && previous != &view
         {
             previous.update(cx, |chat, cx| chat.suspend_animation(cx));
+            let previous = previous.read(cx);
+            if previous.session_activity() == SessionActivity::Waiting
+                && let Some(file) = previous.session_file()
+                && self.sidebar.mark_waiting(file)
+            {
+                self.save(cx);
+            }
         }
         self.close_settings(cx);
         self.search_open = false;
+        self.mark_viewed(&view, cx);
         self.active_chat = Some(view);
         self.focus_active_chat = true;
         self.notice = None;
@@ -1892,7 +2002,8 @@ impl HubView {
 
     fn on_chat_event(&mut self, chat: Entity<ChatView>, event: &ChatEvent, cx: &mut Context<Self>) {
         match event {
-            ChatEvent::Changed => {
+            ChatEvent::Changed | ChatEvent::Submitted => {
+                self.update_sidebar(&chat, event, cx);
                 self.resume_updated_chat(&chat, cx);
                 self.report_session_state(&chat, cx);
                 cx.notify();
@@ -1932,6 +2043,7 @@ impl HubView {
                 }
             }
             ChatEvent::Settled => {
+                self.update_sidebar(&chat, event, cx);
                 self.resume_updated_chat(&chat, cx);
                 // The run is written to disk now; refresh titles and order.
                 let workspace = chat.read(cx).workspace().to_path_buf();
@@ -1973,7 +2085,8 @@ impl HubView {
             "expandDetails": cx.global::<DetailsExpanded>().expanded,
             "treePreviewHeight": cx.global::<TreePreviewHeight>().0,
             "docks": self.docks.to_json(),
-            "hiddenSessions": self.hidden_sessions.iter().collect::<Vec<_>>(),
+            "hiddenSessions": self.sidebar.archived_files(),
+            "sessionLayout": self.sidebar.layout(),
             "workspaces": self.workspaces.iter().map(|entry| json!({
                 "path": entry.path,
                 "expanded": entry.expanded,
@@ -2124,6 +2237,12 @@ impl HubView {
     }
 
     fn dismiss_menus(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.session_menu.as_ref().map(|m| &m.page),
+            Some(session_menu::MenuPage::Group(_))
+        ) {
+            self.focus_active_chat = true;
+        }
         self.app_menu = None;
         self.session_menu = None;
         self.project_menu = None;
@@ -2474,52 +2593,7 @@ impl HubView {
 
         let mut rows = Vec::new();
         if entry.expanded {
-            let all = self.session_rows(entry, cx);
-            let hidden_count = all.iter().filter(|row| row.hidden).count();
-            let show_hidden = self.show_hidden.contains(&entry.path);
-            for row in all {
-                if row.hidden && !show_hidden {
-                    continue;
-                }
-                rows.push(self.render_session_row(row, narrow, cx));
-            }
-            if hidden_count > 0 {
-                let label = if show_hidden {
-                    t!("hub-hide-hidden-sessions")
-                } else {
-                    t!("hub-hidden-sessions", count = hidden_count)
-                };
-                rows.push(
-                    ListItem::new(("show-hidden", index))
-                        .indent_level(1)
-                        .start_slot(
-                            div().w(px(12.)).flex().justify_center().child(
-                                Icon::new(if show_hidden {
-                                    IconName::Eye
-                                } else {
-                                    IconName::EyeOff
-                                })
-                                .size(IconSize::XSmall)
-                                .color(Color::Placeholder),
-                            ),
-                        )
-                        .child(
-                            Label::new(label)
-                                .size(LabelSize::XSmall)
-                                .color(Color::Placeholder),
-                        )
-                        .on_click(cx.listener({
-                            let path = path.clone();
-                            move |this, _, _, cx| {
-                                if !this.show_hidden.remove(&path) {
-                                    this.show_hidden.insert(path.clone());
-                                }
-                                cx.notify();
-                            }
-                        }))
-                        .into_any_element(),
-                );
-            }
+            rows = self.sidebar_rows(index, entry, narrow, cx);
             if rows.is_empty() {
                 let placeholder = match entry.sessions_state {
                     SessionsState::Loaded => h_flex().child(
@@ -2600,51 +2674,6 @@ impl HubView {
             .into_any_element()
     }
 
-    /// Session rows of a workspace in sidebar order: open chats that are not
-    /// in the listing yet (new sessions), then the listing.
-    fn session_rows(&self, entry: &WorkspaceEntry, cx: &App) -> Vec<SessionRow> {
-        let mut rows = Vec::new();
-        for chat in &entry.chats {
-            let view = chat.view.read(cx);
-            let listed = view
-                .session_file()
-                .is_some_and(|file| entry.sessions.iter().any(|summary| summary.path == file));
-            if !listed {
-                rows.push(SessionRow {
-                    id: ElementId::from(("open-chat", chat.view.entity_id())),
-                    title: view.title(),
-                    open_chat: Some(chat.view.clone()),
-                    workspace: entry.path.clone(),
-                    file: view.session_file().map(Path::to_path_buf),
-                    age: None,
-                    hidden: false,
-                });
-            }
-        }
-        for summary in &entry.sessions {
-            let open = entry
-                .chats
-                .iter()
-                .find(|chat| chat.view.read(cx).session_file() == Some(summary.path.as_path()))
-                .map(|chat| chat.view.clone());
-            let title = open
-                .as_ref()
-                .map_or_else(|| summary.title.clone(), |view| view.read(cx).title());
-            let is_active = open.is_some() && open == self.active_chat;
-            rows.push(SessionRow {
-                id: ElementId::Path(summary.path.as_path().into()),
-                title,
-                open_chat: open,
-                workspace: entry.path.clone(),
-                file: Some(summary.path.clone()),
-                age: Some(sessions::relative_age(summary.modified)),
-                // The session being worked on stays visible even if hidden.
-                hidden: self.hidden_sessions.contains(&summary.path) && !is_active,
-            });
-        }
-        rows
-    }
-
     /// ⌘1…⌘9: switches to the n-th open session tab.
     fn select_session(&mut self, action: &SelectSession, _: &mut Window, cx: &mut Context<Self>) {
         if let Some((_, view)) = self
@@ -2656,304 +2685,8 @@ impl HubView {
         }
     }
 
-    fn render_session_row(
-        &self,
-        row: SessionRow,
-        narrow: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let is_active = row
-            .open_chat
-            .as_ref()
-            .is_some_and(|view| self.active_chat.as_ref() == Some(view));
-        let is_running = row
-            .open_chat
-            .as_ref()
-            .is_some_and(|view| view.read(cx).is_running());
-        let is_busy = row.file.as_ref().is_some_and(|file| {
-            self.opening_session.as_ref() == Some(file) || self.renaming_sessions.contains(file)
-        });
-
-        let marker = if is_running || is_busy {
-            Spinner::new()
-                .size(IconSize::XSmall)
-                .color(if is_running {
-                    Color::Accent
-                } else {
-                    Color::Muted
-                })
-                .into_any_element()
-        } else if row.open_chat.is_some() {
-            Indicator::dot(if is_active {
-                Color::Brand
-            } else {
-                Color::Muted
-            })
-            .into_any_element()
-        } else {
-            div().into_any_element()
-        };
-
-        let renaming = self
-            .renaming
-            .as_ref()
-            .filter(|renaming| renaming.matches(&row))
-            .map(|renaming| renaming.input.clone());
-
-        let on_click = {
-            let workspace = row.workspace.clone();
-            let open_chat = row.open_chat.clone();
-            let file = row.file.clone();
-            cx.listener(
-                move |this, _: &ClickEvent, _, cx| match (&open_chat, &file) {
-                    (Some(view), _) => this.activate(view.clone(), cx),
-                    (None, Some(file)) => this.open_session(&workspace, file.clone(), cx),
-                    (None, None) => {}
-                },
-            )
-        };
-
-        let title: AnyElement =
-            match renaming {
-                Some(input) => div()
-                    .flex_1()
-                    .key_context(RENAME_CONTEXT)
-                    .on_action(
-                        cx.listener(|this, _: &crate::chat::Submit, _, cx| this.commit_rename(cx)),
-                    )
-                    .on_action(cx.listener(|this, _: &CancelRename, window, cx| {
-                        this.cancel_rename(window, cx)
-                    }))
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| this.commit_rename(cx)))
-                    .child(input)
-                    .into_any_element(),
-                None => Label::new(row.title.clone())
-                    .size(LabelSize::Small)
-                    .color(if is_active {
-                        Color::Default
-                    } else if row.hidden {
-                        Color::Placeholder
-                    } else {
-                        Color::Muted
-                    })
-                    .truncate()
-                    .into_any_element(),
-            };
-
-        let menu_button = IconButton::new(
-            ElementId::Name(format!("session-menu:{}", row.id).into()),
-            IconName::Ellipsis,
-        )
-        .size(ButtonSize::Compact)
-        .icon_size(IconSize::XSmall)
-        .tooltip(Tooltip::text(t!("hub-more")))
-        .on_click(cx.listener({
-            let row = row.clone();
-            move |this, _, window, cx| {
-                this.open_session_menu(row.clone(), window.mouse_position(), cx)
-            }
-        }));
-        let close_button = row.open_chat.clone().filter(|_| !narrow).map(|view| {
-            IconButton::new(
-                ElementId::Name(format!("session-close:{}", row.id).into()),
-                IconName::Close,
-            )
-            .size(ButtonSize::Compact)
-            .icon_size(IconSize::XSmall)
-            .tooltip(Tooltip::with_optional_keys(
-                t!("hub-close-session"),
-                is_active.then(|| "⌘W".into()),
-            ))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.confirm_close(view.clone(), window, cx);
-            }))
-        });
-        // 按住修饰键时也保留确认步骤，避免误删会话。
-        let hover_buttons = if self.command_held && row.file.is_some() && !is_running {
-            let row = row.clone();
-            h_flex().child(
-                IconButton::new(
-                    ElementId::Name(format!("session-delete:{}", row.id).into()),
-                    IconName::Trash,
-                )
-                .size(ButtonSize::Compact)
-                .icon_size(IconSize::XSmall)
-                .icon_color(Color::Error)
-                .tooltip(Tooltip::text(t!("hub-move-to-trash")))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.confirm_delete(row.clone(), false, window, cx);
-                })),
-            )
-        } else {
-            h_flex()
-                .gap(px(2.))
-                .child(menu_button)
-                .children(close_button)
-        };
-
-        let item = ListItem::new(row.id.clone())
-            .indent_level(usize::from(!narrow))
-            .toggle_state(is_active)
-            .start_slot(div().w(px(12.)).flex().justify_center().child(marker))
-            .child(div().flex_1().min_w(px(0.)).child(title))
-            .on_click(on_click);
-        let item = item
-            .when_some(
-                row.age.clone().filter(|_| !narrow || !is_active),
-                |item, age| {
-                    item.end_slot(
-                        Label::new(age)
-                            .size(LabelSize::XSmall)
-                            .color(Color::Placeholder),
-                    )
-                },
-            )
-            .end_hover_slot(hover_buttons)
-            .tooltip(Tooltip::text(row.title.clone()));
-        div()
-            .child(item)
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.open_session_menu(row.clone(), event.position, cx);
-                }),
-            )
-            .into_any_element()
-    }
-
-    fn open_session_menu(
-        &mut self,
-        row: SessionRow,
-        position: Point<Pixels>,
-        cx: &mut Context<Self>,
-    ) {
-        self.session_menu = Some(SessionMenu { row, position });
-        cx.notify();
-    }
-
-    fn render_session_menu(&self, menu: &SessionMenu, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors.clone();
-        let row = menu.row.clone();
-        let running = row
-            .open_chat
-            .as_ref()
-            .is_some_and(|view| view.read(cx).is_running());
-        let hidden = row
-            .file
-            .as_ref()
-            .is_some_and(|file| self.hidden_sessions.contains(file));
-        let item =
-            |id: &'static str, icon: IconName, label: String, color: Color, enabled: bool| {
-                h_flex()
-                    .id(id)
-                    .h(px(28.))
-                    .px(px(8.))
-                    .gap(px(8.))
-                    .rounded(px(5.))
-                    .when(enabled, |this| {
-                        this.cursor_pointer()
-                            .hover(|style| style.bg(colors.element_hover))
-                    })
-                    .when(!enabled, |this| this.opacity(0.45))
-                    .child(Icon::new(icon).size(IconSize::XSmall).color(color))
-                    .child(Label::new(label).size(LabelSize::Small).color(color))
-            };
-
-        let rename = item(
-            "menu-rename",
-            IconName::Pencil,
-            t!("hub-rename"),
-            Color::Default,
-            true,
-        )
-        .on_click(cx.listener({
-            let row = row.clone();
-            move |this, _, window, cx| {
-                this.session_menu = None;
-                this.start_rename(row.clone(), window, cx);
-            }
-        }));
-        let has_file = row.file.is_some();
-        let hide = item(
-            "menu-hide",
-            if hidden {
-                IconName::Eye
-            } else {
-                IconName::EyeOff
-            },
-            if hidden {
-                t!("hub-show-session")
-            } else {
-                t!("hub-hide-session")
-            },
-            Color::Default,
-            has_file,
-        )
-        .on_click(cx.listener({
-            let file = row.file.clone();
-            move |this, _, _, cx| {
-                this.session_menu = None;
-                if let Some(file) = &file {
-                    this.toggle_hidden(file.clone(), cx);
-                }
-            }
-        }));
-        let close = row.open_chat.clone().map(|view| {
-            item(
-                "menu-close",
-                IconName::Close,
-                t!("hub-close-session"),
-                Color::Default,
-                true,
-            )
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.session_menu = None;
-                this.confirm_close(view.clone(), window, cx);
-            }))
-        });
-        let delete = item(
-            "menu-delete",
-            IconName::Trash,
-            t!("hub-delete-menu"),
-            Color::Error,
-            has_file && !running,
-        )
-        .on_click(cx.listener({
-            let row = row.clone();
-            move |this, _, window, cx| {
-                this.session_menu = None;
-                this.confirm_delete(row.clone(), running, window, cx);
-            }
-        }));
-
-        deferred(
-            anchored()
-                .position(menu.position)
-                .snap_to_window_with_margin(px(8.))
-                .child(
-                    colors
-                        .popup_block(v_flex())
-                        .id("session-menu")
-                        .w(px(190.))
-                        .p(px(4.))
-                        .occlude()
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            this.session_menu = None;
-                            cx.notify();
-                        }))
-                        .child(rename)
-                        .child(hide)
-                        .children(close)
-                        .child(div().my(px(4.)).h(px(1.)).bg(colors.border_variant))
-                        .child(delete),
-                ),
-        )
-        .with_priority(1)
-        .into_any_element()
-    }
-
     fn start_rename(&mut self, row: SessionRow, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_active_chat = false;
         let input = cx.new(|cx| {
             let mut input = TextInput::single_line(t!("hub-session-name"), cx);
             input.set_text(row.title.clone(), cx);
@@ -3024,14 +2757,6 @@ impl HubView {
             .ok();
         })
         .detach();
-    }
-
-    fn toggle_hidden(&mut self, file: PathBuf, cx: &mut Context<Self>) {
-        if !self.hidden_sessions.remove(&file) {
-            self.hidden_sessions.insert(file);
-        }
-        self.save(cx);
-        cx.notify();
     }
 
     /// ⌘W: closes the tab on screen, a session or Settings.
@@ -3196,7 +2921,7 @@ impl HubView {
         .detach();
     }
 
-    fn can_delete_session(&self, row: &SessionRow, cx: &App) -> bool {
+    fn current_session_row(&self, row: &SessionRow, cx: &App) -> bool {
         let Some(file) = &row.file else {
             return false;
         };
@@ -3215,13 +2940,16 @@ impl HubView {
             .iter()
             .map(|open| &open.view)
             .find(|view| view.read(cx).session_file() == Some(file.as_path()));
-        if current != row.open_chat.as_ref() {
-            return false;
-        }
-        match current {
-            Some(view) => view.read(cx).can_reload_after_update(),
-            None => entry.sessions.iter().any(|summary| summary.path == *file),
-        }
+        current == row.open_chat.as_ref()
+            && (current.is_some() || entry.sessions.iter().any(|summary| summary.path == *file))
+    }
+
+    fn can_delete_session(&self, row: &SessionRow, cx: &App) -> bool {
+        self.current_session_row(row, cx)
+            && row.open_chat.as_ref().is_none_or(|view| {
+                let chat = view.read(cx);
+                !chat.in_terminal() && chat.can_reload_after_update()
+            })
     }
 
     fn delete_session(&mut self, row: SessionRow, cx: &mut Context<Self>) {
@@ -3263,7 +2991,8 @@ impl HubView {
             };
             match trash_result {
                 Ok(()) => {
-                    self.hidden_sessions.remove(&file);
+                    self.sidebar.forget(&file);
+                    self.invalidate_search(cx);
                     self.save(cx);
                 }
                 Err(error) => {
@@ -3280,6 +3009,7 @@ impl HubView {
     }
 
     fn open_settings_at(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_switcher(window, cx);
         let settings = Settings::get(cx).clone();
         let text_field =
             |value: SharedString, placeholder: &'static str, cx: &mut Context<Self>| {
@@ -3396,6 +3126,11 @@ impl HubView {
             crate::wallpaper::WallpaperStore::global(cx)
                 .update(cx, |store, cx| store.set_gallery_open(false, cx));
             self.focus_active_chat = !self.search_open;
+            if !self.search_open
+                && let Some(view) = self.active_chat.clone()
+            {
+                self.mark_viewed(&view, cx);
+            }
             cx.notify();
         }
     }
@@ -3550,6 +3285,8 @@ impl Render for HubView {
         if std::mem::take(&mut self.focus_active_chat)
             && !self.showing_settings()
             && !self.search_open
+            && self.renaming.is_none()
+            && self.switcher.is_none()
         {
             match &self.active_chat {
                 Some(chat) => window.focus(&chat.read(cx).composer_focus_handle(cx)),
@@ -3701,6 +3438,7 @@ impl Render for HubView {
             .on_action(cx.listener(Self::open_pi_updates))
             .on_action(cx.listener(|this, _: &CloseSettings, _, cx| this.close_settings(cx)))
             .on_action(cx.listener(Self::open_session_search))
+            .on_action(cx.listener(Self::open_switcher))
             .on_action(cx.listener(Self::toggle_left_dock))
             .on_action(cx.listener(Self::toggle_right_dock))
             .on_action(cx.listener(Self::toggle_files))
@@ -3708,7 +3446,7 @@ impl Render for HubView {
             .on_action(cx.listener(Self::reload_sessions))
             .on_action(cx.listener(Self::reload_all_sessions))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-                let Some((side, offset)) = this.resizing_dock else {
+                let Some(drag) = &mut this.resizing_dock else {
                     return;
                 };
                 if event.pressed_button != Some(MouseButton::Left) {
@@ -3718,11 +3456,18 @@ impl Render for HubView {
                     return;
                 }
                 let x = f32::from(event.position.x);
+                let side = drag.side;
                 let width = match side {
                     DockSide::Left => x,
                     DockSide::Right => f32::from(window.viewport_size().width) - x,
                 };
-                if this.docks.resize(side, width + offset) {
+                if this.docks.drag_resize(drag, width) {
+                    if !this.docks.dock(side).open {
+                        this.resizing_dock = None;
+                        this.refresh_visible_panels(cx);
+                        this.focus_active_chat = true;
+                        this.save(cx);
+                    }
                     cx.notify();
                 }
             }))
@@ -3781,10 +3526,12 @@ impl Render for HubView {
                                 .children(notice)
                                 .child(main),
                         )
-                        .children(self.render_dock(DockSide::Right, corners, cx)),
+                        .children(self.render_dock(DockSide::Right, corners, cx))
+                        .children(self.render_closed_edge(cx)),
                 )
             })
             .children(settings_modal)
+            .children(self.render_switcher(cx))
             .children(
                 self.session_menu
                     .as_ref()
@@ -3849,21 +3596,6 @@ fn load_state(path: &Path) -> Vec<(PathBuf, bool)> {
             Some((path, workspace["expanded"].as_bool().unwrap_or(true)))
         })
         .collect()
-}
-
-fn load_hidden_sessions(path: &Path) -> HashSet<PathBuf> {
-    fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|state| {
-            state["hiddenSessions"].as_array().map(|paths| {
-                paths
-                    .iter()
-                    .filter_map(|path| path.as_str().map(PathBuf::from))
-                    .collect()
-            })
-        })
-        .unwrap_or_default()
 }
 
 /// Step details start collapsed unless the user expanded them last time.

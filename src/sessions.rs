@@ -1,5 +1,5 @@
 //! [INPUT]: 项目路径、Pi 启动参数、会话目录偏好及 JSONL 会话文件。
-//! [OUTPUT]: 查找会话及占用。提取用户正文，保留图片以外的原文。
+//! [OUTPUT]: 提供会话目录、分页索引与占用检查。提取去除图片附注的正文。
 //! [POS]: 会话索引、回放和编辑共用正文提取规则。不改动 Pi 日志。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 //!
@@ -8,7 +8,8 @@
 //!
 //! All functions block on the filesystem; call them from a background task.
 
-use std::collections::HashSet;
+mod listing;
+pub use listing::{list_sessions, sidebar_sessions};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -29,48 +30,6 @@ pub struct SessionSummary {
     pub path: PathBuf,
     pub title: String,
     pub modified: SystemTime,
-}
-
-/// The most recently modified sessions whose header `cwd` is `workspace`.
-/// Sessions without a user message and without a name are skipped: pi creates
-/// them, but there is nothing to resume.
-pub fn list_sessions(workspace: &Path, limit: usize) -> Vec<SessionSummary> {
-    let mut seen = HashSet::new();
-    let mut candidates = Vec::new();
-    for directory in session_directories(workspace) {
-        let Ok(entries) = fs::read_dir(&directory) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path
-                .extension()
-                .is_none_or(|extension| extension != "jsonl")
-            {
-                continue;
-            }
-            let Ok(modified) = entry.metadata().and_then(|metadata| metadata.modified()) else {
-                continue;
-            };
-            if seen.insert(path.clone()) {
-                candidates.push((path, modified));
-            }
-        }
-    }
-    candidates.sort_by(|left, right| right.1.cmp(&left.1));
-
-    candidates
-        .into_iter()
-        .filter_map(|(path, modified)| {
-            let title = read_title(&path, workspace)?;
-            Some(SessionSummary {
-                path,
-                title,
-                modified,
-            })
-        })
-        .take(limit)
-        .collect()
 }
 
 /// Pi 优先采用 --session-dir，再看 PI_CODING_AGENT_SESSION_DIR。

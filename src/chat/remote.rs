@@ -1,5 +1,5 @@
 //! [INPUT]: 具有 sessions 权限的插件请求和 Pi 回执。
-//! [OUTPUT]: 校验会话操作。按请求编号区分插件提交的首条消息与排队回执。
+//! [OUTPUT]: 校验会话操作。插件提问唤醒侧栏会话。按请求编号配对排队回执。
 //! [POS]: 使用原请求编号回复调用者。展示复用当前会话的附件标签。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 //!
@@ -158,7 +158,7 @@ impl ChatView {
                         command: "prompt".into(),
                     },
                 );
-                cx.emit(ChatEvent::Changed);
+                cx.emit(ChatEvent::Submitted);
             }
             Err(error) => {
                 self.push_notice(Tone::Error, error.clone());

@@ -1,6 +1,7 @@
-//! Search across pi's session files (⌘⇧F), like Zed's project search: plain
-//! text or a regular expression, optionally case-sensitive or whole words.
-//! Only what you wrote and what pi answered is searched, not tool output.
+//! [INPUT]: 工作区的 Pi 会话目录、归档集合和用户查询。
+//! [OUTPUT]: 查找用户、助理与公开扩展消息。保留命中位置和可读片段。
+//! [POS]: 后台只读搜索。忽略系统、工具、隐藏扩展和归档会话。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
 //!
 //! Read-only, and it blocks on the filesystem: run it on a background thread.
 
@@ -72,6 +73,7 @@ impl Query {
 pub enum Role {
     User,
     Assistant,
+    Extension,
 }
 
 /// One line of a message with at least one match.
@@ -107,7 +109,12 @@ pub struct Results {
 }
 
 /// Searches every session of `workspaces`. Checks `cancel` between files.
-pub fn search(workspaces: &[PathBuf], regex: &Regex, cancel: &AtomicBool) -> Results {
+pub fn search(
+    workspaces: &[PathBuf],
+    regex: &Regex,
+    cancel: &AtomicBool,
+    archived: &HashSet<PathBuf>,
+) -> Results {
     let mut seen = HashSet::new();
     let mut files = Vec::new();
     for workspace in workspaces {
@@ -117,6 +124,9 @@ pub fn search(workspaces: &[PathBuf], regex: &Regex, cancel: &AtomicBool) -> Res
             };
             for entry in entries.flatten() {
                 let path = entry.path();
+                if archived.contains(&path) {
+                    continue;
+                }
                 if path
                     .extension()
                     .is_none_or(|extension| extension != "jsonl")
@@ -190,9 +200,10 @@ fn search_file(
             Ok(_) => {}
         }
         let text = sessions::trim_line(&line);
-        let is_session_info = sessions::contains(text, br#""type":"session_info""#);
-        let is_message = sessions::contains(text, br#""role":"user""#)
-            || sessions::contains(text, br#""role":"assistant""#);
+        let is_session_info = sessions::contains(text, br#""session_info""#);
+        let is_message = sessions::contains(text, br#""user""#)
+            || sessions::contains(text, br#""assistant""#)
+            || sessions::contains(text, br#""custom""#);
         if !is_session_info && !is_message {
             continue;
         }
@@ -213,12 +224,13 @@ fn search_file(
         let role = match entry["message"]["role"].as_str() {
             Some("user") => Role::User,
             Some("assistant") => Role::Assistant,
+            Some("custom") if entry["message"]["display"] == true => Role::Extension,
             _ => continue,
         };
         let content = sessions::message_text(&entry["message"]);
         let content = match role {
             Role::User => crate::attachments::display_text(&content),
-            Role::Assistant => content,
+            Role::Assistant | Role::Extension => content,
         };
         if role == Role::User && first_user_text.is_none() {
             first_user_text = Some(content.clone());
@@ -430,6 +442,28 @@ mod tests {
         assert_eq!(found.hits[1].ranges, vec![0..7]);
 
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn spaced_json_and_displayed_extension_messages_can_be_found() {
+        let dir = std::env::temp_dir().join(format!("iqpi-search-spacing-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("case.jsonl");
+        let header = serde_json::json!({"type":"session","cwd":dir});
+        let rows = [
+            r#"{"type": "message", "message": {"role": "user", "content": "find me"}}"#,
+            r#"{"type": "message", "message": {"role": "custom","display":false,"content":"find private data"}}"#,
+            r#"{"type": "message", "message": {"role": "custom","display":true,"content":"find this"}}"#,
+            r#"{"type": "session_info", "name":"quick check"}"#,
+        ];
+        fs::write(&file, format!("{header}\n{}", rows.join("\n"))).unwrap();
+        let regex = query("find").compile().unwrap().unwrap();
+        let found = search_file(&dir, &file, SystemTime::now(), &regex, 10).unwrap();
+        assert_eq!(found.title, "quick check");
+        assert_eq!(found.matches, 2);
+        assert_eq!(found.hits[1].role, Role::Extension);
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

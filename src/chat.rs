@@ -1,5 +1,5 @@
 //! [INPUT]: 单个 Pi RPC 进程、编辑器、壁纸主题和插件事件。
-//! [OUTPUT]: 连接即查询会话、模型和命令。同步工具调用、图文草稿、命令面板和重载。
+//! [OUTPUT]: 连接即查询会话、模型和命令。同步图文草稿、工具和侧栏等待状态。
 //! [POS]: 会话限制渲染缓存。内核更新后只重启空闲会话。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -241,10 +241,23 @@ pub enum ChatStatus {
     Stopped,
 }
 
+/// 与连接状态分开。后台运行不等于正在等用户回答。
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum SessionActivity {
+    #[default]
+    Idle,
+    Working,
+    Waiting,
+    Failed,
+    Terminal,
+}
+
 /// Semantic changes the sidebar cares about. Streaming text does not emit.
 pub enum ChatEvent {
     /// Title, session file or running state changed.
     Changed,
+    /// 新提问或排队消息已写入 Pi。唤醒会话，普通流式更新不唤醒。
+    Submitted,
     /// pi finished all automatic work; the session file is up to date.
     Settled,
     /// 原生终端退出时发现 Pi 安装发生了变化。
@@ -991,6 +1004,7 @@ impl ChatView {
             let text: &str = match row {
                 Row::User { text, .. } => text,
                 Row::Assistant { text, .. } => text,
+                Row::Extension { text, .. } => text,
                 _ => return None,
             };
             let at = text.find(line.as_str())?;
@@ -1022,6 +1036,44 @@ impl ChatView {
             || self.revision_pending()
             || self.handing_off()
             || self.runtime.busy()
+    }
+
+    pub fn session_activity(&self) -> SessionActivity {
+        if self.dialog.is_some() || !self.prompt_fields.is_empty() {
+            SessionActivity::Waiting
+        } else if self.in_terminal() {
+            SessionActivity::Terminal
+        } else if self.is_running() || self.compacting {
+            SessionActivity::Working
+        } else if matches!(
+            self.connection,
+            Connection::Failed(_) | Connection::Exited(_)
+        ) || matches!(
+            self.rows.last(),
+            Some(
+                Row::Assistant { error: Some(_), .. }
+                    | Row::Notice {
+                        tone: Tone::Error,
+                        ..
+                    }
+                    | Row::Unsent { .. }
+                    | Row::Tool {
+                        status: ToolStatus::Failed,
+                        ..
+                    }
+            )
+        ) {
+            SessionActivity::Failed
+        } else {
+            SessionActivity::Idle
+        }
+    }
+
+    pub fn can_archive(&self, cx: &App) -> bool {
+        self.can_reload_after_update()
+            && !self.in_terminal()
+            && self.composer.read(cx).text().is_empty()
+            && !self.rows.iter().any(|r| matches!(r, Row::Unsent { .. }))
     }
 
     pub fn can_reload_after_update(&self) -> bool {
@@ -1263,7 +1315,11 @@ impl ChatView {
         let quiet = self.folded_updates(&batch);
         let previous_len = self.rows.len();
         let was_running = self.running;
-        let summary_before = (self.is_running(), self.title(), self.session_file.clone());
+        let summary_before = (
+            self.session_activity(),
+            self.title(),
+            self.session_file.clone(),
+        );
         let blocked = !self.can_reload_after_update();
         let mut changed = Vec::new();
         let mut settled = false;
@@ -1300,7 +1356,12 @@ impl ChatView {
         } else {
             self.sync_list(previous_len, changed);
         }
-        if summary_before != (self.is_running(), self.title(), self.session_file.clone())
+        if summary_before
+            != (
+                self.session_activity(),
+                self.title(),
+                self.session_file.clone(),
+            )
             || (blocked && self.can_reload_after_update())
         {
             cx.emit(ChatEvent::Changed);

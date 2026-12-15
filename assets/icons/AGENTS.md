@@ -2,6 +2,8 @@
 > L2 | Parent: ../AGENTS.md
 
 - `archive.svg` 归档会话。
+- `pin.svg` 置顶会话。
+- `clock.svg` 稍后唤醒会话。
 - `arrow_up.svg` 提交消息或显示更新。
 - `check.svg` 标记选中项。
 - `chevron_down.svg` 展开菜单。
