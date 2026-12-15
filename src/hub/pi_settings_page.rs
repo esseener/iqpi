@@ -1,5 +1,5 @@
 //! [INPUT]: PiScope、pi_config 与设置弹窗状态。
-//! [OUTPUT]: 按项目校验并保存字段，把本轮最后的即时选项发给同目录会话。
+//! [OUTPUT]: 按项目校验并保存字段，同步同目录会话的显示偏好和即时指令。
 //! [POS]: 默认配置即终端 Pi。仅显式另选目录时才提供跨目录同步。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -436,13 +436,14 @@ impl HubView {
                 page.pi.json = updated;
                 page.pi.load_error = None;
                 page.pi.sync_field_inputs(cx);
-                if path == ["hideThinkingBlock"]
+                if (path == ["hideThinkingBlock"] || path.first() == Some(&"notices"))
                     && let Some(directory) = scope.agent_dir()
                 {
-                    let hidden = value == Some(Value::Bool(true));
+                    let hidden = page.pi.json["hideThinkingBlock"] == true;
+                    let notices = page.pi.json["notices"].clone();
                     for chat in self.open_chats() {
                         chat.update(cx, |view, cx| {
-                            view.set_hidden_thoughts(&directory, hidden, cx)
+                            view.set_display_preferences(&directory, hidden, &notices, cx)
                         });
                     }
                 } else if let Some(command) = live_setting(path, value.clone())

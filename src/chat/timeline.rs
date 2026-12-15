@@ -1,5 +1,5 @@
 //! [INPUT]: 原始会话行、Pi 运行状态、用户展开选择和工具交互。
-//! [OUTPUT]: 维护可见行和阅读起点。按轮同步切换思考与工具的默认展开状态。
+//! [OUTPUT]: 维护可见行和阅读起点。按轮展开思考、工具与本轮追加记录。保留独立操作。
 //! [POS]: RPC、会话搜索与分支一直使用原始行号。折叠不删消息，也不测量隐藏行。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -245,19 +245,27 @@ impl Timeline {
                         turn.stopped = true;
                         continue;
                     }
+                    // 压缩摘要可能是回放时的第一行。独立用量不代表一次未回答的请求。
                     Row::Notice {
                         tone: Tone::Process,
                         ..
-                    } => {
+                    } if active || turn.answer.is_some() || turn.details => {
                         turn.details = true;
                         if !turn.open {
                             continue;
                         }
                         Kind::Step
                     }
-                    Row::Extension { .. }
-                        if active || turn.answer.is_some_and(|answer| index < answer) =>
-                    {
+                    // 终态答复之后也有 turn_end 和 agent_before_settle 事件。
+                    // 单独运行的命令、没有正文的扩展答复以及压缩错误仍然可见。
+                    Row::Extension {
+                        during_run: true, ..
+                    }
+                    | Row::Summary {
+                        during_run: true,
+                        state: SummaryState::Done,
+                        ..
+                    } if active || turn.answer.is_some() => {
                         turn.details = true;
                         if !turn.open {
                             continue;
@@ -465,6 +473,51 @@ mod tests {
 
     fn visible(t: &Timeline) -> Vec<(usize, Kind)> {
         t.items.iter().map(|i| (i.row, i.kind)).collect()
+    }
+
+    #[test]
+    fn a_summary_and_its_usage_do_not_invent_an_unanswered_turn() {
+        let mut rows = history_rows(&[json!({"role":"compactionSummary","summary":"计划"})], &[]);
+        rows.push(Row::Notice {
+            tone: Tone::Process,
+            text: "33 token".into(),
+        });
+        rows.extend(trip());
+        let mut t = Timeline::default();
+        t.rebuild(&rows, 0, false, false, |_| false);
+        assert_eq!(
+            visible(&t),
+            [
+                (0, Kind::Message),
+                (1, Kind::Message),
+                (2, Kind::Message),
+                (6, Kind::Message)
+            ]
+        );
+        assert!(!t.turn(0).unwrap().details);
+    }
+
+    #[test]
+    fn late_process_entries_expand_but_an_idle_command_stays_visible() {
+        let mut rows = trip();
+        let entry = json!({"type":"custom_message","display":true,"content":"同步完成"});
+        rows.push(history::appended_row(&entry).unwrap());
+        rows.push(
+            history::appended_row(&json!({"type":"compaction","summary":"出行计划"})).unwrap(),
+        );
+        rows.push(history::extension_row(&entry, false).unwrap());
+        let mut t = Timeline::default();
+        t.rebuild(&rows, 0, false, false, |_| false);
+        assert_eq!(
+            visible(&t),
+            [(0, Kind::Message), (4, Kind::Message), (7, Kind::Message)]
+        );
+        t.choices.insert(0, true);
+        t.rebuild(&rows, 0, false, false, |_| false);
+        assert!(visible(&t).ends_with(&[(5, Kind::Step), (6, Kind::Step), (7, Kind::Message)]));
+        let mut standalone = Timeline::default();
+        standalone.rebuild(&rows[5..6], 0, false, false, |_| false);
+        assert_eq!(visible(&standalone), [(0, Kind::Message)]);
     }
 
     #[test]

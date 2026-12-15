@@ -1,5 +1,5 @@
-//! [INPUT]: Pi 历史消息、增量行号和会话链接规则。
-//! [OUTPUT]: 插入历史与完整工具记录。校正队列和工具行号。跳过独立的扩展状态。
+//! [INPUT]: Pi 历史消息、追加条目、用量提醒与会话链接规则。
+//! [OUTPUT]: 实时和回放共用公开扩展与摘要行。校正队列和工具行号。跳过扩展私有状态。
 //! [POS]: 全量载入时扫描一次，流式更新只访问变化的行。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -10,8 +10,8 @@ use gpui::{AppContext, Context, SharedString};
 use serde_json::{Value, json};
 
 use super::{
-    ChatView, Row, SummaryKind, SummaryState, ToolLog, ToolStatus, assistant_blocks, is_shell,
-    stop_error, tool_detail,
+    ChatView, ModelInfo, Row, SummaryKind, SummaryState, ToolLog, ToolStatus, assistant_blocks,
+    is_shell, notices::Notices, stop_error, tool_detail,
 };
 use crate::attachments::{self, Picture};
 use crate::session_links::{self, LinkState, SessionLinkRule};
@@ -144,7 +144,22 @@ impl ChatView {
         changed.push(from);
     }
 
-    pub(super) fn prepend_history(&mut self, history: Vec<Row>, cx: &mut Context<Self>) {
+    pub(super) fn restore_messages(&mut self, messages: &[Value], cx: &mut Context<Self>) {
+        let mut notices = self.runtime.notices.for_replay();
+        let extra = self
+            .runtime
+            .usage_history
+            .items(self.session_id.as_deref(), &notices);
+        let history = replay(
+            messages,
+            self.plugins.read(cx).session_link_rules(),
+            &mut notices,
+            self.model.as_ref(),
+            &extra,
+        );
+        if !self.running {
+            self.runtime.notices = notices;
+        }
         if !history.is_empty() && !self.rows.is_empty() {
             self.markdown_cache.clear();
             self.selection
@@ -188,8 +203,9 @@ impl ChatView {
     }
 }
 
-pub(super) fn extension_row(message: &Value) -> Row {
-    Row::Extension {
+pub(super) fn extension_row(message: &Value, during_run: bool) -> Option<Row> {
+    (message["display"] == true).then(|| Row::Extension {
+        during_run,
         name: SharedString::from(
             message["customType"]
                 .as_str()
@@ -198,6 +214,30 @@ pub(super) fn extension_row(message: &Value) -> Row {
         ),
         text: SharedString::from(sessions::message_text(message)),
         images: Picture::from_content(&message["content"]),
+    })
+}
+
+fn summary_row(entry: &Value, kind: SummaryKind) -> Row {
+    Row::Summary {
+        during_run: entry["type"] == "compaction",
+        kind,
+        state: SummaryState::Done,
+        summary: entry["summary"].as_str().unwrap_or_default().to_string(),
+        tokens_before: entry["tokensBefore"].as_u64(),
+        tokens_after: entry["estimatedTokensAfter"].as_u64(),
+        expanded: false,
+    }
+}
+
+/// Pi 在 turn_end 和 agent_before_settle 追加的条目没有 message_end。
+/// custom 是扩展私有存储。只有显式公开的 custom_message 是对话消息。
+pub(super) fn appended_row(entry: &Value) -> Option<Row> {
+    match entry["type"].as_str()? {
+        "custom_message" => extension_row(entry, true),
+        "compaction" if entry["summary"].is_string() => {
+            Some(summary_row(entry, SummaryKind::Compaction))
+        }
+        _ => None,
     }
 }
 
@@ -213,13 +253,23 @@ fn user_row(message: &Value) -> Row {
     }
 }
 
-/// Rebuilds rows from `get_messages`. Tool calls come from the assistant's
-/// `toolCall` blocks and are completed by the matching `toolResult` message,
-/// the same shape the live stream produces from `tool_execution_*` events.
+#[cfg(test)]
 pub(super) fn history_rows(messages: &[Value], link_rules: &[SessionLinkRule]) -> Vec<Row> {
+    replay(messages, link_rules, &mut Notices::default(), None, &[])
+}
+
+/// 历史里的 toolCall 和 toolResult 也按编号配对。重放仅使用当前分支的用量。
+fn replay(
+    messages: &[Value],
+    link_rules: &[SessionLinkRule],
+    notices: &mut Notices,
+    model: Option<&ModelInfo>,
+    mut extra: &[Value],
+) -> Vec<Row> {
     let mut rows = Vec::new();
     let mut tool_rows = HashMap::new();
-    for message in messages {
+    notices.restore_after(&mut extra, 0, &Value::Null, &mut rows);
+    for (index, message) in messages.iter().enumerate() {
         match message["role"].as_str().unwrap_or_default() {
             "user" => rows.push(user_row(message)),
             "assistant" => {
@@ -237,6 +287,7 @@ pub(super) fn history_rows(messages: &[Value], link_rules: &[SessionLinkRule]) -
                         speed: None,
                     });
                 }
+                notices.assistant(message, model, &mut rows);
                 for block in message["content"].as_array().into_iter().flatten() {
                     if block["type"] != "toolCall" {
                         continue;
@@ -320,25 +371,19 @@ pub(super) fn history_rows(messages: &[Value], link_rules: &[SessionLinkRule]) -
                     links: Vec::new(),
                 })
             }
-            "compactionSummary" => rows.push(Row::Summary {
-                kind: SummaryKind::Compaction,
-                state: SummaryState::Done,
-                summary: message["summary"].as_str().unwrap_or_default().to_string(),
-                tokens_before: message["tokensBefore"].as_u64(),
-                tokens_after: None,
-                expanded: false,
-            }),
-            "branchSummary" => rows.push(Row::Summary {
-                kind: SummaryKind::Branch,
-                state: SummaryState::Done,
-                summary: message["summary"].as_str().unwrap_or_default().to_string(),
-                tokens_before: None,
-                tokens_after: None,
-                expanded: false,
-            }),
-            "custom" if message["display"] == true => rows.push(extension_row(message)),
+            "compactionSummary" | "branchSummary" => {
+                let kind = if message["role"] == "branchSummary" {
+                    SummaryKind::Branch
+                } else {
+                    SummaryKind::Compaction
+                };
+                rows.push(summary_row(message, kind));
+                notices.summary(message, &mut rows);
+            }
+            "custom" => rows.extend(extension_row(message, true)),
             _ => {}
         }
+        notices.restore_after(&mut extra, index + 1, message, &mut rows);
     }
     // A call without a result was interrupted; do not show it as still running.
     for row in &mut rows {
@@ -356,6 +401,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replay_only_supplements_matching_session_and_message_boundaries() {
+        let messages = [
+            json!({"role":"compactionSummary","timestamp":68,"summary":"行程"}),
+            json!({"role":"user","timestamp":21,"content":"出发"}),
+            json!({"role":"assistant","timestamp":42,"content":[{"type":"text","text":"已安排"}]}),
+        ];
+        let packet = json!({"sessionId":"here","items":[
+            {"after":1,"at":68,"role":"compactionSummary","kind":"compaction","usage":{"input":33,"cost":{"total":0.02}}},
+            {"after":2,"at":21,"role":"assistant","kind":"cache_warm","usage":{},"note":"wrong role"},
+            {"after":3,"at":43,"role":"assistant","kind":"cache_warm","usage":{},"note":"other branch"},
+            {"after":3,"at":42,"role":"assistant","kind":"cache_warm","usage":{},"note":"right branch"}
+        ]});
+        let mut stored = super::super::notices::UsageHistory::default();
+        stored.receive(&Value::String(packet.to_string()));
+        let mut enabled = Notices::default();
+        assert!(stored.items(Some("here"), &enabled).is_empty());
+        enabled.configure(&json!({"cacheWarming":true,"compactionCosts":true}));
+        assert!(stored.items(None, &enabled).is_empty());
+        assert!(stored.items(Some("elsewhere"), &enabled).is_empty());
+        let items = stored.items(Some("here"), &enabled);
+        let rows = replay(&messages, &[], &mut enabled, None, &items);
+        assert_eq!(rows.len(), 5);
+        assert!(
+            matches!(&rows[1],Row::Notice{text,..} if text.contains("33")&&text.contains("$0.02"))
+        );
+        assert!(matches!(&rows[4],Row::Notice{text,..} if text.contains("right branch")));
+        let mut updated = messages;
+        updated[0]["usage"] = json!({"input":58,"cost":{"total":0.08}});
+        let rows = replay(&updated, &[], &mut enabled, None, &items);
+        assert_eq!(rows.len(), 5);
+        assert!(matches!(&rows[1],Row::Notice{text,..} if text.contains("$0.08")));
+        for bad in [json!("{"), Value::Null, json!("{\"items\":[]}")] {
+            stored.receive(&bad);
+            assert!(stored.items(Some("here"), &enabled).is_empty());
+        }
+    }
+
+    #[test]
+    fn public_entries_match_their_replayed_messages_and_exclude_extension_state() {
+        let entry = json!({"type":"custom_message","customType":"日程","display":true,
+            "content":[{"type":"text","text":"已同步"},{"type":"image","mimeType":"image/png","data":"YWJj"}]});
+        let mut message = entry.clone();
+        message["role"] = json!("custom");
+        let live = appended_row(&entry).unwrap();
+        let history = history_rows(&[message], &[]);
+        for row in [&live, &history[0]] {
+            assert!(matches!(row, Row::Extension {name,text,images,..}
+                if name=="日程" && text=="已同步" && images.len()==1));
+        }
+        for entry in [
+            json!({"type":"custom","display":true,"data":"internal"}),
+            json!({"type":"custom_message","display":false,"content":"private"}),
+            json!({"type":"custom_message","display":"true","content":"invalid"}),
+            json!({"type":"custom_message","content":"undecided"}),
+            json!({"type":"context_edit","replacement":{"content":"omitted"}}),
+            json!({"type":"usage","kind":"custom","note":"raw"}),
+            Value::Null,
+        ] {
+            assert!(appended_row(&entry).is_none());
+        }
+    }
+
+    #[test]
+    fn boundary_compaction_can_arrive_without_a_running_summary() {
+        let entry = json!({"type":"compaction","summary":"已保留行程","tokensBefore":257});
+        assert!(matches!(appended_row(&entry),Some(Row::Summary {
+            kind:SummaryKind::Compaction,state:SummaryState::Done,summary,tokens_before:Some(257),
+            expanded:false,..
+        }) if summary=="已保留行程"));
+        assert!(appended_row(&json!({"type":"compaction"})).is_none());
+    }
+
+    #[test]
     fn imported_partial_history_keeps_orphan_results_and_public_extension_content() {
         let rows = history_rows(
             &[
@@ -371,7 +489,7 @@ mod tests {
         );
         assert_eq!(rows.len(), 3);
         assert!(
-            matches!(&rows[0], Row::Extension {name,text,images} if name=="card" && text=="公开提示" && images.len()==1)
+            matches!(&rows[0], Row::Extension {name,text,images,..} if name=="card" && text=="公开提示" && images.len()==1)
         );
         assert!(
             matches!(&rows[1], Row::Tool {name,output,log,..} if name=="clock" && output=="12:00" && log.duration_ms==Some(321) && log.details.contains("weekday"))

@@ -1,5 +1,5 @@
 //! [INPUT]: 会话行、思考显示偏好、角色气泡样式、Markdown 缓存和选区。
-//! [OUTPUT]: 每轮只显示结果气泡。展开时加载中途说明、思考与工具。
+//! [OUTPUT]: 每轮显示结果气泡。展开时显示中途说明、思考、工具、用量和扩展消息。
 //! [POS]: 虚拟列表测高前给正文确定列宽。短段落和清单复用测量结果。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -473,6 +473,7 @@ impl ChatView {
                 tokens_before,
                 tokens_after,
                 expanded,
+                ..
             } => {
                 let headline = match (kind, state) {
                     (SummaryKind::Branch, _) => t!("chat-summary-branch"),
@@ -576,7 +577,9 @@ impl ChatView {
                     .into_any_element()
             }
             Row::Dialog(dialog) => self.render_dialog(index, dialog, cx),
-            Row::Extension { name, text, images } => v_flex()
+            Row::Extension {
+                name, text, images, ..
+            } => v_flex()
                 .min_w(px(0.))
                 .overflow_hidden()
                 .gap(px(5.))

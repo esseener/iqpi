@@ -1,5 +1,5 @@
 //! [INPUT]: 会话正文、输入栏独立草稿和 Pi 活动分支回执。
-//! [OUTPUT]: 编辑、取消和从选中消息重发。分叉后携带原会话路径。区分原图和新增图片。
+//! [OUTPUT]: 编辑、取消和从选中消息重发。分叉后按新分支回放消息与提醒。区分原图和新增图片。
 //! [POS]: 确认发送前不改变会话。按请求编号匹配查找、分叉和回放三个阶段。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -304,8 +304,7 @@ impl ChatView {
                     self.push_notice(Tone::Error, t!("chat-command-changed"));
                     return true;
                 };
-                let rows = history_rows(messages, self.plugins.read(cx).session_link_rules());
-                self.prepend_history(rows, cx);
+                self.restore_messages(messages, cx);
                 self.request_stats();
                 if self.session_id.is_none() || self.session_id == previous_session {
                     self.push_notice(Tone::Warning, t!("chat-command-changed"));

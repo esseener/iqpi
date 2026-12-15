@@ -1,5 +1,5 @@
-//! [INPUT]: 队列、命令输出、扩展状态与本配置的思考显示偏好。
-//! [OUTPUT]: 配对队列与草稿。拼接命令增量。扩展状态同时提供短预览与完整文本。
+//! [INPUT]: 队列、命令输出、扩展状态、追加条目和本配置的显示偏好。
+//! [OUTPUT]: 配对队列与草稿。拼接命令增量。分发公开消息、压缩摘要和用量。
 //! [POS]: 状态只属于本次连接。临时组件不进入历史，不改写用户命名。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -24,6 +24,8 @@ pub(super) struct Runtime {
     pub bash: Option<(String, usize)>,
     pub follow_up: bool,
     pub hide_thinking: Option<bool>,
+    pub notices: notices::Notices,
+    pub usage_history: notices::UsageHistory,
     pub stream: stream::Blocks,
     pub direct: Option<String>,
     queue: [usize; 2],
@@ -41,7 +43,7 @@ pub(super) struct Runtime {
 const MAX_ITEMS: usize = 24;
 const MAX_EXTENSION_CHARS: usize = 256 * 1024;
 
-fn clean(text: &str, limit: usize) -> String {
+pub(super) fn clean(text: &str, limit: usize) -> String {
     clean_lines(std::iter::once(text), limit)
 }
 
@@ -304,20 +306,24 @@ impl ChatView {
         }
     }
 
-    pub(super) fn load_thinking_preference(&self, cx: &mut Context<Self>) {
+    pub(super) fn load_display_preferences(&self, cx: &mut Context<Self>) {
         let Some(directory) = self.installation.launch.agent_directory() else {
             return;
         };
         let path = self.workspace.join(directory).join("settings.json");
         let epoch = self.runtime.epoch;
         let read = cx.background_spawn(async move {
-            crate::pi_config::read_settings(&path)
-                .is_ok_and(|json| json["hideThinkingBlock"] == true)
+            let settings = crate::pi_config::read_settings(&path).unwrap_or_default();
+            (
+                settings["hideThinkingBlock"] == true,
+                settings["notices"].clone(),
+            )
         });
         cx.spawn(async move |this, cx| {
-            let hidden = read.await;
+            let (hidden, notices) = read.await;
             this.update(cx, |this, cx| {
                 if this.runtime.epoch == epoch && this.runtime.hide_thinking.is_none() {
+                    this.runtime.notices.configure(&notices);
                     this.set_thinking_visibility(hidden, cx);
                 }
             })
@@ -340,8 +346,15 @@ impl ChatView {
             .is_some_and(|dir| self.workspace.join(dir) == directory)
     }
 
-    pub fn set_hidden_thoughts(&mut self, directory: &Path, hidden: bool, cx: &mut Context<Self>) {
+    pub fn set_display_preferences(
+        &mut self,
+        directory: &Path,
+        hidden: bool,
+        notices: &Value,
+        cx: &mut Context<Self>,
+    ) {
         if self.uses_agent_directory(directory) {
+            self.runtime.notices.configure(notices);
             self.set_thinking_visibility(hidden, cx);
         }
     }
@@ -463,11 +476,25 @@ impl ChatView {
                     changed.push(*row);
                 }
             }
-            Some("message_end")
-                if record["message"]["role"] == "custom"
-                    && record["message"]["display"] == true =>
-            {
-                self.rows.push(history::extension_row(&record["message"]));
+            Some("entry_appended") => {
+                let entry = &record["entry"];
+                if entry["type"] == "usage" {
+                    self.runtime.notices.usage(entry, &mut self.rows);
+                    // 后台预热也会改变统计。执行中统一等 agent_settled 再读取。
+                    if !self.running {
+                        self.request_stats();
+                    }
+                } else if let Some(row) = history::appended_row(entry) {
+                    let compacted = matches!(&row, Row::Summary { .. });
+                    self.rows.push(row);
+                    if compacted {
+                        self.runtime.notices.summary(entry, &mut self.rows);
+                    }
+                }
+            }
+            Some("message_end") if record["message"]["role"] == "custom" => {
+                self.rows
+                    .extend(history::extension_row(&record["message"], self.running));
             }
             _ => {}
         }

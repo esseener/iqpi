@@ -1,5 +1,5 @@
 //! [INPUT]: 单个 Pi RPC 进程、编辑器、壁纸主题和插件事件。
-//! [OUTPUT]: 同步会话、模型、命令、草稿和工具回执。向侧栏报告分叉、等待和未发内容。
+//! [OUTPUT]: 同步会话、模型、命令、草稿、工具回执与用量提醒。向侧栏报告分叉、等待和未发内容。
 //! [POS]: 会话限制渲染缓存。内核更新后只重启空闲会话。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -16,6 +16,7 @@ mod markdown_cache;
 mod message_actions;
 mod model_picker;
 mod model_sync;
+mod notices;
 mod overlays;
 mod plugin_form;
 mod plugin_prompt;
@@ -48,6 +49,7 @@ use gpui::{
 use serde_json::{Value, json};
 
 pub(crate) use action_panel::Kind as AssistantAction;
+#[cfg(test)]
 use history::history_rows;
 use markdown_cache::MarkdownCache;
 use model_picker::{Catalog, ModelInfo, ModelPicker};
@@ -380,6 +382,7 @@ enum Row {
         reason: String,
     },
     Extension {
+        during_run: bool,
         name: SharedString,
         text: SharedString,
         images: Vec<Picture>,
@@ -390,6 +393,7 @@ enum Row {
     },
     /// A compaction (manual or automatic) or a branch summary.
     Summary {
+        during_run: bool,
         kind: SummaryKind,
         state: SummaryState,
         summary: String,
@@ -1231,7 +1235,7 @@ impl ChatView {
             slash::catalog(&Value::Null, &self.installation.capabilities);
         self.runtime = runtime::Runtime::default();
         self.runtime.epoch = self.next_request_id;
-        self.load_thinking_preference(cx);
+        self.load_display_preferences(cx);
         self.loading_history = false;
         let extensions = self.plugins.read(cx).pi_extensions().to_vec();
         let spawned = pi::spawn_pi(
@@ -1448,6 +1452,11 @@ impl ChatView {
                     self.begin_assistant(&record["message"], changed);
                 }
                 self.apply_assistant_end(&record["message"], changed);
+                self.runtime.notices.assistant(
+                    &record["message"],
+                    self.model.as_ref(),
+                    &mut self.rows,
+                );
             }
             "message_end" if record["message"]["role"] == "toolResult" => {
                 self.receive_tool_message(&record["message"], changed, cx);
@@ -1541,6 +1550,7 @@ impl ChatView {
                 self.compacting = true;
                 if self.running_summary().is_none() {
                     self.rows.push(Row::Summary {
+                        during_run: self.running && record["reason"] != "manual",
                         kind: SummaryKind::Compaction,
                         state: SummaryState::Running,
                         summary: String::new(),
@@ -1676,8 +1686,7 @@ impl ChatView {
                     .as_array()
                     .map(Vec::as_slice)
                     .unwrap_or_default();
-                let rows = history_rows(messages, self.plugins.read(cx).session_link_rules());
-                self.prepend_history(rows, cx);
+                self.restore_messages(messages, cx);
                 self.request_stats();
             }
             "set_model" | "cycle_model" => {
@@ -2010,6 +2019,7 @@ impl ChatView {
             Ok(_) => {
                 self.compacting = true;
                 self.rows.push(Row::Summary {
+                    during_run: false,
                     kind: SummaryKind::Compaction,
                     state: SummaryState::Running,
                     summary: String::new(),
@@ -2050,6 +2060,9 @@ impl ChatView {
             *summary = result["summary"].as_str().unwrap_or_default().to_string();
             *tokens_before = result["tokensBefore"].as_u64();
             *tokens_after = result["estimatedTokensAfter"].as_u64();
+        }
+        if result["summary"].is_string() {
+            self.runtime.notices.summary(result, &mut self.rows);
         }
         self.invalidate_row(index);
         Some(index)
@@ -2663,6 +2676,9 @@ impl ChatView {
             }
             "setStatus" if record["statusKey"] == usage::STATUS_KEY => {
                 self.usage_extra = record["statusText"].as_str().and_then(usage::Extra::parse);
+            }
+            "setStatus" if record["statusKey"] == notices::HISTORY_KEY => {
+                self.runtime.usage_history.receive(&record["statusText"]);
             }
             _ => self.receive_runtime_ui(record),
         }
