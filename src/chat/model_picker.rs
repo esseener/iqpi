@@ -1,5 +1,5 @@
 //! [INPUT]: Pi RPC 模型列表、当前模型与键盘输入。
-//! [OUTPUT]: 输入栏选模和模型轮换面板共用同一份实时目录。
+//! [OUTPUT]: 模型列表、上下文容量和明确声明的图片输入能力。
 //! [POS]: 列表和超时绑定至请求编号。手动重读配置由 model_sync 执行。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -23,6 +23,7 @@ pub(super) struct ModelInfo {
     pub(super) id: SharedString,
     pub(super) name: SharedString,
     pub(super) context_window: Option<u64>,
+    pub(super) accepts_images: Option<bool>,
 }
 
 impl ModelInfo {
@@ -34,6 +35,10 @@ impl ModelInfo {
             id: SharedString::from(id.to_string()),
             name: SharedString::from(value["name"].as_str().unwrap_or(id).to_string()),
             context_window: value["contextWindow"].as_u64(),
+            accepts_images: value["input"]
+                .as_array()
+                .filter(|inputs| !inputs.is_empty() && inputs.iter().all(Value::is_string))
+                .map(|inputs| inputs.iter().any(|kind| kind == "image")),
         })
     }
 

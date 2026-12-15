@@ -1,10 +1,9 @@
 //! [INPUT]: 会话正文、输入栏独立草稿和 Pi 活动分支回执。
-//! [OUTPUT]: 编辑、取消和从选中消息重发。原会话保留，重发成功后归还草稿。
+//! [OUTPUT]: 编辑、取消和从选中消息重发。区分保留的原图和本次新增的图片。
 //! [POS]: 确认发送前不改变会话。按请求编号匹配查找、分叉和回放三个阶段。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 use super::*;
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 pub(super) struct Revision {
     pub row: usize,
@@ -25,6 +24,7 @@ enum Stage {
 struct Request {
     id: String,
     text: String,
+    images: Vec<Arc<gpui::Image>>,
     stage: Stage,
 }
 
@@ -33,13 +33,11 @@ impl Revision {
         self.pending.is_some()
     }
 
-    fn images(&self) -> Vec<Value> {
+    pub(super) fn images(&self) -> &[Arc<gpui::Image>] {
         if !self.keep_images {
-            return Vec::new();
+            return &[];
         }
-        self.inline.iter().map(|img|json!({
-            "type":"image", "mimeType":img.format.mime_type(), "data": STANDARD.encode(&img.bytes)
-        })).collect()
+        &self.inline
     }
 }
 
@@ -165,11 +163,11 @@ impl ChatView {
 
     pub(super) fn end_revision_on_exit(&mut self, cx: &mut Context<Self>) {
         if self.editing.is_some() {
-            let text = self.composer.read(cx).text();
+            let draft = self.composer.read(cx).draft();
             self.restore_revision_draft(cx);
-            if !text.trim().is_empty() && self.pending_draft.is_none() {
+            if !draft.content.trim().is_empty() && self.pending_draft.is_none() {
                 self.rows.push(Row::Unsent {
-                    text,
+                    draft,
                     reason: t!("chat-no-receipt"),
                 });
             }
@@ -195,16 +193,17 @@ impl ChatView {
         } else if self.model.is_none() {
             self.push_notice(Tone::Warning, t!("chat-choose-model-hint"));
         } else if edit.branched {
-            let inline = edit.images();
-            self.send_chat_message(&text, false, inline, cx);
+            self.send_chat_message(&text, false, cx);
             return;
         } else {
+            let images = self.outgoing_images(cx);
             match self.send(json!({"type":"get_entries"})) {
                 Ok(id) => {
                     if let Some(edit) = self.editing.as_mut() {
                         edit.pending = Some(Request {
                             id,
                             text,
+                            images,
                             stage: Stage::Find,
                         });
                     }
@@ -226,7 +225,13 @@ impl ChatView {
         if record["id"].as_str() != Some(request.id.as_str()) {
             return false;
         }
-        let Some(Request { stage, text, .. }) = edit.pending.take() else {
+        let Some(Request {
+            stage,
+            text,
+            images,
+            ..
+        }) = edit.pending.take()
+        else {
             return false;
         };
         let row = edit.row;
@@ -253,6 +258,11 @@ impl ChatView {
             && !self.attaching
             && !self.composer.read(cx).composing()
             && self.composer.read(cx).submit_text().trim() == text
+            && self
+                .outgoing_images(cx)
+                .iter()
+                .map(Arc::as_ptr)
+                .eq(images.iter().map(Arc::as_ptr))
             && !self.running;
         let next = match stage {
             Stage::Find => {
@@ -267,6 +277,7 @@ impl ChatView {
                         id,
                         stage: Stage::Fork,
                         text,
+                        images,
                     }),
                     Err(error) => {
                         self.push_notice(Tone::Error, error);
@@ -284,6 +295,7 @@ impl ChatView {
                     id,
                     stage: Stage::History,
                     text,
+                    images,
                 })
             }
             Stage::History => {
@@ -307,8 +319,7 @@ impl ChatView {
                     self.push_notice(Tone::Warning, t!("chat-edit-changed"));
                     return true;
                 }
-                let images = edit.images();
-                self.send_chat_message(&text, false, images, cx);
+                self.send_chat_message(&text, false, cx);
                 return true;
             }
         };

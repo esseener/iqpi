@@ -1,5 +1,5 @@
 //! [INPUT]: 单个 Pi RPC 进程、编辑器、壁纸主题和插件事件。
-//! [OUTPUT]: 连接即查询会话、模型和命令。协调可见轮次、编辑、命令面板和重载。
+//! [OUTPUT]: 连接即查询会话、模型和命令。协调可见轮次、图文草稿、命令面板和重载。
 //! [POS]: 会话限制渲染缓存。内核更新后只重启空闲会话。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -327,7 +327,7 @@ enum Row {
         display: std::cell::OnceCell<SharedString>,
         steering: bool,
         follow_up: bool,
-        /// Pasted images (their paths are in the text) and inline images.
+        /// 共享本次实际发送的图片，也兼容旧会话的本地路径。
         images: Vec<Picture>,
         /// When it was sent, Unix ms.
         at: Option<i64>,
@@ -368,7 +368,7 @@ enum Row {
         links: Vec<LinkSpec>,
     },
     Unsent {
-        text: SharedString,
+        draft: text_input::Draft,
         reason: String,
     },
     Notice {

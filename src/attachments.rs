@@ -1,17 +1,11 @@
 //! [INPUT]: 用户选取、粘贴、拖入的本地文件和 Pi 图片数据。
-//! [OUTPUT]: 创建短路径和显示名。编辑消息时恢复附件标签。按可见区域解码缩略图。
-//! [POS]: 文件和剪贴板图片在后台准备。提交时才展开标签，目录不递归复制。
+//! [OUTPUT]: 准备可发送图片与文件引用。编辑消息时恢复附件标签。按需解码缩略图。
+//! [POS]: 主动添加的图片以内联块发送。历史文本中的路径只用于显示和文件引用。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 //!
-//! Files and images attached to a message, the way pi's terminal UI does it:
-//! the message carries a path and the model reads the file with its tools.
-//!
-//! - A pasted image is written to `$TMPDIR/pi-clipboard-<id>.<ext>`, exactly
-//!   where pi's terminal UI puts it.
-//! - A pasted or dropped file gets a temporary link,
-//!   `$TMPDIR/pi-gpui-attachments/<id>/<name>`, so the path in the message is
-//!   short and stable while the original stays where it is. Windows cannot
-//!   make symlinks without extra privileges. Only individual files are copied.
+
+mod images;
+pub(crate) use images::BATCH_LIMIT;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,20 +13,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::AppContext as _;
 
-const IMAGE_EXTENSIONS: [&str; 7] = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tiff"];
+const IMAGE_EXTENSIONS: [&str; 10] = [
+    "png", "jpg", "jpeg", "jpe", "jfif", "gif", "webp", "bmp", "tif", "tiff",
+];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AttachmentKind {
-    Image,
-    File,
+    Image(std::sync::Arc<gpui::Image>),
+    File(PathBuf),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Attachment {
     /// Shown in the message field as `[label]`; unique within the field.
     pub label: String,
-    /// What the message sends.
-    pub path: PathBuf,
     pub kind: AttachmentKind,
 }
 
@@ -49,32 +43,52 @@ pub enum AttachmentBatch {
 impl AttachmentBatch {
     pub fn prepare(self) -> Result<Vec<Attachment>, ()> {
         match self {
-            Self::Files(files) => Ok(files.iter().map(|file| Attachment::prepare(file)).collect()),
-            Self::Image { label, image } => {
-                let path = save_clipboard_image(&image).map_err(|_| ())?;
-                Ok(vec![Attachment {
-                    label,
-                    path,
-                    kind: AttachmentKind::Image,
-                }])
+            Self::Files(files) => {
+                let mut result = Vec::new();
+                let mut bytes = 0;
+                for path in files {
+                    if is_image(&path) && !path.is_dir() {
+                        let image = images::from_file(&path)?;
+                        bytes += image.bytes.len();
+                        if bytes > BATCH_LIMIT {
+                            return Err(());
+                        }
+                        result.push(Attachment {
+                            label: path.file_name().ok_or(())?.to_string_lossy().into_owned(),
+                            kind: AttachmentKind::Image(image),
+                        });
+                    } else {
+                        result.push(Attachment::prepare(&path));
+                    }
+                }
+                Ok(result)
             }
+            Self::Image { label, image } => Ok(vec![Attachment {
+                label,
+                kind: AttachmentKind::Image(images::from_clipboard(&image)?),
+            }]),
         }
     }
 }
 
 impl Attachment {
+    pub(crate) fn image_bytes(&self) -> usize {
+        match &self.kind {
+            AttachmentKind::Image(image) => image.bytes.len(),
+            AttachmentKind::File(_) => 0,
+        }
+    }
+
     pub fn prepare(path: &Path) -> Self {
-        let kind = if is_image(path) {
-            AttachmentKind::Image
-        } else {
-            AttachmentKind::File
-        };
         let label = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
         let path = link_file(path).unwrap_or_else(|_| path.to_path_buf());
-        Self { label, path, kind }
+        Self {
+            label,
+            kind: AttachmentKind::File(path),
+        }
     }
 
     pub fn token(&self) -> String {
@@ -116,38 +130,6 @@ fn link_file(original: &Path) -> std::io::Result<PathBuf> {
         return Err(error);
     }
     Ok(link)
-}
-
-/// Writes a clipboard image where pi's terminal UI writes it. TIFF and BMP
-/// (what macOS screenshots often put on the clipboard) become PNG, which
-/// every model and pi's `read` tool understand.
-fn save_clipboard_image(image: &gpui::Image) -> std::io::Result<PathBuf> {
-    use gpui::ImageFormat;
-    let extension = match image.format {
-        ImageFormat::Png | ImageFormat::Tiff | ImageFormat::Bmp => "png",
-        ImageFormat::Jpeg => "jpg",
-        ImageFormat::Webp => "webp",
-        ImageFormat::Gif => "gif",
-        ImageFormat::Svg => "svg",
-    };
-    let path = std::env::temp_dir().join(format!("pi-clipboard-{}.{extension}", unique_id()));
-    match image.format {
-        ImageFormat::Tiff | ImageFormat::Bmp => {
-            let format = if image.format == ImageFormat::Tiff {
-                image::ImageFormat::Tiff
-            } else {
-                image::ImageFormat::Bmp
-            };
-            let decoded = image::load_from_memory_with_format(&image.bytes, format)
-                .map_err(|error| std::io::Error::other(error.to_string()))?;
-            let file = std::fs::File::create(&path)?;
-            decoded
-                .write_to(&mut std::io::BufWriter::new(file), image::ImageFormat::Png)
-                .map_err(|error| std::io::Error::other(error.to_string()))?;
-        }
-        _ => std::fs::write(&path, &image.bytes)?,
-    }
-    Ok(path)
 }
 
 /// 支持空格和中英文标点。只比较扩展名的几个字节，避免反复复制整段回复。
@@ -245,7 +227,7 @@ mod tests {
     /// A screenshot copied on a Mac arrives as TIFF.
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_tiff_from_the_clipboard_is_saved_as_png() {
+    fn a_tiff_from_the_clipboard_is_sent_as_png() {
         let tiff = std::env::temp_dir().join(format!("pi-gpui-{}.tiff", unique_id()));
         let converted = std::process::Command::new("sips")
             .args([
@@ -260,12 +242,11 @@ mod tests {
             .unwrap();
         assert!(converted.status.success());
         let image = gpui::Image::from_bytes(gpui::ImageFormat::Tiff, std::fs::read(&tiff).unwrap());
-        let saved = save_clipboard_image(&image).unwrap();
-        assert_eq!(saved.extension().and_then(|e| e.to_str()), Some("png"));
-        let decoded = image::open(&saved).unwrap();
+        let prepared = images::from_clipboard(&image).unwrap();
+        assert_eq!(prepared.format, gpui::ImageFormat::Png);
+        let decoded = image::load_from_memory(&prepared.bytes).unwrap();
         assert!(decoded.width() > 0 && decoded.height() > 0);
         let _ = std::fs::remove_file(&tiff);
-        let _ = std::fs::remove_file(&saved);
     }
 
     #[test]
@@ -274,8 +255,9 @@ mod tests {
         std::fs::write(&original, "hello").unwrap();
         let file = Attachment::prepare(&original);
         assert_eq!(file.label, original.file_name().unwrap().to_string_lossy());
-        assert_eq!(file.kind, AttachmentKind::File);
-        let link = file.path;
+        let AttachmentKind::File(link) = file.kind else {
+            panic!()
+        };
         assert_ne!(link, original);
         assert_eq!(link.file_name(), original.file_name());
         assert_eq!(std::fs::read_to_string(&link).unwrap(), "hello");
@@ -293,14 +275,17 @@ mod tests {
         std::fs::write(&file, "first").unwrap();
         let attachment = Attachment::prepare(&folder);
         std::fs::write(&file, "changed").unwrap();
-        let content = std::fs::read_to_string(attachment.path.join("示例.txt")).unwrap();
-        if attachment.path != folder {
-            assert!(attachment.path.is_symlink());
+        let AttachmentKind::File(path) = attachment.kind else {
+            panic!()
+        };
+        let content = std::fs::read_to_string(path.join("示例.txt")).unwrap();
+        if path != folder {
+            assert!(path.is_symlink());
             #[cfg(windows)]
-            std::fs::remove_dir(&attachment.path).unwrap();
+            std::fs::remove_dir(&path).unwrap();
             #[cfg(unix)]
-            std::fs::remove_file(&attachment.path).unwrap();
-            std::fs::remove_dir(attachment.path.parent().unwrap()).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            std::fs::remove_dir(path.parent().unwrap()).unwrap();
         }
         std::fs::remove_file(&file).unwrap();
         std::fs::remove_dir(&folder).unwrap();
@@ -327,10 +312,13 @@ mod tests {
         let (mut draft, files) = editable_text(&original);
         assert_eq!(draft, "[Image] [Image 2]，再看[Image 3]。");
         assert_eq!(files.len(), 2);
-        assert_eq!(files[0].path, one);
-        assert_eq!(files[1].path, two);
+        assert_eq!(files[0].kind, AttachmentKind::File(one));
+        assert_eq!(files[1].kind, AttachmentKind::File(two));
         for file in files {
-            draft = draft.replacen(&file.token(), &file.path.to_string_lossy(), 1);
+            let AttachmentKind::File(path) = &file.kind else {
+                panic!()
+            };
+            draft = draft.replacen(&file.token(), &path.to_string_lossy(), 1);
         }
         assert_eq!(draft, original);
         assert!(editable_text("[Image] fake.png").1.is_empty());
@@ -568,12 +556,7 @@ pub fn editable_text(text: &str) -> (String, Vec<Attachment>) {
         }
         let file = Attachment {
             label,
-            kind: if is_image(path) {
-                AttachmentKind::Image
-            } else {
-                AttachmentKind::File
-            },
-            path: path.to_path_buf(),
+            kind: AttachmentKind::File(path.to_path_buf()),
         };
         let token = file.token();
         files.push(file);

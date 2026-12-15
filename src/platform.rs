@@ -1,5 +1,5 @@
-//! [INPUT]: 操作系统窗口、文件系统与子进程接口。
-//! [OUTPUT]: 提供窗口拖动、路径操作和进程树退出。
+//! [INPUT]: 操作系统窗口、剪贴板、文件系统与子进程接口。
+//! [OUTPUT]: 提供窗口拖动、剪贴板读取、路径操作和进程树退出。
 //! [POS]: 仅此层封装 GPUI 未覆盖的平台能力。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -10,6 +10,8 @@
 #![allow(unexpected_cfgs)]
 
 use gpui::Window;
+
+pub(crate) mod clipboard;
 
 /// Starts dragging the window from our custom title bar.
 ///
@@ -408,43 +410,6 @@ pub fn clipboard_file_paths() -> Vec<std::path::PathBuf> {
                 ));
             }
         }
-    }
-    paths
-}
-
-/// Files copied in Explorer (a `CF_HDROP` on the clipboard).
-#[cfg(target_os = "windows")]
-pub fn clipboard_file_paths() -> Vec<std::path::PathBuf> {
-    use windows::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    };
-    use windows::Win32::System::Ole::CF_HDROP;
-    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
-
-    // `DragQueryFileW` asks for the count with this index.
-    const FILES_COUNT: u32 = 0xFFFF_FFFF;
-    let mut paths = Vec::new();
-    // SAFETY: standard clipboard API. The clipboard is closed on every path,
-    // and the returned handles are only read while it stays open.
-    unsafe {
-        if OpenClipboard(None).is_err() {
-            return paths;
-        }
-        if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok()
-            && let Ok(data) = GetClipboardData(CF_HDROP.0 as u32)
-        {
-            let hdrop = HDROP(data.0);
-            for index in 0..DragQueryFileW(hdrop, FILES_COUNT, None) {
-                let length = DragQueryFileW(hdrop, index, None) as usize;
-                let mut buffer = vec![0u16; length + 1];
-                if DragQueryFileW(hdrop, index, Some(&mut buffer)) == 0 {
-                    continue;
-                }
-                buffer.truncate(length);
-                paths.push(std::path::PathBuf::from(String::from_utf16_lossy(&buffer)));
-            }
-        }
-        let _ = CloseClipboard();
     }
     paths
 }

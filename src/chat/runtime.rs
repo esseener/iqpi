@@ -1,5 +1,5 @@
 //! [INPUT]: 队列、命令输出、扩展状态与本配置的思考显示偏好。
-//! [OUTPUT]: 配对排队草稿和实际入场顺序。按键更新扩展组件，接收命令回执。
+//! [OUTPUT]: 配对排队草稿和实际入场顺序。撤回时保留图片。接收命令回执。
 //! [POS]: 状态只属于本次连接。临时组件不进入历史，不改写用户命名。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -9,7 +9,7 @@ use super::*;
 struct QueuedDraft {
     id: String,
     row: usize,
-    original: SharedString,
+    original: text_input::Draft,
 }
 
 type DraftQueues = [std::collections::VecDeque<QueuedDraft>; 2];
@@ -90,7 +90,7 @@ impl Runtime {
         }
     }
 
-    pub fn track(&mut self, id: &str, row: usize, original: SharedString, follow: bool) {
+    pub fn track(&mut self, id: &str, row: usize, original: text_input::Draft, follow: bool) {
         self.drafts[usize::from(follow)].push_back(QueuedDraft {
             id: id.to_owned(),
             row,
@@ -451,7 +451,7 @@ impl ChatView {
         for entry in removed {
             if let Some(row @ Row::User { steering: true, .. }) = self.rows.get_mut(entry.row) {
                 *row = Row::Unsent {
-                    text: entry.original,
+                    draft: entry.original,
                     reason: t!("queue-unsent"),
                 };
                 changed.push(entry.row);
@@ -587,7 +587,7 @@ mod tests {
         assert_eq!(count, 2);
         assert_eq!(removed[0].row, 15);
         assert_eq!(removed[1].row, 16);
-        assert_eq!(removed[1].original.as_ref(), "@附件");
+        assert_eq!(removed[1].original.content.as_ref(), "@附件");
         assert!(!state.clearing());
     }
 

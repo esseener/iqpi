@@ -1,5 +1,5 @@
-//! [INPUT]: GPUI 输入事件、剪贴板和附件。
-//! [OUTPUT]: 提供编辑、选区与输入法支持。发出附件请求并插入已准备的标签。
+//! [INPUT]: GPUI 键鼠事件、编辑菜单、系统剪贴板和附件。
+//! [OUTPUT]: 右键和快捷键共用编辑动作。发出附件请求并插入已准备的标签。
 //! [POS]: 助理问答与历史编辑暂存完整草稿，保留附件、选区和撤销历史。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 //!
@@ -11,6 +11,11 @@
 //! https://github.com/zed-industries/zed): the UTF-16 conversion and the
 //! platform input handler come from there. Layout, navigation, editing and
 //! undo were rewritten for multi-line text.
+
+mod draft;
+mod menu;
+use draft::Chip;
+pub(crate) use draft::Draft;
 
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -25,6 +30,7 @@ use gpui::{
 use unicode_segmentation::*;
 
 use crate::attachments::{Attachment, AttachmentBatch, AttachmentKind};
+use crate::platform::clipboard;
 use crate::ui::ActiveTheme as _;
 
 pub const KEY_CONTEXT: &str = "TextInput";
@@ -74,12 +80,18 @@ actions!(
         Paste,
         Copy,
         Cut,
+        CloseEditMenu,
         ShowCharacterPalette,
     ]
 );
 
 /// Text editing keys: the macOS set, or the usual Linux one elsewhere.
 pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new(
+        "escape",
+        CloseEditMenu,
+        Some("TextEditMenu"),
+    )]);
     if cfg!(target_os = "macos") {
         bind_mac_keys(cx);
     } else {
@@ -195,11 +207,6 @@ enum EditKind {
     Typing,
     Deletion,
     Other,
-}
-
-struct Snapshot {
-    content: SharedString,
-    selection: Range<usize>,
 }
 
 /// Shaped text: one wrapped line per hard line. Shared with read-only
@@ -332,10 +339,11 @@ pub struct TextInput {
     last_layout: Option<TextLayout>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    menu_position: Option<Point<Pixels>>,
     /// Column kept while moving up and down through lines of different length.
     goal_x: Option<Pixels>,
-    undo_stack: Vec<Snapshot>,
-    redo_stack: Vec<Snapshot>,
+    undo_stack: Vec<Draft>,
+    redo_stack: Vec<Draft>,
     last_edit: Option<(EditKind, Instant)>,
     scroll_handle: ScrollHandle,
     /// Bring the cursor into view on the next paint (after edits and moves).
@@ -345,9 +353,8 @@ pub struct TextInput {
     plugin_insertion: Option<Range<usize>>,
     /// Pasting files and images inserts them as chips (message composer only).
     attachments_enabled: bool,
-    /// Every attachment ever added; a chip is its `[label]` token in the text,
-    /// so undo and redo keep working on plain text.
-    attachments: Vec<Attachment>,
+    // 标签的位置随编辑和撤销移动，不能通过同名字符串重新匹配。
+    attachments: Vec<Chip>,
     /// Painted chip rectangles (window coordinates) and their attachment.
     chip_bounds: Vec<(Bounds<Pixels>, usize)>,
     hovered_chip: Option<usize>,
@@ -371,6 +378,7 @@ impl TextInput {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+            menu_position: None,
             goal_x: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -385,8 +393,7 @@ impl TextInput {
         }
     }
 
-    /// Files and images can be pasted or dropped in; they become chips and
-    /// are sent as paths (see `submit_text`).
+    /// 允许图片块和文件路径随正文提交。
     pub fn with_attachments(mut self) -> Self {
         self.attachments_enabled = true;
         self
@@ -399,6 +406,7 @@ impl TextInput {
         answer.set_text(prefill.to_owned(), cx);
         self.marked_range = None;
         self.hovered_chip = None;
+        self.menu_position = None;
         Box::new(std::mem::replace(self, answer))
     }
 
@@ -407,88 +415,22 @@ impl TextInput {
         let (prefill, files) = crate::attachments::editable_text(text);
         let saved = self.begin_answer(&prefill, cx);
         self.attachments_enabled = true;
-        self.attachments = files;
+        self.attachments = files
+            .into_iter()
+            .filter_map(|file| {
+                let label = file.token();
+                let start = self.content.find(&label)?;
+                Some(Chip {
+                    range: start..start + label.len(),
+                    file,
+                })
+            })
+            .collect();
         saved
     }
 
     pub fn composing(&self) -> bool {
         self.marked_range.is_some()
-    }
-
-    /// Chip ranges in the text, sorted, with their attachment index.
-    fn chips(&self) -> Vec<(Range<usize>, usize)> {
-        let mut chips: Vec<(Range<usize>, usize)> = self
-            .attachments
-            .iter()
-            .enumerate()
-            .filter_map(|(index, attachment)| {
-                let token = attachment.token();
-                self.content
-                    .find(&token)
-                    .map(|start| (start..start + token.len(), index))
-            })
-            .collect();
-        chips.sort_by_key(|(range, _)| range.start);
-        chips
-    }
-
-    /// The text to send: chips become the paths they stand for.
-    pub fn submit_text(&self) -> String {
-        let mut text = self.content.to_string();
-        for (range, index) in self.chips().into_iter().rev() {
-            let path = self.attachments[index].path.display().to_string();
-            text.replace_range(range, &path);
-        }
-        text
-    }
-
-    pub fn attach_prepared(&mut self, file: Attachment, cx: &mut Context<Self>) {
-        self.insert_attachment(file.label, file.path, file.kind, cx);
-    }
-
-    fn insert_attachment(
-        &mut self,
-        base_label: String,
-        path: std::path::PathBuf,
-        kind: AttachmentKind,
-        cx: &mut Context<Self>,
-    ) {
-        // Labels are unique, so a chip always maps back to one attachment.
-        let mut label = base_label.replace(['[', ']'], "");
-        let mut copy = 2;
-        while self
-            .attachments
-            .iter()
-            .any(|attachment| attachment.label == label)
-        {
-            label = format!("{} ({copy})", base_label.replace(['[', ']'], ""));
-            copy += 1;
-        }
-        let attachment = Attachment { label, path, kind };
-        let token = attachment.token();
-        self.attachments.push(attachment);
-
-        let range = self.selected_range.clone();
-        let before = self.content[..range.start].chars().next_back();
-        let after = self.content[range.end..].chars().next();
-        let text = format!(
-            "{}{token}{}",
-            if before.is_some_and(|character| !character.is_whitespace()) {
-                " "
-            } else {
-                ""
-            },
-            if after.is_none_or(|character| !character.is_whitespace()) {
-                " "
-            } else {
-                ""
-            },
-        );
-        self.record_undo(EditKind::Other);
-        self.replace(range, &text);
-        self.goal_x = None;
-        self.plugin_insertion = None;
-        cx.notify();
     }
 
     fn image_label(&self) -> String {
@@ -499,7 +441,7 @@ impl TextInput {
                 !self
                     .attachments
                     .iter()
-                    .any(|attachment| attachment.label == *label)
+                    .any(|chip| chip.file.label == *label)
             })
             .unwrap_or_default()
     }
@@ -576,6 +518,9 @@ impl TextInput {
 
     pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.record_undo(EditKind::Other);
+        self.attachments.clear();
+        self.hovered_chip = None;
+        self.chip_bounds.clear();
         self.content = self.normalize(text.into().as_ref()).into();
         let end = self.content.len();
         self.select_range(end..end, false);
@@ -590,6 +535,9 @@ impl TextInput {
             return;
         }
         self.record_undo(EditKind::Other);
+        self.attachments.clear();
+        self.hovered_chip = None;
+        self.chip_bounds.clear();
         self.content = SharedString::default();
         self.select_range(0..0, false);
         // An unfinished IME composition refers to the old text; drop it.
@@ -666,6 +614,7 @@ impl TextInput {
     /// Replaces `range` with `text` and puts the cursor after it. Returns the end offset.
     fn replace(&mut self, range: Range<usize>, text: &str) -> usize {
         let range = self.clamp_range(range);
+        self.move_chips(range.clone(), text.len());
         self.content = format!(
             "{}{}{}",
             &self.content[..range.start],
@@ -680,6 +629,7 @@ impl TextInput {
     }
 
     fn select_range(&mut self, range: Range<usize>, reversed: bool) {
+        self.menu_position = None;
         let range = self.clamp_range(range);
         // A chip is one unit: the cursor and selections never split it.
         let range = if self.attachments.is_empty() {
@@ -702,20 +652,21 @@ impl TextInput {
                 last_kind == kind && now.duration_since(at) < UNDO_COALESCE
             });
         if !coalesce {
-            self.undo_stack.push(Snapshot {
-                content: self.content.clone(),
-                selection: self.selected_range.clone(),
-            });
+            self.undo_stack.push(self.draft());
             if self.undo_stack.len() > UNDO_LIMIT {
                 self.undo_stack.remove(0);
             }
+            self.trim_image_history();
         }
         self.redo_stack.clear();
         self.last_edit = Some((kind, now));
     }
 
-    fn restore(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
+    fn restore(&mut self, snapshot: Draft, cx: &mut Context<Self>) {
         self.content = snapshot.content;
+        self.attachments = snapshot.attachments;
+        self.hovered_chip = None;
+        self.chip_bounds.clear();
         let selection = snapshot.selection.start.min(self.content.len())
             ..snapshot.selection.end.min(self.content.len());
         self.select_range(selection, false);
@@ -727,20 +678,14 @@ impl TextInput {
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(snapshot) = self.undo_stack.pop() {
-            self.redo_stack.push(Snapshot {
-                content: self.content.clone(),
-                selection: self.selected_range.clone(),
-            });
+            self.redo_stack.push(self.draft());
             self.restore(snapshot, cx);
         }
     }
 
     fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(snapshot) = self.redo_stack.pop() {
-            self.undo_stack.push(Snapshot {
-                content: self.content.clone(),
-                selection: self.selected_range.clone(),
-            });
+            self.undo_stack.push(self.draft());
             self.restore(snapshot, cx);
         }
     }
@@ -1065,37 +1010,69 @@ impl TextInput {
         cx.notify();
     }
 
-    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        if self.attachments_enabled {
-            let files = crate::platform::clipboard_file_paths();
-            if !files.is_empty() {
-                cx.emit(AttachmentBatch::Files(files));
-                return;
+    fn paste(&mut self, _: &Paste, _window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(not(target_os = "windows"))]
+        self.paste_content(clipboard::read(self.attachments_enabled, cx), cx);
+        #[cfg(target_os = "windows")]
+        match clipboard::read(self.attachments_enabled) {
+            Ok(content) => self.paste_content(content, cx),
+            Err(()) => {
+                // 截图程序有时还没释放剪贴板。异步重试时不能误贴进其他草稿。
+                let version = clipboard::sequence();
+                let draft = self.content.clone();
+                let selection = self.selected_range.clone();
+                let attachments = self.attachments_enabled;
+                let focus = self.focus_handle.clone();
+                cx.spawn_in(_window, async move |this, cx| {
+                    for delay in [25, 50, 100] {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(delay))
+                            .await;
+                        let done = this.update_in(cx, |input, window, cx| {
+                            if !focus.is_focused(window)
+                                || input.content != draft
+                                || input.selected_range != selection
+                                || input.attachments_enabled != attachments
+                                || clipboard::sequence() != version
+                            {
+                                return true;
+                            }
+                            if let Ok(content) = clipboard::read(attachments) {
+                                input.paste_content(content, cx);
+                                return true;
+                            }
+                            false
+                        });
+                        if done.unwrap_or(true) {
+                            break;
+                        }
+                    }
+                })
+                .detach();
             }
         }
-        let Some(item) = cx.read_from_clipboard() else {
-            return;
-        };
-        let text = item.text();
-        if self.attachments_enabled
-            && let Some(image) = item.into_entries().find_map(|entry| match entry {
-                gpui::ClipboardEntry::Image(image) => Some(image),
-                _ => None,
-            })
-        {
-            cx.emit(AttachmentBatch::Image {
-                label: self.image_label(),
-                image: std::sync::Arc::new(image),
-            });
-            return;
-        }
-        if let Some(text) = text {
-            let text = self.normalize(&text);
-            self.record_undo(EditKind::Other);
-            self.replace(self.selected_range.clone(), &text);
-            self.goal_x = None;
-            self.plugin_insertion = None;
-            cx.notify();
+    }
+
+    fn paste_content(&mut self, content: Option<clipboard::Content>, cx: &mut Context<Self>) {
+        match content {
+            Some(clipboard::Content::Files(files)) if self.attachments_enabled => {
+                cx.emit(AttachmentBatch::Files(files));
+            }
+            Some(clipboard::Content::Image(image)) if self.attachments_enabled => {
+                cx.emit(AttachmentBatch::Image {
+                    label: self.image_label(),
+                    image: std::sync::Arc::new(image),
+                });
+            }
+            Some(clipboard::Content::Text(text)) if !text.is_empty() => {
+                let text = self.normalize(&text);
+                self.record_undo(EditKind::Other);
+                self.replace(self.selected_range.clone(), &text);
+                self.goal_x = None;
+                self.plugin_insertion = None;
+                cx.notify();
+            }
+            _ => {}
         }
     }
 
@@ -1134,7 +1111,13 @@ impl TextInput {
         }
     }
 
-    fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle);
         let offset = self.index_for_mouse_position(event.position);
         self.goal_x = None;
         match event.click_count {
@@ -1293,7 +1276,7 @@ impl EntityInputHandler for TextInput {
             .unwrap_or(self.selected_range.clone());
         let range = self.clamp_range(range);
         self.record_undo(EditKind::Typing);
-
+        self.move_chips(range.clone(), new_text.len());
         self.content = format!(
             "{}{}{}",
             &self.content[..range.start],
@@ -1697,24 +1680,32 @@ impl TextInput {
     /// A preview above the hovered chip: the image itself, or the file path.
     fn render_chip_preview(&self, cx: &App) -> Option<gpui::AnyElement> {
         let index = self.hovered_chip?;
-        let attachment = self.attachments.get(index)?;
+        let attachment = &self.attachments.get(index)?.file;
         let (bounds, _) = self.chip_bounds.iter().find(|(_, chip)| *chip == index)?;
         let colors = cx.theme().colors.clone();
-        let content = match attachment.kind {
-            AttachmentKind::Image => div()
+        let picture = |pic: crate::attachments::Picture| {
+            div()
                 .w(px(248.))
                 .h(px(168.))
                 .p(px(4.))
-                .child(crate::attachments::Picture::File(attachment.path.clone()).preview())
-                .into_any_element(),
-            AttachmentKind::File => div()
+                .child(pic.preview())
+                .into_any_element()
+        };
+        let content = match &attachment.kind {
+            AttachmentKind::Image(image) => {
+                picture(crate::attachments::Picture::Data(image.clone()))
+            }
+            AttachmentKind::File(path) if crate::attachments::is_image(path) => {
+                picture(crate::attachments::Picture::File(path.clone()))
+            }
+            AttachmentKind::File(path) => div()
                 .px(px(10.))
                 .py(px(6.))
                 .text_size(px(12.))
                 .text_color(colors.text_muted)
                 .child(
-                    std::fs::read_link(&attachment.path)
-                        .unwrap_or_else(|_| attachment.path.clone())
+                    std::fs::read_link(path)
+                        .unwrap_or_else(|_| path.clone())
                         .display()
                         .to_string(),
                 )
@@ -1726,16 +1717,7 @@ impl TextInput {
                     .position(bounds.origin)
                     .anchor(gpui::Corner::BottomLeft)
                     .snap_to_window_with_margin(px(8.))
-                    .child(
-                        div()
-                            .mb(px(6.))
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(colors.border)
-                            .bg(colors.elevated_surface_background)
-                            .shadow_lg()
-                            .child(content),
-                    ),
+                    .child(colors.popup_block(div()).mb(px(6.)).child(content)),
             )
             .with_priority(2)
             .into_any_element(),
@@ -1755,7 +1737,17 @@ impl Render for TextInput {
                 .floor()
                 .clamp(3., MAX_VISIBLE_LINES)
         };
-        let preview = self.render_chip_preview(cx);
+        if !self.focus_handle.is_focused(window) {
+            self.menu_position = None;
+        }
+        let preview = if self.menu_position.is_none() {
+            self.render_chip_preview(cx)
+        } else {
+            None
+        };
+        let menu = self
+            .menu_position
+            .map(|point| self.render_edit_menu(point, cx));
         div()
             .id("text-input")
             .flex()
@@ -1765,8 +1757,15 @@ impl Render for TextInput {
                 }
             }))
             .children(preview)
-            .key_context(KEY_CONTEXT)
+            .key_context(if menu.is_some() {
+                "TextInput TextEditMenu"
+            } else {
+                KEY_CONTEXT
+            })
+            .children(menu)
             .track_focus(&self.focus_handle(cx))
+            .on_action(cx.listener(Self::close_edit_menu))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::open_edit_menu))
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))

@@ -1,6 +1,6 @@
 //! [INPUT]: 会话编辑器、模型选择、附件、Pi 运行状态、命令与主题样式。
 //! [OUTPUT]: 同栏编辑、换模型、查看用量、补充、排队和停止。按状态区分发送与重发。
-//! [POS]: 文件选择、拖放和粘贴共用后台队列。附件只写入原会话草稿。
+//! [POS]: 文件选择、拖放和粘贴共用后台队列。输入栏空白区也能唤起编辑菜单。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 use super::dialog::DialogKind;
@@ -157,12 +157,14 @@ impl ChatView {
                             .dialog
                             .as_mut()
                             .map(|dialog| dialog.saved_draft.as_mut());
-                        this.composer.update(cx, |input, cx| {
-                            let draft = saved.unwrap_or(input);
-                            for file in files {
-                                draft.attach_prepared(file, cx);
-                            }
+                        let attached = this.composer.update(cx, |input, cx| {
+                            saved.unwrap_or(input).attach_batch(files, cx)
                         });
+                        if !attached {
+                            let before = this.rows.len();
+                            this.push_notice(Tone::Warning, t!("chat-images-too-large"));
+                            this.sync_list(before, Vec::new());
+                        }
                     }
                     Err(()) => {
                         let before = this.rows.len();
@@ -523,6 +525,13 @@ impl ChatView {
             .pr(px(if narrow { 7. } else { 9. }))
             .py(px(8.))
             .map(|bar| colors.composer_block(bar, radius, focused || self.model_picker.is_some()))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event, window, cx| {
+                    this.composer
+                        .update(cx, |editor, cx| editor.open_edit_menu(event, window, cx));
+                }),
+            )
             .when(!ready, |this| this.opacity(0.6))
             .when(slash_menu.is_some(), |this| this.key_context(SLASH_CONTEXT))
             .on_drop(

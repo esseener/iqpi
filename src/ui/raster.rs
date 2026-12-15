@@ -1,6 +1,6 @@
 //! [INPUT]: 已识别格式的 image 读取器、原图像素上限及目标尺寸。
 //! [OUTPUT]: 校正方向，按物理像素缩放。返回原始尺寸和限幅后的像素。
-//! [POS]: 壁纸与会话缩略图共用像素检查。调用方分别限制文件来源和格式。
+//! [POS]: 壁纸、缩略图和要发送的图片共用像素检查。调用方限定来源和格式。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 use std::io::{BufRead, Seek};
@@ -66,7 +66,14 @@ pub(crate) fn decode<R: BufRead + Seek>(
     limits.max_image_height = Some(16384);
     limits.max_alloc = Some(MAX_PIXEL_BYTES);
     reader.limits(limits);
-    let mut decoder = reader.into_decoder().map_err(|_| DecodeError::Invalid)?;
+    let decoder = reader.into_decoder().map_err(|_| DecodeError::Invalid)?;
+    decode_pixels(decoder, fit)
+}
+
+pub(crate) fn decode_pixels(
+    mut decoder: impl ImageDecoder,
+    fit: Fit,
+) -> Result<Decoded, DecodeError> {
     let (width, height) = decoder.dimensions();
     if !image_size_allowed(width, height, decoder.total_bytes()) {
         return Err(DecodeError::TooLarge);

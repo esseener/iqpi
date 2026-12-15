@@ -1,6 +1,6 @@
 //! [INPUT]: GPUI 窗口尺寸、壁纸投影与调节控件、会话、Pi 安装信息和设置。
 //! [OUTPUT]: 协调工作区、会话、主题确认框、顶部菜单和设置。按配置记录上次确认的 Pi 版本。
-//! [POS]: 主窗口按启动配置隔离安装、更新与首页模型状态。
+//! [POS]: 按启动配置隔离首页状态。Windows 会话每帧重新登记输入焦点。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 //! Root view: side panels (projects and sessions, files, changes)
@@ -3613,8 +3613,6 @@ impl Render for HubView {
                         )
                 });
 
-        // Cached: sidebar ticks and hub updates reuse the chat's last frame
-        // unless the chat itself was notified.
         let search_page = if self.search_open {
             self.render_search_page(cx)
         } else {
@@ -3627,9 +3625,16 @@ impl Render for HubView {
                 Some(chat) => div()
                     .flex_1()
                     .min_h(px(0.))
-                    .child(
-                        AnyView::from(chat.clone()).cached(StyleRefinement::default().size_full()),
-                    )
+                    .child({
+                        let view = AnyView::from(chat.clone());
+                        // Windows 输入法会取走上一帧的输入处理器。此时复用 GPUI 0.2.2
+                        // 缓存的处理器区间会越界。只保留行级缓存和虚拟列表。
+                        if cfg!(target_os = "windows") {
+                            view
+                        } else {
+                            view.cached(StyleRefinement::default().size_full())
+                        }
+                    })
                     .into_any_element(),
                 None if self.confirming_delete => div().flex_1().into_any_element(),
                 None => match self.installation(cx) {

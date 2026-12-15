@@ -1,14 +1,15 @@
 //! [INPUT]: 输入栏草稿、问答、命令、Pi 请求编号和回执。
-//! [OUTPUT]: 分流命令、编辑重发与普通提交。按请求编号恢复拒收草稿和原图。
-//! [POS]: 同一入口服务按钮与回车。仅恢复空白编辑器，从不自动重发。
+//! [OUTPUT]: 分流命令、编辑重发与普通提交。按请求编号恢复完整图文草稿。
+//! [POS]: 按钮与回车共用 Pi 的 prompt.images。先校验模型，再提交或分叉。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 use super::*;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 pub(super) struct PendingDraft {
     id: String,
     pub(super) row: usize,
-    text: SharedString,
+    draft: text_input::Draft,
 }
 
 impl PendingDraft {
@@ -21,7 +22,7 @@ impl PendingDraft {
             return None;
         };
         *row = Row::Unsent {
-            text: self.text,
+            draft: self.draft,
             reason,
         };
         Some(self.row)
@@ -37,7 +38,56 @@ fn prompt_command(text: String, steering: bool, follow_up: bool) -> Value {
     command
 }
 
+fn attach_images(command: &mut Value, images: &[Arc<gpui::Image>]) {
+    if !images.is_empty() {
+        command["images"] = Value::Array(images.iter().map(|image| json!({
+            "type": "image", "mimeType": image.format.mime_type(), "data": STANDARD.encode(&image.bytes)
+        })).collect());
+    }
+}
+
+// Pi 模板和技能沿用 prompt，壳内动作和终端命令没有图片参数。
+fn command_ignores_images(message: &str, commands: &[slash::SlashCommand]) -> bool {
+    shell_request(message).is_some()
+        || slash::parse(message).is_some_and(|(name, _)| {
+            commands.iter().any(|cmd| {
+                cmd.name.as_ref() == name
+                    && matches!(
+                        cmd.source,
+                        slash::Source::App | slash::Source::Terminal | slash::Source::Extension
+                    )
+            })
+        })
+}
+
 impl ChatView {
+    pub(super) fn outgoing_images(&self, cx: &App) -> Vec<Arc<gpui::Image>> {
+        self.editing
+            .as_ref()
+            .into_iter()
+            .flat_map(|edit| edit.images())
+            .chain(self.composer.read(cx).images())
+            .cloned()
+            .collect()
+    }
+
+    fn image_issue(&self, images: &[Arc<gpui::Image>]) -> Option<String> {
+        if images.is_empty() {
+            return None;
+        }
+        if self
+            .model
+            .as_ref()
+            .is_some_and(|model| model.accepts_images == Some(false))
+        {
+            return Some(t!("chat-images-text-only"));
+        }
+        if images.iter().map(|image| image.bytes.len()).sum::<usize>() > attachments::BATCH_LIMIT {
+            return Some(t!("chat-images-too-large"));
+        }
+        None
+    }
+
     pub(super) fn submit_follow_up(
         &mut self,
         _: &FollowUp,
@@ -63,6 +113,24 @@ impl ChatView {
             // 对话框答案只交给当前提问，不允许落入新任务或斜杠命令。
             let text = self.composer.read(cx).text();
             self.submit_to_dialog(&text, cx);
+            return;
+        }
+        let images = self.outgoing_images(cx);
+        let issue = if !images.is_empty()
+            && self.editing.is_none()
+            && command_ignores_images(
+                self.composer.read(cx).submit_text().trim(),
+                &self.slash_commands,
+            ) {
+            Some(t!("chat-images-command"))
+        } else {
+            self.image_issue(&images)
+        };
+        if let Some(reason) = issue {
+            let before = self.rows.len();
+            self.push_notice(Tone::Warning, reason);
+            self.sync_list(before, Vec::new());
+            cx.notify();
             return;
         }
         if self.editing.is_some() {
@@ -125,7 +193,7 @@ impl ChatView {
             return;
         }
 
-        self.send_chat_message(message, follow_up, Vec::new(), cx);
+        self.send_chat_message(message, follow_up, cx);
     }
 
     // 已完成命令分流或编辑分支校验。发送和回执始终使用同一个入口。
@@ -133,42 +201,57 @@ impl ChatView {
         &mut self,
         message: &str,
         follow_up: bool,
-        inline: Vec<Value>,
         cx: &mut Context<Self>,
     ) -> bool {
         let (sent, kept) = slash::with_skills(message, &self.slash_commands);
         let steering = self.running;
         let previous_len = self.rows.len();
-        let mut command = prompt_command(sent, steering, follow_up);
-        if !inline.is_empty() {
-            command["images"] = Value::Array(inline)
+        let inline = self.outgoing_images(cx);
+        if let Some(reason) = self.image_issue(&inline) {
+            self.push_notice(Tone::Warning, reason);
+            if !self.needs_list_reset {
+                self.sync_list(previous_len, Vec::new());
+            }
+            cx.notify();
+            return false;
         }
-        let pictures = Picture::of_message(&command["images"], message);
+        let mut command = prompt_command(sent, steering, follow_up);
+        attach_images(&mut command, &inline);
+        let with_images = !inline.is_empty();
+        let pictures = inline
+            .into_iter()
+            .map(Picture::Data)
+            .chain(
+                attachments::image_paths_in(message)
+                    .into_iter()
+                    .map(Picture::File),
+            )
+            .collect();
         let accepted = match self.send(command) {
             Ok(id) => {
-                let draft = self.composer.read(cx).text();
+                let draft = self.composer.read(cx).draft();
                 if steering {
                     self.runtime
                         .track(&id, previous_len, draft.clone(), follow_up);
                 }
-                let has_attachments = draft.trim() != message;
+                let has_attachments = !with_images && draft.content.trim() != message;
                 self.first_user_title.get_or_insert_with(|| {
                     if has_attachments {
-                        sessions::one_line(&draft, 80)
+                        sessions::one_line(&draft.content, 80)
                     } else {
                         history::user_title(&kept)
                     }
                 });
                 let display = if kept == message && has_attachments {
                     // 当场发送保留编辑器里的原标签，历史记录再按临时路径还原。
-                    std::cell::OnceCell::from(SharedString::from(draft.trim().to_owned()))
+                    std::cell::OnceCell::from(SharedString::from(draft.content.trim().to_owned()))
                 } else {
                     Default::default()
                 };
                 self.pending_draft = Some(PendingDraft {
                     id,
                     row: previous_len,
-                    text: draft,
+                    draft,
                 });
                 self.rows.push(Row::User {
                     display,
@@ -271,7 +354,7 @@ impl ChatView {
         };
         if self.can_restore_draft(cx) {
             self.composer
-                .update(cx, |input, cx| input.set_text(draft.text.clone(), cx));
+                .update(cx, |input, cx| input.restore_draft(draft.draft.clone(), cx));
         }
         // 失败行只在本地显示，不参与会话标题、分叉或撤回的行号计算。
         if let Some(row) = draft.mark_unsent(&mut self.rows, reason) {
@@ -283,11 +366,11 @@ impl ChatView {
     pub(super) fn render_unsent(
         &self,
         index: usize,
-        draft: &SharedString,
+        draft: &text_input::Draft,
         reason: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let text = draft.clone();
+        let saved = draft.clone();
         let colors = &cx.theme().colors;
         colors
             .reply_block(v_flex())
@@ -315,16 +398,21 @@ impl ChatView {
                             .disabled(!self.can_restore_draft(cx))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if this.can_restore_draft(cx) {
-                                    this.composer
-                                        .update(cx, |input, cx| input.set_text(text.clone(), cx));
+                                    this.composer.update(cx, |input, cx| {
+                                        input.restore_draft(saved.clone(), cx)
+                                    });
                                     window.focus(&this.composer_focus_handle(cx));
                                 }
                             })),
                     ),
             )
             .child(
-                SelectableText::new(format!("{index}:unsent"), draft.clone(), &self.selection)
-                    .size(LabelSize::Small),
+                SelectableText::new(
+                    format!("{index}:unsent"),
+                    draft.content.clone(),
+                    &self.selection,
+                )
+                .size(LabelSize::Small),
             )
             .into_any_element()
     }
@@ -354,6 +442,46 @@ mod tests {
     }
 
     #[test]
+    fn images_follow_the_prompt_in_order_and_keep_their_real_mime_types() {
+        let mut command = prompt_command("看看这两张".into(), true, true);
+        let images = [
+            Arc::new(gpui::Image::from_bytes(
+                gpui::ImageFormat::Png,
+                vec![137, 80, 78, 71],
+            )),
+            Arc::new(gpui::Image::from_bytes(
+                gpui::ImageFormat::Jpeg,
+                vec![255, 216, 255],
+            )),
+        ];
+        attach_images(&mut command, &images);
+        assert_eq!(
+            command,
+            json!({
+                "type": "prompt", "message": "看看这两张", "streamingBehavior": "followUp",
+                "images": [
+                    {"type":"image", "mimeType":"image/png", "data":"iVBORw=="},
+                    {"type":"image", "mimeType":"image/jpeg", "data":"/9j/"}
+                ]
+            })
+        );
+        let mut text_only = prompt_command("没有附件".into(), false, false);
+        attach_images(&mut text_only, &[]);
+        assert!(text_only.get("images").is_none());
+    }
+
+    #[test]
+    fn shell_and_local_actions_cannot_silently_discard_attached_images() {
+        let commands = slash::builtin();
+        for message in ["! echo 1", "/bash echo 1", "/new", "/bug detail", "/model"] {
+            assert!(command_ignores_images(message, &commands), "{message}");
+        }
+        for message in ["帮我看这张截图", "/skill:photo 看图", "路径 /model"] {
+            assert!(!command_ignores_images(message, &commands), "{message}");
+        }
+    }
+
+    #[test]
     fn a_rejected_draft_uses_its_own_id_and_never_becomes_a_session_title() {
         let mut rows = history::history_rows(
             &[
@@ -365,14 +493,14 @@ mod tests {
         let pending = PendingDraft {
             id: "ui-1".into(),
             row: 0,
-            text: "检查 [f.txt]".into(),
+            draft: "检查 [f.txt]".into(),
         };
         assert!(!pending.matches(&json!({"id":"ui-2"})));
         assert!(!pending.matches(&json!({})));
         assert!(pending.matches(&json!({"id":"ui-1"})));
         assert_eq!(pending.mark_unsent(&mut rows, "拒收".into()), Some(0));
         assert!(history::first_title(&rows).is_none());
-        assert!(matches!(&rows[0],Row::Unsent{text,..} if text.as_ref()=="检查 [f.txt]"));
+        assert!(matches!(&rows[0],Row::Unsent{draft,..} if draft.content.as_ref()=="检查 [f.txt]"));
         assert!(matches!(&rows[1],Row::Assistant{text,..} if text=="另一条回复"));
     }
 

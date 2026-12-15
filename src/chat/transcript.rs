@@ -567,7 +567,7 @@ impl ChatView {
                     .into_any_element()
             }
             Row::Dialog(dialog) => self.render_dialog(index, dialog, cx),
-            Row::Unsent { text, reason } => self.render_unsent(index, text, reason, cx),
+            Row::Unsent { draft, reason } => self.render_unsent(index, draft, reason, cx),
             Row::Notice { tone, text } => {
                 let (icon, color) = match tone {
                     Tone::Info | Tone::Process => (IconName::Info, Color::Muted),
