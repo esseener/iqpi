@@ -1,5 +1,5 @@
 //! [INPUT]: 已核对的 Pi 会话路径、活动状态和本机 state.json。
-//! [OUTPUT]: 计算分区、顺序、未读与到期时间。单条和批量整理共用限制与撤销。
+//! [OUTPUT]: 计算分区、顺序、未读与到期时间。发送后绑定组内草稿。单条和批量整理共用撤销。
 //! [POS]: 分区和分组不移动 Pi 文件。旧 hiddenSessions 兼容映射为本地归档。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -78,6 +78,18 @@ pub(super) struct Mark {
 }
 
 impl Mark {
+    pub fn group_draft(lane: Lane, name: &str) -> Option<Self> {
+        let group = group_name(name);
+        if group.is_empty() || !matches!(lane, Lane::Active | Lane::Pinned) {
+            return None;
+        }
+        Some(Self {
+            lane,
+            group,
+            ..Self::default()
+        })
+    }
+
     pub fn section(&self, status: SessionActivity) -> Lane {
         if self.lane == Lane::Active
             && matches!(status, SessionActivity::Working | SessionActivity::Terminal)
@@ -430,10 +442,22 @@ impl HubView {
         let foreground = self.active_chat.as_ref() == Some(view)
             && !self.showing_settings()
             && !self.search_open;
-        if self
-            .sidebar
-            .mutate(file, |m| m.update_for_event(status, event, foreground))
-        {
+        let draft =
+            if matches!(event, ChatEvent::Submitted | ChatEvent::Settled) || chat.is_running() {
+                self.entry_mut(chat.workspace())
+                    .and_then(|entry| entry.chats.iter_mut().find(|open| &open.view == view))
+                    .and_then(|open| open.group_draft.take())
+            } else {
+                None
+            };
+        if self.sidebar.mutate(file, |m| {
+            if let Some(draft) = draft
+                && m == &Mark::default()
+            {
+                *m = draft;
+            }
+            m.update_for_event(status, event, foreground);
+        }) {
             self.schedule_wake(cx);
             self.save(cx);
             cx.notify();
@@ -605,6 +629,20 @@ impl HubView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_group_draft_inherits_only_its_active_or_pinned_destination() {
+        for lane in [Lane::Active, Lane::Pinned] {
+            let draft = Mark::group_draft(lane, "  日程  ").unwrap();
+            assert_eq!(draft.group, "日程");
+            assert_eq!(draft.section(SessionActivity::Working), lane);
+            assert!(!draft.unread && draft.order.is_none() && draft.wake == 0);
+            assert!(Mark::group_draft(lane, "  ").is_none());
+        }
+        for lane in [Lane::Archived, Lane::Snoozed, Lane::Settled, Lane::Working] {
+            assert!(Mark::group_draft(lane, "日程").is_none());
+        }
+    }
 
     #[test]
     fn saved_groups_order_and_old_hidden_files_round_trip_without_touching_pi() {

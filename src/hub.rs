@@ -1,5 +1,5 @@
 //! [INPUT]: GPUI 窗口尺寸、壁纸投影与调节控件、会话、Pi 安装信息和设置。
-//! [OUTPUT]: 协调工作区和会话。按 Pi 事件更新侧栏。多选只在窗口中生效。
+//! [OUTPUT]: 协调工作区和会话。按 Pi 事件更新侧栏。多选和未发送的组内草稿只在窗口中生效。
 //! [POS]: 按启动配置隔离首页状态。Windows 会话每帧重新登记输入焦点。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -348,6 +348,8 @@ struct SettingsPage {
 
 struct OpenChat {
     view: Entity<ChatView>,
+    /// Pi 可以提前分配文件名。组内新会话在首次发送前不写入布局。
+    group_draft: Option<sidebar::Mark>,
     _subscription: Subscription,
 }
 
@@ -1509,6 +1511,7 @@ impl HubView {
         entry.expanded = true;
         entry.chats.push(OpenChat {
             view: view.clone(),
+            group_draft: None,
             _subscription: subscription,
         });
         self.report_session_state(&view, cx);

@@ -1,5 +1,5 @@
 //! [INPUT]: 项目会话索引、活动 Pi 视图、分区偏好和外部拖入的文件。
-//! [OUTPUT]: 生成分组行、状态标记、多选与重排目标和加载更多入口。
+//! [OUTPUT]: 生成分组行、组内新建、状态标记、多选与重排目标和加载更多入口。
 //! [POS]: 只构造当前展开的行。点击与拖入都通过 HubView 的会话占用检查。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -51,6 +51,39 @@ impl Render for DraggedSession {
 }
 
 impl HubView {
+    /// 每个项目、分区和组各保留自己的空白编辑器。再次点击加号时回到该草稿。
+    fn new_in_group(&mut self, project: &Path, lane: Lane, name: &str, cx: &mut Context<Self>) {
+        let Some(draft) = sidebar::Mark::group_draft(lane, name) else {
+            return;
+        };
+        let Some(entry) = self.entry_mut(project) else {
+            return;
+        };
+        let existing = entry
+            .chats
+            .iter()
+            .find(|open| open.group_draft.as_ref() == Some(&draft))
+            .map(|open| open.view.clone());
+        if let Some(view) = existing {
+            self.activate(view, cx);
+        } else {
+            let Some(view) = self.start_chat_with(project, None, true, cx) else {
+                return;
+            };
+            if let Some(open) = self
+                .entry_mut(project)
+                .and_then(|entry| entry.chats.iter_mut().find(|open| open.view == view))
+            {
+                open.group_draft = Some(draft);
+            }
+        }
+        if self.sidebar.collapsed(project, lane, name) {
+            self.sidebar.toggle(project, lane, name);
+            self.save(cx);
+        }
+        cx.notify();
+    }
+
     /// Session rows of a workspace in sidebar order: open chats that are not
     /// in the listing yet (new sessions), then the listing.
     pub(super) fn session_rows(&self, entry: &WorkspaceEntry, cx: &App) -> Vec<SessionRow> {
@@ -69,9 +102,15 @@ impl HubView {
                     title: view.title(),
                     open_chat: Some(chat.view.clone()),
                     workspace: entry.path.clone(),
-                    file: view.session_file().map(Path::to_path_buf),
+                    file: view
+                        .session_file()
+                        .filter(|_| chat.group_draft.is_none())
+                        .map(Path::to_path_buf),
                     age: None,
-                    mark: self.sidebar.mark(view.session_file()),
+                    mark: chat
+                        .group_draft
+                        .clone()
+                        .unwrap_or_else(|| self.sidebar.mark(view.session_file())),
                     activity: view.session_activity(),
                 });
             }
@@ -193,10 +232,44 @@ impl HubView {
         let group_target = workspace.clone();
         let group_name = name.clone();
         let background = colors.ghost_element_hover;
+        let id: SharedString = format!("section:{index}:{lane:?}:{name}").into();
+        let count = Label::new(count.to_string())
+            .size(LabelSize::XSmall)
+            .color(Color::Placeholder);
+        let end = if !group.is_empty() && matches!(lane, Lane::Active | Lane::Pinned) {
+            let path = workspace.clone();
+            let target = name.clone();
+            let add = IconButton::new("group-new-chat", IconName::Plus)
+                .size(ButtonSize::Compact)
+                .icon_size(IconSize::XSmall)
+                .tooltip(Tooltip::text(format!("{} · {name}", t!("hub-new-session"))))
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.new_in_group(&path, lane, &target, cx)),
+                );
+            h_flex()
+                .relative()
+                .flex_none()
+                .child(
+                    div()
+                        .opacity(0.)
+                        .group_hover(id.clone(), |s| s.opacity(1.))
+                        .child(add),
+                )
+                .child(
+                    h_flex()
+                        .absolute()
+                        .inset_0()
+                        .justify_end()
+                        .group_hover(id.clone(), |s| s.opacity(0.))
+                        .child(count),
+                )
+                .into_any_element()
+        } else {
+            count.into_any_element()
+        };
         h_flex()
-            .id(ElementId::Name(
-                format!("section:{index}:{lane:?}:{name}").into(),
-            ))
+            .id(ElementId::Name(id.clone()))
+            .group(id)
             .h(px(25.))
             .px(px(6.))
             .when(!group.is_empty(), |header| header.pl(px(13.)))
@@ -231,11 +304,7 @@ impl HubView {
             .when(collapsed && alert, |row| {
                 row.child(Indicator::dot(Color::Brand))
             })
-            .child(
-                Label::new(count.to_string())
-                    .size(LabelSize::XSmall)
-                    .color(Color::Placeholder),
-            )
+            .child(end)
             .tooltip(Tooltip::text(text))
             .when(!group.is_empty() && lane != Lane::Archived, |heading| {
                 heading.on_mouse_down(
