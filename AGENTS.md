@@ -1,5 +1,48 @@
 # Notes for coding agents
 
+## iqpi 项目地图
+
+Rust 1.90.0（edition 2024）+ GPUI 0.2.2 + Pi JSONL RPC。
+iqpi 1.0.0 使用 MIT 许可证。Windows x64 发布便携包。
+支持 Pi 1.4.0 起的 1.x，已适配到 1.10.x。
+按启动配置探测 Pi 安装。默认每六小时查询官方版本。
+关闭联网提醒不影响本机探测。更新必须由用户发起。
+内核使用 `pi update --self`。模型目录使用 `pi update --models`。
+会话重载和终端交接都先等待旧进程退出。
+Pi 扩展单独操作。定制外壳停用上游自动替换。
+运行时命令由 Pi 提供。随包说明只补充名称和显示选项。
+单击顶栏标志切换左栏。右键和更多菜单打开助理菜单。
+侧栏拖动条上下渐隐。双击还原默认宽度。
+侧栏显示 Pi 实际版本和括号中的外壳名 iqpi。
+助理菜单和斜杠命令复用六个本机面板。
+窗口内确认框沿用玻璃与主题。默认选中取消。
+文件和文件夹选择保留系统对话框。
+分享和反馈先核对活动分支，再由用户确认。
+调用随包模块时需要对应 Pi 安装和 Node.js。
+个人助理口吻仅用于壳内会话。启动参数指定的提示词优先。
+默认每轮显示最终答复。处理过程按需展开。
+编辑重发通过 Pi 分叉，保留原会话和未发草稿。
+壁纸模式共用全窗投影。玻璃保留壁纸色相。
+壁纸按路径记住单图压暗。全部统一时临时使用默认值。
+玻璃透明度与模糊程度独立保存。打开图库时暂停轮换。
+
+- `src/` 应用入口、窗口、聊天、Pi 进程和便携配置。
+- `assets/` 包含标志和金箔原图、控件图标、字体和 Fluent 语言。
+- `extensions/` Pi 通信桥和按需运行的 Pi 模块适配器。
+- `packages/` 上游包的分发源码。
+- `resources/` 各平台图标、应用描述及权限。
+- `script/` 构建、基准、许可和打包入口。
+- `.github/` 平台检查、项目模板和发布流程。
+- `docs/`、`examples/`、`site/` 文档、示例和项目网站。
+- `Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml` 固定构建环境。
+- `build.rs` 编译无框头像和金箔贴图。嵌入 Windows 图标和版本。
+- `script/brand-frame.rs` 统一头像和平台图标的中心、脸形比例与红点圆度。
+- `script/brand-icons.rs` 从同一原图生成各平台与站点的图标。
+- `about.toml`、`about.hbs` 定义发行包依赖许可。
+
+便携版从程序同级的 `data/` 和 `agent/` 读取配置。
+分发包使用空目录。用户目录不进入构建产物。
+
 ## Commit messages
 
 Release notes and the changelog are generated from commit subjects, so every
@@ -39,8 +82,11 @@ A change that breaks something users rely on (settings keys, plugin API,
 supported pi versions) gets a `!` after the type and a `BREAKING CHANGE:` line
 in the body: `feat(plugins)!: rename sessions.reload to sessions.refresh`.
 
-Releases: bump `version` in `Cargo.toml`, commit it as `chore: release X.Y.Z`,
-then run `script/release.sh`.
+Update the version in `Cargo.toml` and `Cargo.lock`. Commit it as
+`chore: release X.Y.Z`. Run `script/release.sh` to push main and the tag.
+Build and verify the Windows zip with `script/bundle-windows.ps1`.
+Publish it with its SHA256SUMS.txt on GitHub Releases. The upstream signing
+and website jobs run only in the upstream repository.
 
 ## Interface texts
 

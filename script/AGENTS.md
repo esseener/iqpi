@@ -1,0 +1,21 @@
+# script/
+> L2 | Parent: ../AGENTS.md
+
+- `bench/` 执行应用性能基准。
+- `brand-frame.rs` 金色笔触等宽拉高 10%。红点保持圆形。线性光保留纸纹。
+- `brand-icons.rs` 生成并校验应用图标、站点箔面和分享图。
+- `bundle-linux.sh` 从 iqpi 构建 Linux 包。保留桌面入口与图标名。
+- `bundle-windows.ps1` 构建 iqpi 便携包。只归档程序、许可和空目录。
+- `bundle.sh` 从 iqpi 构建 macOS 应用。保留包内程序名。
+- `changelog-template.html` 提供更新日志页面布局。
+- `changelog.py` 从提交信息提取发行变更。
+- `icon_from_mark.py` 旧 SVG 转换工具，定稿图标生成流程不调用。
+- `linux-deps.sh` 准备 Linux 构建依赖。
+- `linux-vm.sh` 在虚拟机中测试 Linux 版本。
+- `make-icon.sh` 调用 Rust 图标生成工具。
+- `notarize.sh` 提交 macOS 公证。
+- `release.sh` 一起推送主分支与版本标签。核验后单独发布便携包。
+- `third-party-licenses.sh` 为 macOS 和 Linux 收集依赖与语法许可。
+- `upload-release-asset.sh` 将打包产物附到发行版本。
+
+[PROTOCOL]: Update this header on change, then check AGENTS.md

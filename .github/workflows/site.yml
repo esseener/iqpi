@@ -1,4 +1,7 @@
-# Deploys the website in site/ to Cloudflare Pages (pi-gpui.dev).
+# [INPUT]: 上游站点资源及 Cloudflare Pages 凭据。
+# [OUTPUT]: 只在上游仓库部署 pi-gpui.dev。
+# [POS]: iqpi 发行流程不访问上游站点。
+# [PROTOCOL]: Update this header on change, then check AGENTS.md
 name: Site
 
 on:
@@ -21,6 +24,7 @@ concurrency:
 
 jobs:
   deploy:
+    if: github.repository == 'bytesbay/pi-gpui'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

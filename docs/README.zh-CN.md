@@ -1,106 +1,54 @@
-# Pi GPUI
+# iqpi 1.0.0 使用指南
 
-[English](../README.md) | 中文
+[项目首页](../README.md) · [下载便携版](https://github.com/esseener/iqpi/releases/tag/v1.0.0)
 
-[pi](https://github.com/earendil-works/pi) 编程智能体的原生 GUI 桌面客户端，用 Rust 和 [GPUI](https://www.gpui.rs)（Zed 编辑器使用的 UI 框架）编写。支持 macOS、Linux 和 Windows（测试版）。没有 Electron，也没有 webview。它通过 RPC 运行你已经安装的 pi，所以你的模型、扩展、技能和会话都和在终端里一样可用。
+## 第一次打开
 
-应用大小 16 MB，窗口约 0.4 秒出现，空闲时占用约 75 MB 内存。基于 Electron 的 pi 客户端需要 0.5 到 1.1 秒和 190 到 430 MB（[测试方法](BENCHMARKS.md)）。
+安装好 Pi CLI 后，在终端执行 `pi --version`。若程序找不到 Pi，在启动配置中指定可执行文件，或设置环境变量 `PI_EXECUTABLE`。
 
-[官网](https://pi-gpui.dev) · [下载](https://github.com/bytesbay/pi-gpui/releases/latest) · [插件文档（英文）](PLUGINS.md)
+解压后运行 `iqpi.exe`。在「模型与账户」里选择服务商并登录。按 `Ctrl+O` 选择项目文件夹，按 `Ctrl+N` 新建会话。只打开你信任的项目。Pi 的工具会使用当前用户的文件和命令执行权限。
 
-![Pi GPUI：多个项目里的会话同时工作，pi 给 Rust 客户端加上重试，改动显示在 Changes 面板里](demo.gif)
+## 对话和工作区
 
-<sub>录屏中的模型回复是预先写好的，方便重复录制。应用本身、文件修改和 `cargo test` 都是真实运行的。</sub>
+| Windows 操作 | 效果 |
+| --- | --- |
+| `Enter` / `Shift+Enter` | 发送 / 换行 |
+| `Esc` | 关闭当前浮层，或在对话中停止运行 |
+| `Ctrl+Shift+M` | 选择模型和思考级别 |
+| `Ctrl+Shift+E` | 切换步骤详情 |
+| `Ctrl+Shift+T` | 打开会话树 |
+| `Ctrl+Shift+F` | 搜索会话 |
+| `Ctrl+B` / `Ctrl+R` | 切换左栏 / 右栏 |
+| `Ctrl+,` | 打开设置 |
 
-## 安装
+工具执行时，进度行会显示当前步骤。点它展开过程。复制结果时只复制回答正文。对已发消息点「编辑」，改好后重新发送，Pi 从这里创建一个新分支。取消编辑会回到原先的草稿。
 
-**macOS**（Apple 芯片和 Intel，macOS 13 或更高版本；Intel 版为测试版，目前只在一台 Intel 机器（运行 macOS Tahoe 的黑苹果）上验证过：应用能打开，会话能启动）
+在会话中右键单击左上角标志，或直接在输入框输入下列命令。部分操作需要相应版本的 Pi 随包模块和 Node.js。
 
-```sh
-brew install --cask bytesbay/tap/pi-gpui
-```
+| 命令 | 在窗口里完成的操作 |
+| --- | --- |
+| `/hotkeys` | 查看快捷键 |
+| `/scoped-models` | 选择参与轮换的模型 |
+| `/import` | 导入会话 |
+| `/trust` | 核对项目信任状态 |
+| `/share` | 预览当前分支并确认分享 |
+| `/bug` | 检查并确认要提交的反馈 |
 
-也可以从 [Releases](https://github.com/bytesbay/pi-gpui/releases) 下载 `Pi-GPUI-*-aarch64.zip`（Apple 芯片）或 `Pi-GPUI-*-x86_64.zip`（Intel），把应用拖进「应用程序」。安装包经过 Apple 签名和公证。
+## 壁纸和玻璃
 
-**Linux**（x86_64 和 arm64，测试版）
+在「壁纸与背景」添加图片或文件夹。默认压暗值作用于未单独调节的图片。选中缩略图，打开「单独压暗」并调节滑块。打开「全部统一」会暂时使用默认值，关掉就恢复每张图的设置。图片按路径识别，移动原图后需要重新选择。
 
-```sh
-curl -fsSL https://pi-gpui.dev/install.sh | sh
-```
+「玻璃透明度」改变面板的透光程度，「模糊程度」改变面板后面的细节。打开图库时轮换会暂停，方便比较。
 
-脚本把应用装到 `~/.local/pi-gpui.app`，不需要 root。支持 X11 和 Wayland，需要 glibc 2.35 或更高版本（Ubuntu 22.04、Debian 12、Fedora 36）和 Vulkan 驱动。Linux 上快捷键用 `Ctrl` 代替 `⌘`，设置在 `~/.config/pi-gpui`。目前只在 arm64 虚拟机里的 Ubuntu 24.04 上测试过，遇到问题请在 [#5](https://github.com/bytesbay/pi-gpui/issues/5) 反馈。
+## 版本和更新
 
-**Windows**（x86_64，Windows 10 或更高版本，测试版）
+左下角的数字是 Pi 内核版本，括号中的 iqpi 是外壳名称。可从「Pi 引擎」查看安装、当前会话和可用更新。启用提醒且允许联网时，默认每六小时查询官方版本。更新内核、模型目录和扩展各有独立入口。保存工作，等当前任务结束后再更新。
 
-从 [Releases](https://github.com/bytesbay/pi-gpui/releases) 下载 `pi-gpui-*-x86_64-windows.zip`，解压到任意有写权限的位置，运行 `pi-gpui.app\bin\pi-gpui.exe`。安装包还没有代码签名，SmartScreen 会提示一次：点「更多信息」→「仍要运行」。Windows 版是新的，目前只验证过能启动，还没有完整用过，遇到问题请提 issue。
+Pi 通过 RPC 返回的扩展、技能和提示词命令会随会话重载刷新。新的 RPC 类型、终端交互和配置控件需要相应的界面适配。版本详情会提示已知差异。外壳通过 [iqpi Releases](https://github.com/esseener/iqpi/releases) 单独发布。
 
-三个系统上应用都会自动更新：新版本下载完成后，标题栏会出现 "Restart to update"。
+## 保留数据
 
-需要 pi 1.4 或更高的 1.x 版本。应用会在 `PI_EXECUTABLE`、`PATH` 或登录 shell 中查找 pi（所以 nvm 安装的 pi 也能找到）。
-
-想把终端里正在进行的会话转到应用里，给 pi 加上 `/gpui` 命令：
-
-```sh
-pi install npm:pi-gpui
-```
-
-`/gpui` 会关闭终端里的 pi，并在 Pi GPUI 中打开同一个会话。其他工具也可以用链接做到：`open "pi-gpui://open?workspace=/项目/路径&session=/会话/文件.jsonl"`（session 可省略）。
-
-## 它能跑 DOOM
-
-插件可以用任何语言编写，并在工具调用里显示实时画面。[这个插件](../examples/plugins/doom)给 pi 加了一个 `doom` 工具：
-
-![在 Pi GPUI 的工具调用里运行 DOOM](doom.gif)
-
-## 功能
-
-- 侧边栏显示项目和各自的 pi 会话。每个打开的会话都运行自己的 pi，切换会话不会中断工作。
-- 斜杠命令：pi 扩展的命令、提示模板和技能，以及 `/compact`、`/tree`、`/fork`、`/clone`、`/model`、`/new`、`/name`、`/session`、`/copy`、`/export`。
-- 技能可以写在消息的任何位置，也可以一次用多个：在句子中间输入 `/` 就能选择。pi 本身只认消息开头的 `/skill:name`；其余的由应用按同样的方式把技能说明放在消息前面。
-- 会话树，支持键盘导航和分支摘要。
-- 可以把文件和图片粘贴或拖进输入框，和 pi 终端一样以路径发送。消息和工具结果里的图片会直接显示。
-- 从任意一条消息分叉，或者在当前会话里回到那条消息：把鼠标移到消息上就能看到这两个按钮。回到自己的消息时，它会回到输入框供你修改；回到某条回答时，会话从它之后继续。相当于一键 `/tree`，离开的分支仍保留在会话树里。
-- 扩展的提问（`select`、`confirm`、`input`、`editor`）直接在对话中显示：点击、数字键或方向键选择，也可以自己输入答案。
-- 任意语言的插件：按钮、快捷键、状态栏、给 pi 的工具，以及工具调用中的实时画面。见 [PLUGINS.md](PLUGINS.md)。
-- pi 配置（setups）：每个项目可以使用自己的 pi 和代理文件夹（账号、设置、扩展），例如每个 Claude 订阅一个。在设置里或 settings.json 的 `pi_setups` 中配置，`⌘⇧R` 只重新加载当前项目的会话。
-- 每个会话可以单独选择模型和思考级别，不改动 pi 的默认设置。
-- Markdown 回答的样式参考 Zed 的 agent 面板，代码有语法高亮，所有文字都可以选中。
-- 模型旁边的上下文环：已用上下文和压缩时机、提示缓存命中率和过期时间、订阅额度、会话的 token 总数。
-- 压缩会显示在对话中，带 token 数和摘要。
-- Ayu Dark 和 Ayu Light 主题，默认跟随系统的浅色或深色模式。
-- 界面支持简体中文，另有英语、波兰语、俄语和乌克兰语。默认跟随系统语言，也可以在设置里切换；翻译是文本文件，可以自己修改或添加语言，见 [docs/LANGUAGES.md](LANGUAGES.md)。
-- 会话可以重命名、隐藏、关闭（⌘W 停止它的 pi，会话保留）或删除（移到废纸篓）。
-- pi 和扩展的更新显示在 pi 版本旁边，并说明应用是否支持新的 pi。只有你点击时才会用 pi 自己的 `pi update` 更新。
-
-## 快捷键
-
-| 按键 | 操作 |
-|---|---|
-| `⌘N` | 新会话 |
-| `⌘,` | 设置 |
-| `⌘O` | 添加项目 |
-| `⌘1` … `⌘9` | 切换到第 n 个打开的会话标签（按住 `⌘` 显示编号） |
-| 按住 `⌘` | 每个项目都显示 `+`（新建会话），会话行一键删除；Windows 和 Linux 上按住 `Ctrl` |
-| `⌘⇧R` | 重新加载当前项目打开的会话（文件 → 重新加载所有会话：全部项目） |
-| `⌘B` / `⌘R` | 显示或隐藏左侧 / 右侧面板 |
-| `⌘⇧T` | 会话树 |
-| `⌘⇧C` | 压缩上下文（也可点上下文圆环旁的按钮） |
-| `⌘⇧M` | 模型和思考级别 |
-| `⌘⇧E` | 展开或折叠步骤详情 |
-| `↩` / `⇧↩` | 发送 / 换行（pi 工作时发送会引导它） |
-| `Esc` | 停止运行 |
-| `/` | 命令菜单 |
-
-## 设置
-
-`~/Library/Application Support/pi-gpui/settings.json` 是唯一的配置来源。保存后立即生效，所以你或 pi 都可以直接编辑它；设置页（`⌘,`）写的是同一个文件，并保留注释。
-
-开发、签名和兼容性说明见[英文 README](../README.md)。
-
-## 相关项目
-
-[RELATED_PROJECTS.md](RELATED_PROJECTS.md)
-
-## 许可证
-
-MIT
+- `data/` 保存窗口状态和壁纸路径等设置。`IQPI_DATA_DIR` 可指定外壳数据目录。
+- Pi 优先使用启动配置指定的智能体目录，然后是 `PI_CODING_AGENT_DIR`、程序旁的 `agent/`，最后是用户目录下的 `.pi/agent/`。
+- 备份或升级时，先退出程序，保留以上实际使用的目录。不要公开包含账户、会话或私有路径的目录。
+- 1.0.0 提供未签名的 Windows x64 便携包。可用 `Get-FileHash -Algorithm SHA256` 核对发行页上的 `SHA256SUMS.txt`。

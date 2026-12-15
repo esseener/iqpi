@@ -3,3 +3,9 @@
 .wrangler/
 
 .private/
+
+# 便携版运行数据和本地发行包
+/agent/
+/data/
+/iqpi.exe
+/iqpi-*-windows.zip

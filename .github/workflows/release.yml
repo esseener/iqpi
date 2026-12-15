@@ -1,5 +1,7 @@
-# Publishes a release when a version tag is pushed (script/release.sh does
-# that). The app checks these releases and offers "Restart to update".
+# [INPUT]: 上游版本标签、签名证书和各平台打包脚本。
+# [OUTPUT]: 上传各平台发行包。
+# [POS]: 上游签名流程不参与 iqpi 的 Windows 便携版发布。
+# [PROTOCOL]: Update this header on change, then check AGENTS.md
 name: Release
 
 on:
@@ -11,6 +13,7 @@ permissions:
 
 jobs:
   macos:
+    if: github.repository == 'bytesbay/pi-gpui'
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -228,7 +231,7 @@ jobs:
       - name: Test
         run: cargo test --locked
 
-      # Writes THIRD_PARTY_LICENSES.txt into the build (script/third-party-licenses.sh).
+      # Windows 便携包附带当前目标的依赖许可。
       - name: Install cargo-about
         run: cargo install cargo-about --locked --features cli --version 0.9.3
 
@@ -241,4 +244,4 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: script/upload-release-asset.sh target/release/pi-gpui-*-windows.zip
+        run: script/upload-release-asset.sh target/release/iqpi-*-windows.zip

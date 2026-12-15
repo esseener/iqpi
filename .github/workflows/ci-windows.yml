@@ -1,16 +1,15 @@
-# Builds and tests the Windows app on every change to the code, so a release
-# never finds out about a Windows break. The zip is kept as an artifact for
-# trying a change before it is released.
-#
-# Separate from ci.yml so the Windows and Linux CI can evolve independently.
+# [INPUT]: Windows 构建环境、Rust 依赖和打包脚本。
+# [OUTPUT]: 运行检查并存档 iqpi 便携包。
+# [POS]: 代码变更时独立验证 Windows 产物。
+# [PROTOCOL]: Update this header on change, then check AGENTS.md
 name: CI Windows
 
 on:
   push:
     branches: [main]
-    paths: ["src/**", "assets/**", "extensions/**", "Cargo.*", "rust-toolchain.toml", "script/bundle-windows.ps1", "script/third-party-licenses.sh", "resources/**", ".github/workflows/ci-windows.yml"]
+    paths: ["src/**", "assets/**", "extensions/**", "Cargo.*", "build.rs", "script/brand-*.rs", "site/img/icon*", "site/img/favicon-64.png", "site/img/mark.svg", "site/img/apple-touch-icon.png", "about.hbs", "about.toml", "rust-toolchain.toml", "script/bundle-windows.ps1", "resources/**", ".github/workflows/ci-windows.yml"]
   pull_request:
-    paths: ["src/**", "assets/**", "extensions/**", "Cargo.*", "rust-toolchain.toml", "script/bundle-windows.ps1", "script/third-party-licenses.sh", "resources/**", ".github/workflows/ci-windows.yml"]
+    paths: ["src/**", "assets/**", "extensions/**", "Cargo.*", "build.rs", "script/brand-*.rs", "site/img/icon*", "site/img/favicon-64.png", "site/img/mark.svg", "site/img/apple-touch-icon.png", "about.hbs", "about.toml", "rust-toolchain.toml", "script/bundle-windows.ps1", "resources/**", ".github/workflows/ci-windows.yml"]
   workflow_dispatch:
 
 permissions:
@@ -27,6 +26,9 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+      - name: Verify application icons
+        run: cargo run --locked --example brand-icons -- --check
+
       - name: Install cargo-about
         run: cargo install cargo-about --locked --features cli --version 0.9.3
 
@@ -35,6 +37,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: pi-gpui-windows-${{ runner.arch }}
-          path: target/release/pi-gpui-*-windows.zip
+          name: iqpi-windows-${{ runner.arch }}
+          path: target/release/iqpi-*-windows.zip
           retention-days: 14

@@ -1,14 +1,15 @@
-# Builds and tests the Linux app on every change to the code, so a release
-# never finds out about a Linux break. The tarball is kept as an artifact for
-# trying a change before it is released.
+# [INPUT]: Rust、Linux 构建环境、图标定位和打包入口。
+# [OUTPUT]: 测试应用并保存 Linux 构建产物。
+# [POS]: 同时覆盖业务代码和定稿图标变动。
+# [PROTOCOL]: Update this header on change, then check AGENTS.md
 name: CI
 
 on:
   push:
     branches: [main]
-    paths: ["src/**", "assets/**", "extensions/**", "Cargo.*", "rust-toolchain.toml", "script/bundle-linux.sh", "script/linux-deps.sh", "resources/linux/**", ".github/workflows/ci.yml"]
+    paths: ["src/**", "assets/**", "extensions/**", "Cargo.*", "build.rs", "script/brand-*.rs", "rust-toolchain.toml", "script/bundle-linux.sh", "script/linux-deps.sh", "resources/linux/**", ".github/workflows/ci.yml"]
   pull_request:
-    paths: ["src/**", "assets/**", "extensions/**", "Cargo.*", "rust-toolchain.toml", "script/bundle-linux.sh", "script/linux-deps.sh", "resources/linux/**", ".github/workflows/ci.yml"]
+    paths: ["src/**", "assets/**", "extensions/**", "Cargo.*", "build.rs", "script/brand-*.rs", "rust-toolchain.toml", "script/bundle-linux.sh", "script/linux-deps.sh", "resources/linux/**", ".github/workflows/ci.yml"]
   workflow_dispatch:
 
 permissions:
