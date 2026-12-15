@@ -1,5 +1,5 @@
 //! [INPUT]: 项目会话索引、活动 Pi 视图、分区偏好和外部拖入的文件。
-//! [OUTPUT]: 生成分组行、状态标记、重排目标和加载更多入口。
+//! [OUTPUT]: 生成分组行、状态标记、多选与重排目标和加载更多入口。
 //! [POS]: 只构造当前展开的行。点击与拖入都通过 HubView 的会话占用检查。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -137,8 +137,7 @@ impl HubView {
                     items.push(self.section_heading(index, group, name, group_closed, cx));
                 }
                 for row in group {
-                    let selected = row.open_chat.is_some() && row.open_chat == self.active_chat;
-                    if selected || (!collapsed && !group_closed) {
+                    if self.visible_row(row, compact) {
                         items.push(self.render_session_row(row.clone(), narrow, cx));
                     }
                 }
@@ -191,6 +190,8 @@ impl HubView {
         let count = rows.len();
         let drop_workspace = workspace.clone();
         let drop_name = name.clone();
+        let group_target = workspace.clone();
+        let group_name = name.clone();
         let background = colors.ghost_element_hover;
         h_flex()
             .id(ElementId::Name(
@@ -236,7 +237,17 @@ impl HubView {
                     .color(Color::Placeholder),
             )
             .tooltip(Tooltip::text(text))
+            .when(!group.is_empty() && lane != Lane::Archived, |heading| {
+                heading.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.group_menu(&group_target, lane, &group_name, event.position, cx);
+                    }),
+                )
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
+                this.selection.clear();
                 this.sidebar.toggle(&workspace, lane, &name);
                 this.save(cx);
                 cx.notify();
@@ -322,7 +333,13 @@ impl HubView {
         });
 
         let badge = row.badge();
-        let marker = if row.activity == SessionActivity::Waiting {
+        let selected = self.selection.contains(&row);
+        let marker = if selected {
+            Icon::new(IconName::Check)
+                .size(IconSize::XSmall)
+                .color(Color::Brand)
+                .into_any_element()
+        } else if row.activity == SessionActivity::Waiting {
             Icon::new(IconName::Message)
                 .size(IconSize::XSmall)
                 .color(Color::Brand)
@@ -374,7 +391,7 @@ impl HubView {
         let on_click = {
             let row = row.clone();
             cx.listener(move |this, event: &ClickEvent, window, cx| {
-                if !editable {
+                if !editable || this.extend_session_selection(&row, event, cx) {
                     return;
                 }
                 if row.mark.lane == Lane::Archived {
@@ -449,32 +466,16 @@ impl HubView {
                 this.confirm_close(view.clone(), window, cx);
             }))
         });
-        // 按住修饰键时也保留确认步骤，避免误删会话。
-        let hover_buttons = if self.command_held && row.file.is_some() && !is_running {
-            let row = row.clone();
-            h_flex().child(
-                IconButton::new(
-                    ElementId::Name(format!("session-delete:{}", row.id).into()),
-                    IconName::Trash,
-                )
-                .size(ButtonSize::Compact)
-                .icon_size(IconSize::XSmall)
-                .icon_color(Color::Error)
-                .tooltip(Tooltip::text(t!("hub-move-to-trash")))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.confirm_delete(row.clone(), false, window, cx);
-                })),
-            )
-        } else {
+        let hover_buttons = {
             h_flex()
                 .gap(px(2.))
                 .child(menu_button)
-                .children(close_button)
+                .children(close_button.filter(|_| self.selection.is_empty()))
         };
 
         let item = ListItem::new(row.id.clone())
             .indent_level(usize::from(!narrow && !row.mark.group.is_empty()))
-            .toggle_state(is_active)
+            .toggle_state(selected || (is_active && self.selection.is_empty()))
             .start_slot(div().w(px(12.)).flex().justify_center().child(marker))
             .child(div().flex_1().min_w(px(0.)).child(title))
             .on_click(on_click);
@@ -517,14 +518,19 @@ impl HubView {
             .when(!row.mark.group.is_empty() && narrow, |item| {
                 item.pl(px(10.))
             })
-            .when_some(row.file.clone().filter(|_| can_reorder), |item, file| {
-                let drag = DraggedSession {
-                    file,
-                    project: row.workspace.clone(),
-                    title: row.title.clone().into(),
-                };
-                item.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
-            })
+            .when_some(
+                row.file
+                    .clone()
+                    .filter(|_| can_reorder && self.selection.is_empty()),
+                |item, file| {
+                    let drag = DraggedSession {
+                        file,
+                        project: row.workspace.clone(),
+                        title: row.title.clone().into(),
+                    };
+                    item.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                },
+            )
             .when(can_reorder, |item| {
                 item.drag_over::<DraggedSession>(move |s, _, _, _| s.bg(background))
                     .on_drop(cx.listener(move |this, drag: &DraggedSession, _, cx| {

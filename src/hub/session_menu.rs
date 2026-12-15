@@ -1,5 +1,5 @@
 //! [INPUT]: 鼠标位置、会话行、活动任务和侧栏分区状态。
-//! [OUTPUT]: 重命名、置顶、分组、稍后、归档与删除菜单。
+//! [OUTPUT]: 会话和分组复用整理菜单。仅单条会话允许改名、归档、关闭和删除。
 //! [POS]: 整理只写 iqpi。关闭和删除复用原来的确认，外部文件由系统定位。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -32,8 +32,20 @@ impl HubView {
         cx: &mut Context<Self>,
     ) {
         self.dismiss_menus(cx);
+        let batch = if self.selection.contains(&row) {
+            let selected = self.selected_sessions(cx);
+            if selected.len() > 1 {
+                selected
+            } else {
+                Vec::new()
+            }
+        } else {
+            self.selection.clear();
+            Vec::new()
+        };
         self.session_menu = Some(SessionMenu {
             row,
+            batch,
             position,
             page: MenuPage::Main,
         });
@@ -49,6 +61,9 @@ impl HubView {
         }
         cx.notify();
         match item {
+            Item::Change(change) if !menu.batch.is_empty() => {
+                self.organize_selection(&menu.batch, change, cx)
+            }
             Item::Change(change) => self.organize(&menu.row, change, cx),
             Item::Rename => self.start_rename(menu.row, window, cx),
             Item::Snooze | Item::Group | Item::Back => {
@@ -107,15 +122,21 @@ impl HubView {
         let colors = cx.theme().colors.clone();
         let row = &menu.row;
         let lane = row.mark.lane;
-        let activity = row
-            .open_chat
-            .as_ref()
-            .map(|view| view.read(cx).session_activity())
-            .unwrap_or_default();
-        let running = matches!(
-            activity,
-            SessionActivity::Working | SessionActivity::Waiting | SessionActivity::Terminal
-        );
+        let batch = !menu.batch.is_empty();
+        let targets = if batch {
+            menu.batch.as_slice()
+        } else {
+            std::slice::from_ref(row)
+        };
+        let allowed = |change: Change| {
+            targets.iter().all(|r| {
+                r.open_chat
+                    .as_ref()
+                    .is_none_or(|view| change.allowed(view.read(cx).session_activity()))
+            })
+        };
+        let running = !allowed(Change::Move(Lane::Settled));
+        let unread = targets.iter().any(|r| r.mark.unread);
         let has_file = row.file.is_some();
         let mut choices = Vec::<AnyElement>::new();
         let rule = || {
@@ -174,15 +195,32 @@ impl HubView {
         match &menu.page {
             MenuPage::Main => {
                 if lane != Lane::Archived {
-                    choices.push(item(
-                        "rename",
-                        IconName::Pencil,
-                        t!("hub-rename"),
-                        Item::Rename,
-                        true,
-                    ));
+                    if batch {
+                        choices.push(
+                            div()
+                                .px(px(8.))
+                                .py(px(4.))
+                                .child(
+                                    Label::new(t!(
+                                        "sidebar-selected",
+                                        count = menu.batch.len().to_string()
+                                    ))
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
+                                )
+                                .into_any_element(),
+                        );
+                    } else {
+                        choices.push(item(
+                            "rename",
+                            IconName::Pencil,
+                            t!("hub-rename"),
+                            Item::Rename,
+                            true,
+                        ));
+                    }
                     if has_file {
-                        let pinned = lane == Lane::Pinned;
+                        let pinned = targets.iter().all(|r| r.mark.lane == Lane::Pinned);
                         choices.push(change(
                             "pin",
                             IconName::Pin,
@@ -196,17 +234,17 @@ impl HubView {
                         ));
                         choices.push(change(
                             "read",
-                            if row.mark.unread {
+                            if unread {
                                 IconName::Eye
                             } else {
                                 IconName::EyeOff
                             },
-                            if row.mark.unread {
+                            if unread {
                                 t!("sidebar-mark-read")
                             } else {
                                 t!("sidebar-mark-unread")
                             },
-                            Change::Read(row.mark.unread),
+                            Change::Read(unread),
                             true,
                         ));
                         choices.push(item(
@@ -217,7 +255,10 @@ impl HubView {
                             true,
                         ));
                         choices.push(rule());
-                        if matches!(lane, Lane::Snoozed | Lane::Settled) {
+                        if targets
+                            .iter()
+                            .any(|r| matches!(r.mark.lane, Lane::Snoozed | Lane::Settled))
+                        {
                             choices.push(change(
                                 "resume",
                                 IconName::Restore,
@@ -229,7 +270,11 @@ impl HubView {
                                 Change::Move(Lane::Active),
                                 true,
                             ));
-                        } else {
+                        }
+                        if !targets
+                            .iter()
+                            .all(|r| matches!(r.mark.lane, Lane::Snoozed | Lane::Settled))
+                        {
                             choices.push(change(
                                 "settle",
                                 IconName::Check,
@@ -242,16 +287,18 @@ impl HubView {
                                 IconName::Clock,
                                 t!("sidebar-later"),
                                 Item::Snooze,
-                                activity != SessionActivity::Waiting,
+                                allowed(Change::Snooze(1)),
                             ));
                         }
-                        choices.push(change(
-                            "archive",
-                            IconName::Archive,
-                            t!("sidebar-archive"),
-                            Change::Move(Lane::Archived),
-                            !running,
-                        ));
+                        if !batch {
+                            choices.push(change(
+                                "archive",
+                                IconName::Archive,
+                                t!("sidebar-archive"),
+                                Change::Move(Lane::Archived),
+                                !running,
+                            ));
+                        }
                     }
                 } else {
                     choices.push(change(
@@ -262,7 +309,7 @@ impl HubView {
                         true,
                     ));
                 }
-                if has_file {
+                if has_file && !batch {
                     choices.push(item(
                         "reveal",
                         IconName::FolderOpen,
@@ -271,7 +318,7 @@ impl HubView {
                         true,
                     ));
                 }
-                if row.open_chat.is_some() {
+                if row.open_chat.is_some() && !batch {
                     choices.push(item(
                         "close",
                         IconName::Close,
@@ -280,7 +327,7 @@ impl HubView {
                         true,
                     ));
                 }
-                if has_file {
+                if has_file && !batch {
                     choices.push(rule());
                     choices.push(item(
                         "delete",
@@ -333,7 +380,7 @@ impl HubView {
                         )
                         .into_any_element(),
                 );
-                if !row.mark.group.is_empty() {
+                if targets.iter().any(|r| !r.mark.group.is_empty()) {
                     choices.push(change(
                         "ungroup",
                         IconName::Close,
@@ -344,7 +391,7 @@ impl HubView {
                 }
                 if let Some(project) = self.workspaces.iter().find(|e| e.path == row.workspace) {
                     for (index, group) in self.sidebar.groups(project).into_iter().enumerate() {
-                        let active = row.mark.group == group;
+                        let active = targets.iter().all(|r| r.mark.group == group);
                         choices.push(change(
                             &format!("group-{index}"),
                             if active {

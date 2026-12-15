@@ -1,5 +1,5 @@
 //! [INPUT]: GPUI 窗口尺寸、壁纸投影与调节控件、会话、Pi 安装信息和设置。
-//! [OUTPUT]: 协调工作区和会话。按 Pi 事件更新侧栏，保存窗口和会话布局。
+//! [OUTPUT]: 协调工作区和会话。按 Pi 事件更新侧栏。多选只在窗口中生效。
 //! [POS]: 按启动配置隔离首页状态。Windows 会话每帧重新登记输入焦点。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -85,6 +85,7 @@ mod reload;
 mod search;
 mod session_list;
 mod session_menu;
+mod session_selection;
 mod settings_frame;
 mod settings_page;
 mod setups_page;
@@ -155,6 +156,13 @@ pub fn bind_keys(cx: &mut App) {
             window.prevent_default();
             cx.stop_propagation();
             hub.update(cx, |hub, cx| hub.dismiss_menus(cx));
+        } else if !hub.read(cx).selection.is_empty() {
+            window.prevent_default();
+            cx.stop_propagation();
+            hub.update(cx, |hub, cx| {
+                hub.selection.clear();
+                cx.notify();
+            });
         }
     })
     .detach();
@@ -294,6 +302,7 @@ struct SessionRow {
 
 struct SessionMenu {
     row: SessionRow,
+    batch: Vec<SessionRow>,
     position: Point<Pixels>,
     page: session_menu::MenuPage,
 }
@@ -465,6 +474,7 @@ pub struct HubView {
     /// Mouse went down in the title bar; the next move starts a window drag.
     title_bar_drag_pending: bool,
     sidebar: sidebar::Sidebar,
+    selection: session_selection::Selection,
     session_menu: Option<SessionMenu>,
     /// 未打开会话时，删除确认框暂时取代居中的项目欢迎卡片。
     confirming_delete: bool,
@@ -707,6 +717,7 @@ impl HubView {
             focus_active_chat: false,
             title_bar_drag_pending: false,
             sidebar: sidebar::Sidebar::default(),
+            selection: session_selection::Selection::default(),
             session_menu: None,
             confirming_delete: false,
             app_menu: None,
@@ -1258,6 +1269,7 @@ impl HubView {
         }
         // Dropping the chats closes their pi processes. Session files stay untouched.
         let removed = self.workspaces.remove(index);
+        self.selection.clear();
         for chat in &removed.chats {
             let handle = chat.view.read(cx).handle().to_string();
             self.plugins
@@ -1293,6 +1305,7 @@ impl HubView {
     }
 
     fn toggle_workspace(&mut self, workspace: &Path, cx: &mut Context<Self>) {
+        self.selection.clear();
         let Some(entry) = self.entry_mut(workspace) else {
             return;
         };
@@ -1974,6 +1987,7 @@ impl HubView {
     }
 
     fn activate(&mut self, view: Entity<ChatView>, cx: &mut Context<Self>) {
+        self.selection.clear();
         // 已经切到其他会话时，旧的占用检查不能再抢走焦点。
         if self.opening_session.take().is_some() {
             self._open_task = Task::ready(());
@@ -2403,6 +2417,9 @@ impl HubView {
         }
         self.refresh_visible_panels(cx);
         if !open {
+            if self.docks.side_of(PanelKind::Sessions) == side {
+                self.selection.clear();
+            }
             // The keyboard may have been inside the closed panel.
             self.focus_active_chat = true;
         }
@@ -3463,6 +3480,7 @@ impl Render for HubView {
                 };
                 if this.docks.drag_resize(drag, width) {
                     if !this.docks.dock(side).open {
+                        this.selection.clear();
                         this.resizing_dock = None;
                         this.refresh_visible_panels(cx);
                         this.focus_active_chat = true;

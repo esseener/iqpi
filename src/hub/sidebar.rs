@@ -1,5 +1,5 @@
 //! [INPUT]: 已核对的 Pi 会话路径、活动状态和本机 state.json。
-//! [OUTPUT]: 计算分区、手动顺序、未读与到期时间。提供一次可撤销的整理操作。
+//! [OUTPUT]: 计算分区、顺序、未读与到期时间。单条和批量整理共用限制与撤销。
 //! [POS]: 分区和分组不移动 Pi 文件。旧 hiddenSessions 兼容映射为本地归档。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -149,7 +149,18 @@ pub(super) enum Change {
 }
 
 impl Change {
-    fn apply(self, mark: &mut Mark, time: u64) {
+    pub(super) fn allowed(&self, activity: SessionActivity) -> bool {
+        match self {
+            Self::Move(Lane::Settled | Lane::Archived) => !matches!(
+                activity,
+                SessionActivity::Working | SessionActivity::Waiting | SessionActivity::Terminal
+            ),
+            Self::Snooze(_) => activity != SessionActivity::Waiting,
+            _ => true,
+        }
+    }
+
+    pub(super) fn apply(self, mark: &mut Mark, time: u64) {
         match self {
             Self::Move(lane) => mark.assign(lane, 0),
             Self::Snooze(seconds) => mark.assign(Lane::Snoozed, time.saturating_add(seconds)),
@@ -431,6 +442,7 @@ impl HubView {
 
     pub(super) fn organize(&mut self, row: &SessionRow, change: Change, cx: &mut Context<Self>) {
         self.session_menu = None;
+        self.selection.clear();
         cx.notify();
         let Some(file) = row.file.as_ref() else {
             return;
@@ -448,23 +460,13 @@ impl HubView {
         }
         if let Some(view) = &row.open_chat {
             let chat = view.read(cx);
-            match change {
-                Change::Move(Lane::Archived) if !chat.can_archive(cx) => {
-                    self.notice = Some((t!("sidebar-archive-busy"), Color::Warning));
-                    return;
-                }
-                Change::Move(Lane::Settled)
-                    if matches!(
-                        chat.session_activity(),
-                        SessionActivity::Waiting
-                            | SessionActivity::Terminal
-                            | SessionActivity::Working
-                    ) =>
-                {
-                    return;
-                }
-                Change::Snooze(_) if chat.session_activity() == SessionActivity::Waiting => return,
-                _ => {}
+            if matches!(change, Change::Move(Lane::Archived)) && !chat.can_archive(cx) {
+                self.notice = Some((t!("sidebar-archive-busy"), Color::Warning));
+                return;
+            }
+            if !change.allowed(chat.session_activity()) {
+                self.notice = Some((t!("sidebar-row-changed"), Color::Warning));
+                return;
             }
         }
         let mut mark = self.sidebar.mark(Some(file));

@@ -5,6 +5,6 @@
 - `pl.ftl` 波兰语界面文本和复数规则。
 - `ru.ftl` 俄语界面文本和复数规则。
 - `uk.ftl` 乌克兰语界面文本和复数规则。
-- `zh-CN.ftl` 简体中文界面。含输入菜单、会话分组、快捷切换和扩展状态。保留终端按键搜索词。
+- `zh-CN.ftl` 简体中文界面。含输入菜单、批量整理、快捷切换和扩展状态。保留终端按键搜索词。
 
 [PROTOCOL]: Update this header on change, then check AGENTS.md

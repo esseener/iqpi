@@ -1,5 +1,5 @@
 //! [INPUT]: 项目、会话、侧栏配置和 Pi 状态。
-//! [OUTPUT]: 绘制两侧面板、渐隐拖动条、边缘拉手、会话标签、整理撤销和版本标识。
+//! [OUTPUT]: 绘制面板、渐隐拉手、会话标签和版本。多选时用操作条替换撤销条。
 //! [POS]: 单会话复用标题栏。金箔描边指向活动标签，玻璃描边提示悬停和拖放。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -72,7 +72,10 @@ impl HubView {
                     .pb(px(4.))
                     .children(workspaces),
             )
-            .children(self.render_sidebar_undo(cx))
+            .children(
+                self.selection_bar(cx)
+                    .or_else(|| self.render_sidebar_undo(cx)),
+            )
             .child(self.render_installation_status(cx))
             .into_any_element()
     }
