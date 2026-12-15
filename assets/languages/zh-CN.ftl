@@ -357,6 +357,8 @@ assistant-voice-personal = 个人助理
 assistant-voice-original = 跟随 Pi
 chat-provider-error = 提供商出错
 chat-response-interrupted = 已停止回复，前面的内容已保留。
+chat-response-limit = 回复达到模型的输出上限，可发送“继续”接着看。
+chat-status-preparing = 正在准备 { $tool }…
 chat-hide-output = 隐藏输出
 chat-show-output = 显示输出
 chat-hide-summary = 隐藏摘要
@@ -712,6 +714,15 @@ dialog-pi-asked = 刚才的问题
 
 ## Chat: the full output of a command
 
+log-output = 输出
+log-arguments = 调用参数
+log-details = 附加数据
+log-exit = 退出码 { $code }
+log-cancelled = 已取消
+log-done = 已完成
+log-failed = 失败
+log-untrusted-path = 仅自动打开 Pi 生成的本地临时日志。
+log-skipped-bytes = 保留了最新的输出，前面省略了 { $count } 字节。
 log-lines = { $count } 行
 log-loading = 正在加载完整日志…
 log-file-gone = 完整日志已不存在（{ $error }）；这里是 pi 返回的内容。

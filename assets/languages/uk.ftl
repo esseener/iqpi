@@ -371,6 +371,8 @@ assistant-voice-personal = Особистий помічник
 assistant-voice-original = Як у Pi
 chat-provider-error = Помилка провайдера
 chat-response-interrupted = Відповідь перервано.
+chat-response-limit = Відповідь досягла ліміту моделі. Напишіть «продовжуй», щоб продовжити.
+chat-status-preparing = Підготовка { $tool }…
 chat-hide-output = Сховати вивід
 chat-show-output = Показати вивід
 chat-hide-summary = Сховати підсумок
@@ -738,6 +740,15 @@ dialog-pi-asked = pi запитав
 
 ## Chat: the full output of a command
 
+log-output = Вивід
+log-arguments = Аргументи
+log-details = Подробиці
+log-exit = Код виходу { $code }
+log-cancelled = Скасовано
+log-done = Завершено
+log-failed = Помилка
+log-untrusted-path = Автоматично відкриваються лише локальні тимчасові журнали Pi.
+log-skipped-bytes = Показано кінець виводу. Пропущено байтів на початку — { $count }.
 log-lines = { $count ->
     [one] { $count } рядок
     [few] { $count } рядки

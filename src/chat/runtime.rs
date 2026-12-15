@@ -1,5 +1,5 @@
 //! [INPUT]: 队列、命令输出、扩展状态与本配置的思考显示偏好。
-//! [OUTPUT]: 配对排队草稿和实际入场顺序。撤回时保留图片。接收命令回执。
+//! [OUTPUT]: 配对队列与草稿。撤回时保留图片。区分命令输出增量和最终回执。
 //! [POS]: 状态只属于本次连接。临时组件不进入历史，不改写用户命名。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -24,6 +24,8 @@ pub(super) struct Runtime {
     pub bash: Option<(String, usize)>,
     pub follow_up: bool,
     pub hide_thinking: Option<bool>,
+    pub stream: stream::Blocks,
+    pub direct: Option<String>,
     queue: [usize; 2],
     drafts: DraftQueues,
     // 队列缩短先于 message_start。撤回队列时不将消息当成已发送。
@@ -103,10 +105,16 @@ impl Runtime {
     }
 
     pub fn finish_delivery(&mut self) {
+        self.direct = None;
         self.delivered.clear();
     }
 
     pub fn resolve_prompt(&mut self, record: &Value) {
+        if self.direct.as_deref() == record["id"].as_str()
+            && (record["success"] == false || record["data"]["disposition"] == "handled")
+        {
+            self.direct = None;
+        }
         if record["data"]["disposition"] != "queued"
             && let Some(id) = record["id"].as_str()
         {
@@ -339,6 +347,7 @@ impl ChatView {
     pub(super) fn start_bash(&mut self, command: Value) {
         let detail = tool_detail(&command);
         let private = command["excludeFromContext"] == true;
+        let log = ToolLog::start(&command["command"]);
         match self.send(command) {
             Ok(id) => {
                 self.runtime.bash = Some((id, self.rows.len()));
@@ -355,10 +364,7 @@ impl ChatView {
                     images: Vec::new(),
                     expanded: Some(true),
                     view: None,
-                    log: ToolLog {
-                        started: Some(Instant::now()),
-                        ..Default::default()
-                    },
+                    log,
                     links: Vec::new(),
                 });
             }
@@ -382,23 +388,9 @@ impl ChatView {
             ..
         }) = self.rows.get_mut(index)
         {
-            let result = &record["data"];
-            let text = result["output"]
-                .as_str()
-                .or_else(|| record["error"].as_str())
-                .unwrap_or_default();
-            *status = if record["success"] == true
-                && result["exitCode"] == 0
-                && result["cancelled"] != true
-            {
-                ToolStatus::Done
-            } else {
-                ToolStatus::Failed
-            };
-            *output = tail_lines(text);
-            log.text = Arc::from(text);
-            log.file = result["fullOutputPath"].as_str().map(PathBuf::from);
-            log.duration_ms = log.started.map(|start| start.elapsed().as_millis() as u64);
+            let error =
+                (record["success"] != true).then(|| record["error"].as_str().unwrap_or_default());
+            (*status, *output) = log.finish_bash(&record["data"], error);
             if self
                 .log_viewer
                 .as_ref()
@@ -427,8 +419,9 @@ impl ChatView {
                 if let Some((id, row)) = &self.runtime.bash
                     && record["id"].as_str() == Some(id)
                     && let Some(delta) = record["delta"].as_str()
-                    && let Some(Row::Tool { output, .. }) = self.rows.get_mut(*row)
+                    && let Some(Row::Tool { output, log, .. }) = self.rows.get_mut(*row)
                 {
+                    log.append(delta);
                     output.push_str(delta);
                     *output = tail_lines(output);
                     changed.push(*row);
@@ -438,7 +431,7 @@ impl ChatView {
                 if record["message"]["role"] == "custom"
                     && record["message"]["display"] == true =>
             {
-                self.push_notice(Tone::Info, sessions::message_text(&record["message"]));
+                self.rows.push(history::extension_row(&record["message"]));
             }
             _ => {}
         }

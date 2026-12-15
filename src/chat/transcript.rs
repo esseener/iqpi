@@ -29,6 +29,9 @@ impl ChatView {
         let Some(item) = self.timeline.item(index) else {
             return div().into_any_element();
         };
+        let heading = matches!(item.kind, timeline::Kind::Step | timeline::Kind::Thoughts)
+            .then(|| self.process_heading(index, item.row, cx))
+            .flatten();
         let index = item.row;
         if item.kind == timeline::Kind::Trail
             && let Some(turn) = self.timeline.turn(index)
@@ -51,7 +54,7 @@ impl ChatView {
         let settings = crate::settings::Settings::get(cx);
         let font_size = px(settings.agent_font_size);
         let line_height = px(settings.agent_line_height());
-        let default_open = details_expanded(cx);
+        let default_open = self.details_open(index, cx);
         let key = |part: &str| SharedString::from(format!("{index}:{part}"));
 
         let content = match row {
@@ -236,6 +239,7 @@ impl ChatView {
                         .child(
                             transcript_column(self.transcript_width)
                                 .overflow_hidden()
+                                .children(heading)
                                 .child(details),
                         )
                         .into_any_element();
@@ -335,9 +339,8 @@ impl ChatView {
                     .as_ref()
                     .map(|call_id| self.render_plugin_view(call_id, name, cx));
                 let plugin_prompt = self.render_plugin_prompt(index, window, cx);
-                let has_details = !output.is_empty() || !images.is_empty();
+                let has_details = !output.is_empty() || !images.is_empty() || log.has_fields();
                 let running = *status == ToolStatus::Running;
-                // 即使展开处理过程，命令原文和日志仍由用户点开。
                 let open = expanded.unwrap_or(default_open) && has_details;
                 let timing = match (running, log.started, log.duration_ms) {
                     (true, Some(started), _) => Some(format!("{} s", started.elapsed().as_secs())),
@@ -345,7 +348,7 @@ impl ChatView {
                     _ => None,
                 };
                 let log_button =
-                    (!log.text.is_empty() || log.file.is_some()).then(|| {
+                    (log.has_output() || log.has_fields()).then(|| {
                         IconButton::new(("tool-log", index), IconName::Terminal)
                             .size(ButtonSize::Compact)
                             .icon_size(IconSize::XSmall)
@@ -430,21 +433,27 @@ impl ChatView {
                     )
                     .when(open, |this| {
                         this.child(
-                            div()
+                            v_flex()
                                 .px(px(8.))
                                 .py(px(6.))
                                 .border_t_1()
                                 .border_color(colors.border_variant)
-                                .child(
-                                    SelectableText::new(
-                                        key("output"),
-                                        SharedString::from(output.clone()),
-                                        &self.selection,
+                                .gap(px(6.))
+                                .when(!output.is_empty(), |container| {
+                                    container.child(
+                                        SelectableText::new(
+                                            key("output"),
+                                            SharedString::from(output.clone()),
+                                            &self.selection,
+                                        )
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted)
+                                        .monospace(),
                                     )
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Muted)
-                                    .monospace(),
-                                )
+                                })
+                                .when(log.has_fields(), |body| {
+                                    body.child(self.tool_fields(index, log, cx))
+                                })
                                 .when(!images.is_empty(), |this| {
                                     this.child(
                                         div().pt(px(6.)).child(thumbnails(index, images, &colors)),
@@ -567,6 +576,30 @@ impl ChatView {
                     .into_any_element()
             }
             Row::Dialog(dialog) => self.render_dialog(index, dialog, cx),
+            Row::Extension { name, text, images } => v_flex()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .gap(px(5.))
+                .when(colors.is_wallpaper_mode(), |row| {
+                    colors.wallpaper_block(row).px(px(12.)).py(px(8.))
+                })
+                .when(!name.is_empty(), |row| {
+                    row.child(
+                        Label::new(name.clone())
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                })
+                .when(!text.is_empty(), |row| {
+                    row.child(
+                        SelectableText::new(key("extension"), text.clone(), &self.selection)
+                            .size(LabelSize::Small),
+                    )
+                })
+                .when(!images.is_empty(), |row| {
+                    row.child(thumbnails(index, images, &colors))
+                })
+                .into_any_element(),
             Row::Unsent { draft, reason } => self.render_unsent(index, draft, reason, cx),
             Row::Notice { tone, text } => {
                 let (icon, color) = match tone {
@@ -617,6 +650,7 @@ impl ChatView {
             .child(
                 transcript_column(self.transcript_width)
                     .gap(px(2.))
+                    .children(heading)
                     .child(content)
                     .children(actions),
             )

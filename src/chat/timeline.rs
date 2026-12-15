@@ -1,5 +1,5 @@
 //! [INPUT]: 原始会话行、Pi 运行状态、用户展开选择和工具交互。
-//! [OUTPUT]: 维护可见行、当前进度短讯和新答复的阅读起点。
+//! [OUTPUT]: 维护可见行和阅读起点。按轮同步切换思考与工具的默认展开状态。
 //! [POS]: RPC、会话搜索与分支一直使用原始行号。折叠不删消息，也不测量隐藏行。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -25,6 +25,7 @@ pub(super) struct Turn {
     pub start: usize,
     offset: usize,
     pub answer: Option<usize>,
+    pub first_detail: Option<usize>,
     pub update: Option<usize>,
     pub tools: usize,
     pub running_tool: Option<usize>,
@@ -254,6 +255,15 @@ impl Timeline {
                         }
                         Kind::Step
                     }
+                    Row::Extension { .. }
+                        if active || turn.answer.is_some_and(|answer| index < answer) =>
+                    {
+                        turn.details = true;
+                        if !turn.open {
+                            continue;
+                        }
+                        Kind::Step
+                    }
                     Row::Dialog(dialog)
                         if dialog.state != dialog::DialogState::Pending
                             && turn.answer.is_some_and(|answer| index < answer) =>
@@ -267,6 +277,10 @@ impl Timeline {
                     _ => Kind::Message,
                 };
                 self.items.push(Item { row: index, kind });
+            }
+            if turn.open {
+                turn.first_detail = (turn.offset..self.items.len())
+                    .find(|i| matches!(self.items[*i].kind, Kind::Step | Kind::Thoughts));
             }
             if !active && turn.answer.is_none() && turn.details {
                 self.items.push(Item {
@@ -393,6 +407,11 @@ impl ChatView {
         }
     }
 
+    /// 用户主动展开一轮时，思考和工具正文同步展开。单项开关仍优先。
+    pub(super) fn details_open(&self, row: usize, cx: &App) -> bool {
+        self.timeline.turn(row).is_some_and(|turn| turn.open) || details_expanded(cx)
+    }
+
     pub(super) fn set_turn_open(&mut self, row: usize, open: bool) {
         let Some(turn) = self.timeline.turn(row) else {
             return;
@@ -407,6 +426,20 @@ impl ChatView {
     pub(super) fn toggle_turn(&mut self, row: usize, cx: &mut Context<Self>) {
         if let Some(turn) = self.timeline.turn(row) {
             self.set_turn_open(row, !turn.open);
+            // 长答复的开关在末尾。只插入上方的行会让用户看不见刚展开的内容。
+            let target = self.timeline.turn(row).and_then(|after| {
+                if after.open {
+                    after.first_detail
+                } else {
+                    self.timeline.position(after.answer.unwrap_or(after.start))
+                }
+            });
+            if let Some(item_ix) = target {
+                self.list_state.scroll_to(gpui::ListOffset {
+                    item_ix,
+                    offset_in_item: px(0.),
+                });
+            }
             cx.notify();
         }
     }
@@ -446,6 +479,7 @@ mod tests {
         assert_eq!(visible(&t), [(0, Kind::Message), (4, Kind::Message)]);
         assert_eq!(t.current().unwrap().tools, 2);
         assert_eq!(t.position(1), None);
+        assert_eq!(t.current().unwrap().first_detail, None);
         let mut history = Timeline::default();
         history.rebuild(&rows, 0, false, false, |_| false);
         assert_eq!(t.items, history.items);
@@ -463,6 +497,7 @@ mod tests {
             ]
         );
         assert_eq!(t.position(4), Some(5));
+        assert_eq!(t.current().unwrap().first_detail, Some(1));
         t.rebuild(&rows, 0, false, true, |_| false);
         assert!(!t.items.iter().any(|item| item.kind == Kind::Thoughts));
         assert_eq!(t.position(4), Some(4));

@@ -1,5 +1,5 @@
 //! [INPUT]: 具有 sessions 权限的插件请求和 Pi 回执。
-//! [OUTPUT]: 校验会话操作。将插件消息和排队回执关联到消息行。
+//! [OUTPUT]: 校验会话操作。按请求编号区分插件提交的首条消息与排队回执。
 //! [POS]: 使用原请求编号回复调用者。展示复用当前会话的附件标签。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 //!
@@ -136,6 +136,8 @@ impl ChatView {
                         message.to_owned().into(),
                         params["mode"] == "followUp",
                     );
+                } else {
+                    self.runtime.direct = Some(id.clone());
                 }
                 self.rows.push(Row::User {
                     display: Default::default(),

@@ -1,5 +1,5 @@
 //! [INPUT]: 轮次索引、原始消息、Pi 活动状态、GPUI 剪贴板与分支入口。
-//! [OUTPUT]: 复制、编辑、按轮展开过程。折叠时用一行显示最近的公开说明。
+//! [OUTPUT]: 复制、编辑、按轮展开过程。首步可直接收起，折叠时显示最近的公开说明。
 //! [POS]: 结果区只复制当前消息正文。活动提示复用会话时钟，不启动轮询。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -58,6 +58,35 @@ impl ChatView {
             }),
         });
         cx.notify();
+    }
+
+    pub(super) fn process_heading(
+        &self,
+        item: usize,
+        row: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let turn = self.timeline.turn(row)?;
+        if turn.first_detail != Some(item) || turn.answer.is_none() {
+            return None;
+        }
+        let long = turn.answer.and_then(|i| self.rows.get(i)).is_some_and(
+            |row| matches!(row, Row::Assistant{text,..} if text.len() > 600 || text.lines().take(12).count() >= 12)
+        );
+        (long || turn.tools >= 4).then(|| {
+            h_flex()
+                .id(("process-heading", turn.start))
+                .gap(px(6.))
+                .child(self.process_toggle(turn, cx))
+                .when(turn.tools > 0, |header| {
+                    header.child(
+                        Label::new(t!("chat-process-tools", count = turn.tools))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                })
+                .into_any_element()
+        })
     }
 
     fn process_toggle(&self, turn: Turn, cx: &mut Context<Self>) -> AnyElement {

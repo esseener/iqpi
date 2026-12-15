@@ -1,5 +1,5 @@
 //! [INPUT]: 单个 Pi RPC 进程、编辑器、壁纸主题和插件事件。
-//! [OUTPUT]: 连接即查询会话、模型和命令。协调可见轮次、图文草稿、命令面板和重载。
+//! [OUTPUT]: 连接即查询会话、模型和命令。同步工具调用、图文草稿、命令面板和重载。
 //! [POS]: 会话限制渲染缓存。内核更新后只重启空闲会话。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -23,9 +23,11 @@ mod plugin_view;
 mod remote;
 mod runtime;
 mod slash;
+mod stream;
 mod submission;
 mod terminal;
 mod timeline;
+mod tool_trace;
 mod transcript;
 mod tree;
 mod usage;
@@ -274,17 +276,7 @@ enum SummaryState {
     Aborted,
 }
 
-/// A tool call's output beyond the row's preview.
-#[derive(Clone, Default)]
-struct ToolLog {
-    /// The latest output pi reported. bash sends its last 2,000 lines or
-    /// 50 KB, whichever is less, and saves the whole output to `file`.
-    text: Arc<str>,
-    /// The complete output, when pi saved it because it was cut.
-    file: Option<PathBuf>,
-    started: Option<Instant>,
-    duration_ms: Option<u64>,
-}
+use tool_trace::ToolLog;
 
 /// The session tree overlay (`/tree`, ⌘⇧T).
 struct TreeView {
@@ -370,6 +362,11 @@ enum Row {
     Unsent {
         draft: text_input::Draft,
         reason: String,
+    },
+    Extension {
+        name: SharedString,
+        text: SharedString,
+        images: Vec<Picture>,
     },
     Notice {
         tone: Tone,
@@ -1359,30 +1356,25 @@ impl ChatView {
                 }
             }
             "message_start" if record["message"]["role"] == "user" => {
-                self.place_delivered(changed, cx);
+                self.place_delivered(&record["message"], changed, cx);
             }
             "message_start" if record["message"]["role"] == "assistant" => {
-                self.finish_streaming(changed);
-                self.rows.push(Row::Assistant {
-                    at: record["message"]["timestamp"].as_i64().or(Some(now_ms())),
-                    text: String::new(),
-                    thinking: Vec::new(),
-                    streaming: true,
-                    calls_tools: false,
-                    error: None,
-                    thought_overrides: BTreeMap::new(),
-                    speed: None,
-                });
-                self.active_assistant = Some(self.rows.len() - 1);
-                self.answer_clock = Some((Instant::now(), None));
+                self.begin_assistant(&record["message"], changed);
             }
             "message_update" => {
                 self.apply_message_update(&record["assistantMessageEvent"], changed)
             }
             "message_end" if record["message"]["role"] == "assistant" => {
+                if self.active_assistant.is_none() {
+                    self.begin_assistant(&record["message"], changed);
+                }
                 self.apply_assistant_end(&record["message"], changed);
             }
+            "message_end" if record["message"]["role"] == "toolResult" => {
+                self.receive_tool_message(&record["message"], changed);
+            }
             "tool_execution_start" => {
+                self.runtime.stream.take_call(&record["toolCallId"]);
                 let name = record["toolName"].as_str().unwrap_or("tool").to_string();
                 let detail = tool_detail(&record["args"]);
                 self.rows.push(Row::Tool {
@@ -1394,10 +1386,7 @@ impl ChatView {
                     images: Vec::new(),
                     expanded: None,
                     view: None,
-                    log: ToolLog {
-                        started: Some(Instant::now()),
-                        ..ToolLog::default()
-                    },
+                    log: ToolLog::start(&record["args"]),
                     links: session_links::collect(
                         self.plugins.read(cx).session_link_rules(),
                         record["toolName"].as_str().unwrap_or_default(),
@@ -1448,18 +1437,7 @@ impl ChatView {
                             links.push(link);
                         }
                     }
-                    let text = content_text(result);
-                    // Live output shows its newest lines; a finished bash
-                    // too, since the end (errors, exit code) matters most.
-                    *output = if !finished || is_shell(name) {
-                        tail_lines(&text)
-                    } else {
-                        preview_lines(&text)
-                    };
-                    log.text = Arc::from(text);
-                    if let Some(file) = result["details"]["fullOutputPath"].as_str() {
-                        log.file = Some(PathBuf::from(file));
-                    }
+                    *output = log.record(result, !finished || is_shell(name));
                     if finished {
                         log.duration_ms = record["durationMs"].as_u64().or_else(|| {
                             log.started
@@ -2443,7 +2421,7 @@ impl ChatView {
     }
 
     fn toggle_thought(&mut self, row: usize, thought: usize, cx: &mut Context<Self>) {
-        let default = details_expanded(cx);
+        let default = self.details_open(row, cx);
         if let Some(Row::Assistant {
             thought_overrides, ..
         }) = self.rows.get_mut(row)
@@ -2456,7 +2434,7 @@ impl ChatView {
     }
 
     fn toggle_tool(&mut self, row: usize, cx: &mut Context<Self>) {
-        let default = details_expanded(cx);
+        let default = self.details_open(row, cx);
         if let Some(Row::Tool { expanded, .. }) = self.rows.get_mut(row) {
             *expanded = Some(!expanded.unwrap_or(default));
             self.invalidate_row(row);
@@ -2483,17 +2461,9 @@ impl ChatView {
         let Some(Row::Assistant { text, thinking, .. }) = self.rows.get_mut(index) else {
             return;
         };
-        let delta = event["delta"].as_str().unwrap_or_default();
-        match event["type"].as_str() {
-            Some("text_delta") => text.push_str(delta),
-            Some("thinking_start") => thinking.push(String::new()),
-            Some("thinking_delta") => match thinking.last_mut() {
-                Some(block) => block.push_str(delta),
-                None => thinking.push(delta.to_string()),
-            },
-            _ => return,
+        if self.runtime.stream.apply(event, text, thinking) {
+            changed.push(index);
         }
-        changed.push(index);
     }
 
     /// `message_end` carries the authoritative message; it replaces whatever
@@ -2530,6 +2500,7 @@ impl ChatView {
             }
         }
         *calls_tools = has_tool_call(message);
+        self.runtime.stream.complete(message);
         *error = finish_reply_text(text, final_text, message);
         if !final_thinking.is_empty() {
             *thinking = final_thinking;
@@ -2540,6 +2511,7 @@ impl ChatView {
 
     // 中止或进程退出时，Pi 可能没有发出最后一个工具结束事件。
     fn finish_tools(&mut self, changed: &mut Vec<usize>) {
+        self.append_interrupted_calls();
         let start = self.timeline.current().map_or(0, |turn| turn.start);
         for (index, row) in self.rows.iter_mut().enumerate().skip(start) {
             if let Row::Tool {
@@ -2555,6 +2527,7 @@ impl ChatView {
     }
 
     fn finish_streaming(&mut self, changed: &mut Vec<usize>) {
+        self.runtime.stream.reset_blocks();
         self.answer_clock = None;
         if let Some(index) = self.active_assistant.take()
             && let Some(Row::Assistant { streaming, .. }) = self.rows.get_mut(index)
@@ -2611,6 +2584,7 @@ impl ChatView {
             *status = ToolStatus::Failed;
             changed.push(row);
         }
+        self.append_interrupted_calls();
         let hide_thinking = self.runtime.hide_thinking;
         self.runtime = runtime::Runtime::default();
         self.runtime.hide_thinking = hide_thinking;
@@ -2688,6 +2662,9 @@ impl ChatView {
             return Some(t!("chat-status-running", tool = name));
         }
         let streaming = self.active_assistant.and_then(|index| self.rows.get(index));
+        if let Some(name) = &self.runtime.stream.preparing {
+            return Some(t!("chat-status-preparing", tool = name));
+        }
         Some(match streaming {
             Some(Row::Assistant { text, .. }) if !text.is_empty() => t!("chat-status-writing"),
             Some(Row::Assistant { thinking, .. })
@@ -3036,6 +3013,7 @@ fn stop_error(message: &Value) -> Option<String> {
                 .map_or_else(|| t!("chat-provider-error"), str::to_string),
         ),
         Some("aborted") => Some(t!("chat-response-interrupted")),
+        Some("length") => Some(t!("chat-response-limit")),
         _ => None,
     }
 }
@@ -3235,7 +3213,7 @@ fn format_tokens(tokens: u64) -> String {
 }
 
 fn content_text(result: &Value) -> String {
-    if let Some(text) = result.as_str() {
+    if let Some(text) = result.as_str().or_else(|| result["content"].as_str()) {
         return text.to_string();
     }
     result["content"]
@@ -3262,7 +3240,7 @@ fn tool_detail(args: &Value) -> String {
         .find_map(|key| args[*key].as_str())
         .map(|value| value.lines().next().unwrap_or_default().to_string())
         .unwrap_or_else(|| {
-            if args.is_null() {
+            if args.is_null() || args.as_object().is_some_and(|a| a.is_empty()) {
                 String::new()
             } else {
                 args.to_string()

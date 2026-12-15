@@ -233,6 +233,8 @@ impl ChatView {
                 if steering {
                     self.runtime
                         .track(&id, previous_len, draft.clone(), follow_up);
+                } else {
+                    self.runtime.direct = Some(id.clone());
                 }
                 let has_attachments = !with_images && draft.content.trim() != message;
                 self.first_user_title.get_or_insert_with(|| {

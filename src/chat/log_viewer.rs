@@ -1,17 +1,43 @@
-//! The log of one tool call in an overlay: live while the command runs,
-//! the complete output once it ends (from the file pi saves when it cuts
-//! long output).
+//! [INPUT]: 工具行保留的输出、调用参数、附加数据与 Pi 临时日志路径。
+//! [OUTPUT]: 按页查看和复制工具记录。仅为输出页异步加载本机 Pi 日志。
+//! [POS]: 预览行与弹层共用原始记录。切页时取消旧读取，防止回执覆盖其他页。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 use gpui::relative;
 
 use super::*;
 
 pub(super) const LOG_CONTEXT: &str = "ToolLog";
-/// The tail of a log file larger than this is shown.
-const MAX_FILE_BYTES: u64 = 16 << 20;
+const MAX_FILE_BYTES: u64 = tool_trace::MAX_LOG_BYTES as u64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Output,
+    Arguments,
+    Details,
+}
+
+impl Page {
+    fn label(self) -> String {
+        match self {
+            Self::Output => t!("log-output"),
+            Self::Arguments => t!("log-arguments"),
+            Self::Details => t!("log-details"),
+        }
+    }
+
+    fn available(self, log: &ToolLog) -> bool {
+        match self {
+            Self::Output => log.has_output(),
+            Self::Arguments => !log.arguments.is_empty(),
+            Self::Details => !log.details.is_empty(),
+        }
+    }
+}
 
 pub(super) struct LogViewer {
     pub row: usize,
+    page: Page,
     lines: Vec<SharedString>,
     /// The row text the lines were split from; `None` once they come from
     /// the log file.
@@ -28,22 +54,68 @@ pub(super) struct LogViewer {
 }
 
 impl ChatView {
+    pub(super) fn tool_fields(&self, row: usize, log: &ToolLog, cx: &Context<Self>) -> gpui::Div {
+        let pages = [Page::Arguments, Page::Details]
+            .into_iter()
+            .filter(|page| page.available(log))
+            .map(|page| {
+                Button::new(
+                    (
+                        match page {
+                            Page::Arguments => "tool-arguments",
+                            _ => "tool-details",
+                        },
+                        row,
+                    ),
+                    page.label(),
+                )
+                .size(ButtonSize::Compact)
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.show_log(row, page, window, cx)),
+                )
+            });
+        h_flex()
+            .gap(px(4.))
+            .children(pages)
+            .when_some(log.outcome(), |bar, text| {
+                bar.child(Label::new(text).size(LabelSize::XSmall).color(Color::Muted))
+            })
+    }
+
     pub(super) fn open_log(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Row::Tool { log, .. }) = self.rows.get(row) else {
+            return;
+        };
+        let page = [Page::Output, Page::Arguments, Page::Details]
+            .into_iter()
+            .find(|page| page.available(log))
+            .unwrap_or(Page::Output);
+        self.show_log(row, page, window, cx);
+    }
+
+    fn show_log(&mut self, row: usize, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Row::Tool { status, log, .. }) = self.rows.get(row) else {
             return;
         };
-        let load_file = *status != ToolStatus::Running && log.file.is_some();
+        let load_file =
+            page == Page::Output && *status != ToolStatus::Running && log.file.is_some();
+        let alignment = if page == Page::Output && *status == ToolStatus::Running {
+            ListAlignment::Bottom
+        } else {
+            ListAlignment::Top
+        };
         let focus = cx.focus_handle();
         window.focus(&focus);
         self.log_viewer = Some(LogViewer {
             row,
+            page,
             lines: Vec::new(),
             source: None,
             text: Arc::from(""),
             loading: false,
             cut_bytes: 0,
             error: None,
-            list: ListState::new(0, ListAlignment::Bottom, px(400.)),
+            list: ListState::new(0, alignment, px(400.)),
             focus,
             _load: Task::ready(()),
         });
@@ -73,17 +145,32 @@ impl ChatView {
         let Some(Row::Tool { log, .. }) = self.rows.get(viewer.row) else {
             return;
         };
-        if viewer.loading
-            || (viewer.source.is_none() && !viewer.lines.is_empty())
-            || viewer
-                .source
-                .as_ref()
-                .is_some_and(|source| Arc::ptr_eq(source, &log.text))
+        if viewer.loading || (viewer.source.is_none() && !viewer.lines.is_empty()) {
+            return;
+        }
+        let text = match viewer.page {
+            Page::Output if !log.live().is_empty() => {
+                if viewer.text.len() == log.live().len() && viewer.cut_bytes == log.omitted as u64 {
+                    return;
+                }
+                viewer.cut_bytes = log.omitted as u64;
+                Arc::from(log.live())
+            }
+            Page::Output => {
+                viewer.cut_bytes = log.omitted as u64;
+                log.text.clone()
+            }
+            Page::Arguments => log.arguments.clone(),
+            Page::Details => log.details.clone(),
+        };
+        if viewer
+            .source
+            .as_ref()
+            .is_some_and(|source| Arc::ptr_eq(source, &text))
         {
             return;
         }
-        let lines: Vec<SharedString> = log
-            .text
+        let lines: Vec<SharedString> = text
             .lines()
             .map(|line| SharedString::from(line.to_string()))
             .collect();
@@ -101,8 +188,8 @@ impl ChatView {
             viewer.list.reset(lines.len());
         }
         viewer.lines = lines;
-        viewer.text = log.text.clone();
-        viewer.source = Some(log.text.clone());
+        viewer.text = text.clone();
+        viewer.source = Some(text);
     }
 
     /// Reads the complete output pi saved, in the background.
@@ -116,13 +203,23 @@ impl ChatView {
         let Some(file) = log.file.clone() else {
             return;
         };
+        if viewer.page != Page::Output || viewer.loading {
+            return;
+        }
+        if !pi_log_path(&file) {
+            viewer.error = Some(t!("log-untrusted-path"));
+            return;
+        }
         viewer.loading = true;
         let row = viewer.row;
         let read = cx.background_spawn(async move { read_tail(&file) });
         viewer._load = cx.spawn(async move |this, cx| {
             let result = read.await;
             this.update(cx, |this, cx| {
-                let Some(viewer) = this.log_viewer.as_mut().filter(|viewer| viewer.row == row)
+                let Some(viewer) = this
+                    .log_viewer
+                    .as_mut()
+                    .filter(|viewer| viewer.row == row && viewer.page == Page::Output)
                 else {
                     return;
                 };
@@ -173,10 +270,11 @@ impl ChatView {
         let row = viewer.row;
 
         let mut facts = vec![match status {
-            ToolStatus::Running => "running".to_string(),
-            ToolStatus::Done => "done".to_string(),
-            ToolStatus::Failed => "failed".to_string(),
+            ToolStatus::Running => t!("titlebar-working"),
+            ToolStatus::Done => t!("log-done"),
+            ToolStatus::Failed => t!("log-failed"),
         }];
+        facts.extend(log.outcome());
         match (running, log.started, log.duration_ms) {
             (true, Some(started), _) => {
                 facts.push(t!("duration-s", seconds = started.elapsed().as_secs()))
@@ -187,10 +285,17 @@ impl ChatView {
         facts.push(t!("log-lines", count = viewer.lines.len()));
 
         // Where the text shown comes from, when it is not everything.
-        let note = if viewer.loading {
+        let note = if viewer.page != Page::Output {
+            None
+        } else if viewer.loading {
             Some(t!("log-loading"))
         } else if let Some(error) = &viewer.error {
             Some(t!("log-file-gone", error = error))
+        } else if viewer.cut_bytes > 0 && viewer.source.is_some() {
+            Some(t!(
+                "log-skipped-bytes",
+                count = viewer.cut_bytes.to_string()
+            ))
         } else if viewer.cut_bytes > 0 {
             Some(t!(
                 "log-showing-the-end",
@@ -283,10 +388,7 @@ impl ChatView {
                         .w(px(980.))
                         .max_w(relative(0.94))
                         .h(relative(0.86))
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(colors.border)
-                        .bg(colors.editor_background)
+                        .map(|el| colors.popup_with_radius(el, 18.))
                         .shadow_lg()
                         .overflow_hidden()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -298,7 +400,9 @@ impl ChatView {
                                 .py(px(8.))
                                 .border_b_1()
                                 .border_color(colors.border_variant)
-                                .bg(colors.panel_background)
+                                .when(!colors.is_wallpaper_mode(), |el| {
+                                    el.bg(colors.panel_background)
+                                })
                                 .child(match status {
                                     ToolStatus::Running => Spinner::new()
                                         .size(IconSize::XSmall)
@@ -373,6 +477,38 @@ impl ChatView {
                                 )
                                 .child(Label::new(note).size(LabelSize::XSmall).color(Color::Muted))
                         }))
+                        .when(
+                            !log.arguments.is_empty() || !log.details.is_empty(),
+                            |panel| {
+                                panel.child(
+                                    h_flex()
+                                        .flex_none()
+                                        .px(px(10.))
+                                        .py(px(4.))
+                                        .gap(px(5.))
+                                        .children(
+                                            [Page::Output, Page::Arguments, Page::Details]
+                                                .into_iter()
+                                                .filter(|page| {
+                                                    *page == Page::Output || page.available(log)
+                                                })
+                                                .map(|page| {
+                                                    Button::new(
+                                                        ("log-page", page as usize),
+                                                        page.label(),
+                                                    )
+                                                    .size(ButtonSize::Compact)
+                                                    .toggle_state(viewer.page == page)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.show_log(row, page, window, cx)
+                                                        },
+                                                    ))
+                                                }),
+                                        ),
+                                )
+                            },
+                        )
                         .child(body),
                 )
                 .into_any_element(),
@@ -380,17 +516,43 @@ impl ChatView {
     }
 }
 
-/// The file, or its last `MAX_FILE_BYTES` and how many bytes came before.
+// 历史可由外部导入。只允许 Pi 在系统临时目录直接创建的命令日志。
+fn pi_log_path(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let local = std::env::temp_dir();
+    if parent != local
+        && !(cfg!(windows) && parent.as_os_str().eq_ignore_ascii_case(local.as_os_str()))
+    {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    name.strip_prefix("pi-bash-")
+        .or_else(|| name.strip_prefix("pi-powershell-"))
+        .and_then(|s| s.strip_suffix(".log"))
+        .is_some_and(|id| {
+            (8..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+        })
+}
+
+/// 读取最后一段日志，保留已跳过的字节数。
 fn read_tail(path: &Path) -> Result<(String, u64), String> {
     use std::io::{Read as _, Seek as _, SeekFrom};
 
+    if !pi_log_path(path) || !path.symlink_metadata().is_ok_and(|info| info.is_file()) {
+        return Err(t!("log-untrusted-path"));
+    }
     let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
     let size = file.metadata().map_err(|error| error.to_string())?.len();
     let skip = size.saturating_sub(MAX_FILE_BYTES);
     file.seek(SeekFrom::Start(skip))
         .map_err(|error| error.to_string())?;
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
+    file.take(MAX_FILE_BYTES)
+        .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;
     let mut text = String::from_utf8_lossy(&bytes).into_owned();
     // Start at a whole line when the head was skipped.
@@ -415,8 +577,41 @@ fn open_log_in_editor(file: Option<&Path>, text: &str) {
             .map(|age| age.as_millis())
             .unwrap_or_default()
     ));
-    match std::fs::write(&path, text) {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options
+        .open(&path)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()))
+    {
         Ok(()) => crate::platform::open_in_editor(&path),
         Err(error) => eprintln!("iqpi: could not write {}: {error}", path.display()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn imported_tool_results_cannot_select_arbitrary_log_files() {
+        let temp = std::env::temp_dir();
+        let name = "pi-bash-abcdef0123456789.log";
+        assert!(pi_log_path(&temp.join(name)));
+        assert!(pi_log_path(
+            &temp.join("pi-powershell-abcdef0123456789.log")
+        ));
+        for path in [
+            temp.join("notes.txt"),
+            temp.join("pi-bash-file.log"),
+            temp.join("..").join(name),
+            temp.join("other").join(name),
+            PathBuf::from(name),
+        ] {
+            assert!(!pi_log_path(&path));
+        }
     }
 }

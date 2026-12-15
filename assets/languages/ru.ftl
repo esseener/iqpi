@@ -371,6 +371,8 @@ assistant-voice-personal = Личный помощник
 assistant-voice-original = Как в Pi
 chat-provider-error = Ошибка провайдера
 chat-response-interrupted = Ответ прерван.
+chat-response-limit = Достигнут предел длины ответа. Напишите «продолжай», чтобы продолжить.
+chat-status-preparing = Подготовка { $tool }…
 chat-hide-output = Скрыть вывод
 chat-show-output = Показать вывод
 chat-hide-summary = Скрыть сводку
@@ -738,6 +740,15 @@ dialog-pi-asked = pi спросил
 
 ## Chat: the full output of a command
 
+log-output = Вывод
+log-arguments = Аргументы
+log-details = Подробности
+log-exit = Код выхода { $code }
+log-cancelled = Отменено
+log-done = Готово
+log-failed = Ошибка
+log-untrusted-path = Автоматически открываются только локальные временные журналы Pi.
+log-skipped-bytes = Показан конец вывода. Пропущено байт в начале — { $count }.
 log-lines = { $count ->
     [one] { $count } строка
     [few] { $count } строки

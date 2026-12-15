@@ -371,6 +371,8 @@ assistant-voice-personal = Osobisty asystent
 assistant-voice-original = Domyślny Pi
 chat-provider-error = Błąd dostawcy
 chat-response-interrupted = Odpowiedź przerwana.
+chat-response-limit = Odpowiedź osiągnęła limit modelu. Napisz „kontynuuj”, aby ją wznowić.
+chat-status-preparing = Przygotowywanie { $tool }…
 chat-hide-output = Ukryj wynik
 chat-show-output = Pokaż wynik
 chat-hide-summary = Ukryj podsumowanie
@@ -738,6 +740,15 @@ dialog-pi-asked = pi zapytał
 
 ## Chat: the full output of a command
 
+log-output = Wynik
+log-arguments = Argumenty
+log-details = Szczegóły
+log-exit = Kod zakończenia { $code }
+log-cancelled = Anulowano
+log-done = Ukończono
+log-failed = Niepowodzenie
+log-untrusted-path = Automatycznie otwierają się tylko lokalne dzienniki tymczasowe Pi.
+log-skipped-bytes = Wyświetlono najnowszy wynik. Pominięto bajty na początku ({ $count }).
 log-lines = { $count ->
     [one] { $count } wiersz
     [few] { $count } wiersze

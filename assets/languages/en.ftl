@@ -380,6 +380,8 @@ assistant-voice-personal = Personal assistant
 assistant-voice-original = Pi default
 chat-provider-error = Provider error
 chat-response-interrupted = Response interrupted.
+chat-response-limit = The reply reached the model’s output limit. Send “continue” to resume.
+chat-status-preparing = Preparing { $tool }…
 chat-hide-output = Hide output
 chat-show-output = Show output
 chat-hide-summary = Hide summary
@@ -743,6 +745,15 @@ dialog-pi-asked = pi asked
 
 ## Chat: the full output of a command
 
+log-output = Output
+log-arguments = Arguments
+log-details = Details
+log-exit = Exit code { $code }
+log-cancelled = Cancelled
+log-done = Completed
+log-failed = Failed
+log-untrusted-path = Only local temporary logs created by Pi open automatically.
+log-skipped-bytes = Showing the latest output. Skipped { $count } bytes at the beginning.
 log-lines = { $count ->
     [one] { $count } line
    *[other] { $count } lines

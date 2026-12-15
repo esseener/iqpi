@@ -1,18 +1,17 @@
 //! [INPUT]: Pi 历史消息、增量行号和会话链接规则。
-//! [OUTPUT]: 插入历史。按 Pi 接收顺序定位队列消息，校正行号。索引标题和会话链接。
+//! [OUTPUT]: 插入历史与完整工具记录。按 Pi 接收顺序定位队列消息，校正行号。
 //! [POS]: 全量载入时扫描一次，流式更新只访问变化的行。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use gpui::{AppContext, Context, SharedString};
 use serde_json::{Value, json};
 
 use super::{
-    ChatView, Row, SummaryKind, SummaryState, Tone, ToolLog, ToolStatus, assistant_blocks,
-    content_text, is_shell, preview_lines, stop_error, tail_lines, tool_detail,
+    ChatView, Row, SummaryKind, SummaryState, ToolLog, ToolStatus, assistant_blocks, is_shell,
+    stop_error, tool_detail,
 };
 use crate::attachments::{self, Picture};
 use crate::session_links::{self, LinkState, SessionLinkRule};
@@ -113,8 +112,18 @@ impl ChatView {
         (&mut self.rows, positions)
     }
 
-    pub(super) fn place_delivered(&mut self, changed: &mut Vec<usize>, cx: &mut Context<Self>) {
+    pub(super) fn place_delivered(
+        &mut self,
+        message: &Value,
+        changed: &mut Vec<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.runtime.direct.take().is_some() {
+            return;
+        }
         let Some(from) = self.runtime.next_delivered() else {
+            // 例如 Pi 扩展通过 sendUserMessage 追加的提问，壳内没有预先插入的气泡。
+            self.rows.push(user_row(message));
             return;
         };
         let (rows, positions) = self.indexed_rows();
@@ -175,6 +184,31 @@ impl ChatView {
     }
 }
 
+pub(super) fn extension_row(message: &Value) -> Row {
+    Row::Extension {
+        name: SharedString::from(
+            message["customType"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+        ),
+        text: SharedString::from(sessions::message_text(message)),
+        images: Picture::from_content(&message["content"]),
+    }
+}
+
+fn user_row(message: &Value) -> Row {
+    let text = sessions::message_text(message);
+    Row::User {
+        display: Default::default(),
+        at: message["timestamp"].as_i64(),
+        images: Picture::of_message(&message["content"], sessions::split_skill_blocks(&text).1),
+        text: SharedString::from(text),
+        steering: false,
+        follow_up: false,
+    }
+}
+
 /// Rebuilds rows from `get_messages`. Tool calls come from the assistant's
 /// `toolCall` blocks and are completed by the matching `toolResult` message,
 /// the same shape the live stream produces from `tool_execution_*` events.
@@ -183,21 +217,7 @@ pub(super) fn history_rows(messages: &[Value], link_rules: &[SessionLinkRule]) -
     let mut tool_rows = HashMap::new();
     for message in messages {
         match message["role"].as_str().unwrap_or_default() {
-            "user" => {
-                let text = sessions::message_text(message);
-                rows.push(Row::User {
-                    display: Default::default(),
-                    at: message["timestamp"].as_i64(),
-                    // Not the paths a skill's instructions mention.
-                    images: Picture::of_message(
-                        &message["content"],
-                        sessions::split_skill_blocks(&text).1,
-                    ),
-                    text: SharedString::from(text),
-                    steering: false,
-                    follow_up: false,
-                })
-            }
+            "user" => rows.push(user_row(message)),
             "assistant" => {
                 let (text, thinking) = assistant_blocks(message);
                 let error = stop_error(message);
@@ -233,7 +253,7 @@ pub(super) fn history_rows(messages: &[Value], link_rules: &[SessionLinkRule]) -
                         images: Vec::new(),
                         expanded: None,
                         view: None,
-                        log: ToolLog::default(),
+                        log: ToolLog::replay(&block["arguments"]),
                     });
                     if let Some(id) = block["id"].as_str() {
                         tool_rows.insert(id.to_string(), rows.len() - 1);
@@ -243,17 +263,21 @@ pub(super) fn history_rows(messages: &[Value], link_rules: &[SessionLinkRule]) -
             "toolResult" => {
                 let index = message["toolCallId"]
                     .as_str()
-                    .and_then(|id| tool_rows.get(id).copied());
-                if let Some(index) = index
-                    && let Some(Row::Tool {
-                        name,
-                        status,
-                        output,
-                        images,
-                        log,
-                        links,
-                        ..
-                    }) = rows.get_mut(index)
+                    .and_then(|id| tool_rows.remove(id))
+                    .unwrap_or_else(|| {
+                        // 压缩和导入的历史可能从工具结果开始。缺少调用也保留结果。
+                        rows.push(super::tool_trace::result_row(message));
+                        rows.len() - 1
+                    });
+                if let Some(Row::Tool {
+                    name,
+                    status,
+                    output,
+                    images,
+                    log,
+                    links,
+                    ..
+                }) = rows.get_mut(index)
                 {
                     for link in
                         session_links::collect(link_rules, name, &Value::Null, &message["details"])
@@ -262,16 +286,8 @@ pub(super) fn history_rows(messages: &[Value], link_rules: &[SessionLinkRule]) -
                             links.push(link);
                         }
                     }
-                    let text = content_text(message);
-                    *output = if is_shell(name) {
-                        tail_lines(&text)
-                    } else {
-                        preview_lines(&text)
-                    };
-                    log.text = Arc::from(text);
-                    log.file = message["details"]["fullOutputPath"]
-                        .as_str()
-                        .map(PathBuf::from);
+                    *output = log.record(message, is_shell(name));
+                    log.duration_ms = message["durationMs"].as_u64();
                     *images = Picture::from_content(&message["content"]);
                     *status = if message["isError"].as_bool() == Some(true) {
                         ToolStatus::Failed
@@ -281,7 +297,8 @@ pub(super) fn history_rows(messages: &[Value], link_rules: &[SessionLinkRule]) -
                 }
             }
             "bashExecution" => {
-                let text = message["output"].as_str().unwrap_or_default();
+                let mut log = ToolLog::replay(&message["command"]);
+                let (status, output) = log.finish_bash(message, None);
                 rows.push(Row::Tool {
                     manual: true,
                     name: if message["excludeFromContext"] == true {
@@ -290,20 +307,12 @@ pub(super) fn history_rows(messages: &[Value], link_rules: &[SessionLinkRule]) -
                         "bash".to_string()
                     },
                     detail: tool_detail(&json!({ "command": message["command"] })),
-                    status: if message["exitCode"].as_i64() == Some(0) {
-                        ToolStatus::Done
-                    } else {
-                        ToolStatus::Failed
-                    },
-                    output: tail_lines(text),
+                    status,
+                    output,
                     images: Vec::new(),
                     expanded: None,
                     view: None,
-                    log: ToolLog {
-                        text: Arc::from(text),
-                        file: message["fullOutputPath"].as_str().map(PathBuf::from),
-                        ..ToolLog::default()
-                    },
+                    log,
                     links: Vec::new(),
                 })
             }
@@ -323,10 +332,7 @@ pub(super) fn history_rows(messages: &[Value], link_rules: &[SessionLinkRule]) -
                 tokens_after: None,
                 expanded: false,
             }),
-            "custom" if message["display"].as_bool() == Some(true) => rows.push(Row::Notice {
-                tone: Tone::Info,
-                text: sessions::message_text(message),
-            }),
+            "custom" if message["display"] == true => rows.push(extension_row(message)),
             _ => {}
         }
     }
@@ -344,6 +350,32 @@ pub(super) fn history_rows(messages: &[Value], link_rules: &[SessionLinkRule]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imported_partial_history_keeps_orphan_results_and_public_extension_content() {
+        let rows = history_rows(
+            &[
+                json!({"role":"custom","customType":"private","display":false,"content":"internal"}),
+                json!({"role":"custom","customType":"card","display":true,"content":[
+                    {"type":"text","text":"公开提示"},
+                    {"type":"image","mimeType":"image/png","data":"iVBORw=="}
+                ]}),
+                json!({"role":"toolResult","toolName":"clock","toolCallId":"x","content":"12:00","durationMs":321,"details":{"weekday":3}}),
+                json!({"role":"bashExecution","command":"pwd","exitCode":2,"output":"bad directory"}),
+            ],
+            &[],
+        );
+        assert_eq!(rows.len(), 3);
+        assert!(
+            matches!(&rows[0], Row::Extension {name,text,images} if name=="card" && text=="公开提示" && images.len()==1)
+        );
+        assert!(
+            matches!(&rows[1], Row::Tool {name,output,log,..} if name=="clock" && output=="12:00" && log.duration_ms==Some(321) && log.details.contains("weekday"))
+        );
+        assert!(
+            matches!(&rows[2], Row::Tool {status:ToolStatus::Failed,log,..} if log.exit_code==Some(2) && log.arguments.as_ref()=="pwd")
+        );
+    }
 
     #[test]
     fn queued_message_follows_the_previous_answer_without_moving_tool_references() {
