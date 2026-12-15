@@ -1,21 +1,49 @@
+//! [INPUT]: 启动配置、PATH、子进程、配置文件及 JSONL 传输。
+//! [OUTPUT]: 核对接口清单，按助理口吻与会话轮换范围启动 RPC。按需调用 Pi 自带模块。
+//! [POS]: 所有 Pi 子进程复用启动配置的环境。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 //! Installed pi: discovery, version gating and starting `pi --mode rpc`.
 //!
 //! Everything here blocks; call it from a background task.
 
+pub(crate) mod capabilities;
+mod process;
+pub(crate) mod registry;
+pub(crate) mod sdk;
+pub(crate) mod session_import;
+pub(crate) mod settings_file;
+pub(crate) mod terminal;
+pub(crate) mod trust;
+
+pub(crate) use process::{run_captured, run_with_timeout};
+
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::RwLock;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures::channel::mpsc;
 
 use crate::jsonl::{JsonlMessage, JsonlProcess};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 设置页和模型选择器共用显示名，命令与配置文件始终使用原值。
+pub fn thinking_level_name(level: &str) -> String {
+    match level {
+        "off" => t!("pi-level-off"),
+        "minimal" => t!("pi-level-minimal"),
+        "low" => t!("pi-level-low"),
+        "medium" => t!("pi-level-medium"),
+        "high" => t!("pi-level-high"),
+        "xhigh" => t!("pi-level-xhigh"),
+        "max" => t!("pi-level-max"),
+        value => value.to_owned(),
+    }
+}
 
 /// Where `node` lives when it is not next to pi (mise, fnm, or pi's own
 /// installer with the user's node), by pi executable: each setup can run
@@ -141,11 +169,35 @@ fn bundled_agent_directory() -> Option<PathBuf> {
 }
 
 impl Launch {
+    /// 与 Pi 的命令行约定一致。独立的 -- 后是消息，不能再覆盖配置。
+    pub fn directory_arg(&self, flag: &str) -> Option<PathBuf> {
+        let mut args = self.args.iter().take_while(|arg| arg.as_str() != "--");
+        let mut result = None;
+        while let Some(name) = args.next() {
+            if name == flag {
+                result = args
+                    .next()
+                    .filter(|arg| !arg.is_empty())
+                    .map(|arg| crate::setups::expand(arg));
+            }
+        }
+        result
+    }
+
+    fn explicit_agent_dir(&self) -> Option<PathBuf> {
+        self.directory_arg("--agent-dir")
+            .or_else(|| self.agent_dir.clone())
+    }
+
     /// Returns `<exe_dir>/agent` when this launch uses iqpi's isolated
     /// default agent directory instead of an explicit `agent_dir` or
     /// `PI_CODING_AGENT_DIR`.
     pub fn isolated_agent_directory(&self) -> Option<PathBuf> {
-        if self.agent_dir.is_some() || self.variable("PI_CODING_AGENT_DIR").is_some() {
+        if self.explicit_agent_dir().is_some()
+            || self
+                .variable("PI_CODING_AGENT_DIR")
+                .is_some_and(|d| !d.is_empty())
+        {
             return None;
         }
         bundled_agent_directory()
@@ -155,9 +207,12 @@ impl Launch {
     /// one the environment names, else `<exe_dir>/agent` when present, else
     /// `~/.pi/agent`.
     pub fn agent_directory(&self) -> Option<PathBuf> {
-        self.agent_dir
-            .clone()
-            .or_else(|| self.variable("PI_CODING_AGENT_DIR").map(PathBuf::from))
+        self.explicit_agent_dir()
+            .or_else(|| {
+                self.variable("PI_CODING_AGENT_DIR")
+                    .filter(|s| !s.is_empty())
+                    .map(|s| crate::setups::expand(&s.to_string_lossy()))
+            })
             .or_else(bundled_agent_directory)
             .or_else(|| crate::sessions::home_directory().map(|home| home.join(".pi/agent")))
     }
@@ -166,17 +221,20 @@ impl Launch {
     pub fn variable(&self, name: &str) -> Option<OsString> {
         self.env
             .iter()
-            .find(|(key, _)| key == name)
+            .rev()
+            .find(|(key, _)| key == name || cfg!(windows) && key.eq_ignore_ascii_case(name))
             .map(|(_, value)| OsString::from(value))
             .or_else(|| std::env::var_os(name))
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Installation {
     pub executable: PathBuf,
     pub version: Version,
     pub launch: Launch,
+    pub capabilities: std::sync::Arc<capabilities::Capabilities>,
+    pub stamp: capabilities::Stamp,
 }
 
 impl Installation {
@@ -197,20 +255,28 @@ impl Installation {
     /// The variables `command` sets, for the places that start pi another
     /// way (the login runs in a pseudo-terminal).
     pub fn environment(&self) -> Vec<(String, OsString)> {
-        let mut environment = vec![(
-            "PATH".to_string(),
-            path_with_executable_dir(&self.executable),
-        )];
+        self.launch.environment(&self.executable)
+    }
+}
+
+impl Launch {
+    fn environment(&self, executable: &Path) -> Vec<(String, OsString)> {
+        let mut environment = vec![("PATH".to_string(), path_with_executable_dir(executable))];
         // The variable, not `--agent-dir`: every supported pi reads it.
-        if let Some(agent_dir) = &self.launch.agent_dir {
-            environment.push(("PI_CODING_AGENT_DIR".to_string(), agent_dir.into()));
-        } else if let Some(agent_dir) = self.launch.isolated_agent_directory() {
+        let agent_dir = self
+            .explicit_agent_dir()
+            .or_else(|| self.isolated_agent_directory());
+        if let Some(agent_dir) = &agent_dir {
             environment.push(("PI_CODING_AGENT_DIR".to_string(), agent_dir.into()));
         }
         environment.extend(
-            self.launch
-                .env
+            self.env
                 .iter()
+                .filter(|(key, _)| {
+                    agent_dir.is_none()
+                        || !(key == "PI_CODING_AGENT_DIR"
+                            || cfg!(windows) && key.eq_ignore_ascii_case("PI_CODING_AGENT_DIR"))
+                })
                 .map(|(name, value)| (name.clone(), OsString::from(value))),
         );
         environment
@@ -290,7 +356,7 @@ pub fn check_installation(launch: &Launch) -> Result<Installation, CheckError> {
     let output = run_with_timeout(
         version_command
             .arg("--version")
-            .env("PATH", path_with_executable_dir(&executable)),
+            .envs(launch.environment(&executable)),
         COMMAND_TIMEOUT,
     )
     .map_err(|details| CheckError::VersionUnreadable {
@@ -303,7 +369,10 @@ pub fn check_installation(launch: &Launch) -> Result<Installation, CheckError> {
         details: t!("pi-unexpected-output", output = output.trim()),
     })?;
 
+    let capabilities = capabilities::Capabilities::read(&executable, version);
     let installation = Installation {
+        stamp: capabilities::Stamp::read(&executable, capabilities.manifest.as_deref()),
+        capabilities: std::sync::Arc::new(capabilities),
         executable,
         version,
         launch: launch.clone(),
@@ -532,60 +601,18 @@ fn child_path(
     std::env::join_paths(directories).unwrap_or_default()
 }
 
-fn run_with_timeout(command: &mut Command, timeout: Duration) -> Result<String, String> {
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| error.to_string())?;
+/// 只约定交流方式，沿用 Pi 和项目的工具权限、行为与事实来源。
+const ASSISTANT_VOICE: &str = "Use a warm, calm personal assistant voice. Reply in the language the user uses. Lead with the result, keep simple answers short and offer detail when useful. Ask one focused question when essential information is missing. Distinguish completed work from plans. Never imply access to a calendar, reminders, files or services you have not actually checked.";
 
-    let mut stdout = child.stdout.take().ok_or("stdout is unavailable")?;
-    let mut stderr = child.stderr.take().ok_or("stderr is unavailable")?;
-    let reader = thread::spawn(move || {
-        let mut text = String::new();
-        stdout.read_to_string(&mut text).map(|_| text)
+fn apply_voice(command: &mut Command, enabled: bool, args: &[String]) {
+    let custom = args.iter().any(|arg| {
+        matches!(
+            arg.split('=').next(),
+            Some("--system-prompt" | "--append-system-prompt")
+        )
     });
-    // Read stderr too, so a chatty child cannot block on a full pipe; its
-    // last line explains failures (e.g. "env: node: No such file or directory").
-    let error_reader = thread::spawn(move || {
-        let mut text = String::new();
-        let _ = stderr.read_to_string(&mut text);
-        text
-    });
-
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let text = reader
-                    .join()
-                    .map_err(|_| "the reader thread panicked".to_string())?
-                    .map_err(|error| error.to_string())?;
-                let error_text = error_reader.join().unwrap_or_default();
-                return if status.success() {
-                    Ok(text)
-                } else {
-                    match error_text
-                        .lines()
-                        .rev()
-                        .map(str::trim)
-                        .find(|line| !line.is_empty())
-                    {
-                        Some(line) => Err(line.to_string()),
-                        None => Err(t!("pi-exited-with", status = status)),
-                    }
-                };
-            }
-            Ok(None) if started.elapsed() > timeout => {
-                if let Err(error) = child.kill() {
-                    return Err(t!("pi-timed-out", error = error));
-                }
-                return Err(t!("pi-no-answer", seconds = timeout.as_secs()));
-            }
-            Ok(None) => thread::sleep(Duration::from_millis(20)),
-            Err(error) => return Err(error.to_string()),
-        }
+    if enabled && !custom {
+        command.arg("--append-system-prompt").arg(ASSISTANT_VOICE);
     }
 }
 
@@ -595,9 +622,42 @@ pub fn spawn_pi(
     workspace: &Path,
     session: Option<&Path>,
     extensions: &[PathBuf],
+    session_models: Option<&[String]>,
+    assistant_voice: bool,
 ) -> std::io::Result<(JsonlProcess, mpsc::Receiver<JsonlMessage>)> {
     let mut command = installation.command();
     command.args(["--mode", "rpc"]);
+    apply_voice(&mut command, assistant_voice, &installation.launch.args);
+    apply_skill_scope(&mut command, installation);
+    if let Some(bridge) = bridge_extension() {
+        command.arg("--extension").arg(bridge);
+    }
+    // Tools that plugins ship for the agent, e.g. one whose calls a plugin draws.
+    for extension in extensions {
+        command.arg("--extension").arg(extension);
+    }
+    if let Some(session) = session {
+        command.arg("--session").arg(session);
+    }
+    let args = &installation.launch.args;
+    if let Some(models) = session_models {
+        let end = args
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(args.len());
+        command
+            .args(&args[..end])
+            .arg("--models")
+            .arg(models.join(","))
+            .args(&args[end..]);
+    } else {
+        command.args(args);
+    }
+    command.current_dir(workspace);
+    JsonlProcess::spawn(&mut command)
+}
+
+fn apply_skill_scope(command: &mut Command, installation: &Installation) {
     if let Some(agent_dir) = installation.launch.isolated_agent_directory()
         && !installation
             .launch
@@ -613,20 +673,6 @@ pub fn spawn_pi(
             command.arg("--skill").arg(skills_dir);
         }
     }
-    if let Some(bridge) = bridge_extension() {
-        command.arg("--extension").arg(bridge);
-    }
-    // Tools that plugins ship for the agent, e.g. one whose calls a plugin draws.
-    for extension in extensions {
-        command.arg("--extension").arg(extension);
-    }
-    if let Some(session) = session {
-        command.arg("--session").arg(session);
-    }
-    // The setup's own arguments last, so they can add to ours.
-    command.args(&installation.launch.args);
-    command.current_dir(workspace);
-    JsonlProcess::spawn(&mut command)
 }
 
 /// The app's own extension (session tree navigation, see
@@ -664,8 +710,9 @@ pub async fn rename_session(
     name: String,
 ) -> Result<(), String> {
     use futures::StreamExt as _;
-    let (process, mut receiver) = spawn_pi(&installation, &workspace, Some(&session), &[])
-        .map_err(|error| error.to_string())?;
+    let (process, mut receiver) =
+        spawn_pi(&installation, &workspace, Some(&session), &[], None, false)
+            .map_err(|error| error.to_string())?;
     process
         .send(serde_json::json!({ "id": "rename", "type": "set_session_name", "name": name }))?;
     let mut result = Err(t!("pi-exited-before-rename"));
@@ -706,150 +753,4 @@ pub async fn rename_session(
 pub const NAVIGATE_COMMAND: &str = "pi-gpui-navigate";
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn supports_the_minimum_and_newer_minors_of_the_same_major() {
-        let version = |text| Version::find_in(text).expect("version");
-        assert!(!supports(version("1.3.9")));
-        assert!(supports(version("1.4.0")));
-        assert!(supports(version("1.4.7")));
-        assert!(supports(version("1.9.0")));
-        assert!(!supports(version("2.0.0")));
-        assert!(!is_untested(version("1.4.7")));
-        assert!(!is_untested(version("1.10.0")));
-        assert!(is_untested(version("1.11.0")));
-    }
-
-    #[test]
-    fn version_is_found_inside_noise() {
-        assert_eq!(
-            Version::find_in("pi v1.4.0\n"),
-            Some(Version {
-                major: 1,
-                minor: 4,
-                patch: 0
-            })
-        );
-        assert_eq!(Version::find_in("no version"), None);
-    }
-
-    fn node(directory: &str, before: Option<&str>) -> NodeDirectory {
-        NodeDirectory {
-            directory: PathBuf::from(directory),
-            before: before.map(PathBuf::from),
-        }
-    }
-
-    /// A PATH the way this system writes it, so the tests run everywhere.
-    fn joined(parts: &[&str]) -> OsString {
-        std::env::join_paths(parts.iter().map(Path::new)).unwrap()
-    }
-
-    #[test]
-    fn node_directory_goes_before_the_node_it_must_beat() {
-        // Finder's PATH has Homebrew's node; the shell picked mise's.
-        let path = child_path(
-            Path::new("/pi/bin/pi"),
-            Some(&joined(&["/pyenv/shims", "/opt/homebrew/bin", "/usr/bin"])),
-            Some(&node("/mise/node/bin", Some("/opt/homebrew/bin"))),
-        );
-        assert_eq!(
-            path,
-            joined(&[
-                "/pi/bin",
-                "/pyenv/shims",
-                "/mise/node/bin",
-                "/opt/homebrew/bin",
-                "/usr/bin",
-            ])
-        );
-    }
-
-    #[test]
-    fn node_directory_behind_another_node_moves_before_it() {
-        let path = child_path(
-            Path::new("/pi/bin/pi"),
-            Some(&joined(&[
-                "/opt/homebrew/bin",
-                "/usr/local/bin",
-                "/usr/bin",
-            ])),
-            Some(&node("/usr/local/bin", Some("/opt/homebrew/bin"))),
-        );
-        assert_eq!(
-            path,
-            joined(&["/pi/bin", "/usr/local/bin", "/opt/homebrew/bin", "/usr/bin",])
-        );
-    }
-
-    #[test]
-    fn node_directory_fills_a_gap_at_the_end() {
-        let path = child_path(
-            Path::new("/pi/bin/pi"),
-            Some(&joined(&["/usr/bin", "/bin"])),
-            Some(&node("/mise/node/bin", None)),
-        );
-        assert_eq!(
-            path,
-            joined(&["/pi/bin", "/usr/bin", "/bin", "/mise/node/bin"])
-        );
-    }
-
-    #[test]
-    fn node_directory_that_already_wins_keeps_its_place() {
-        let path = child_path(
-            Path::new("/pi/bin/pi"),
-            Some(&joined(&["/pyenv/shims", "/usr/bin"])),
-            Some(&node("/usr/bin", None)),
-        );
-        assert_eq!(path, joined(&["/pi/bin", "/pyenv/shims", "/usr/bin"]));
-    }
-
-    #[test]
-    fn path_without_a_remembered_node_is_unchanged() {
-        let path = child_path(Path::new("/pi/bin/pi"), Some(&joined(&["/usr/bin"])), None);
-        assert_eq!(path, joined(&["/pi/bin", "/usr/bin"]));
-    }
-
-    #[test]
-    fn the_default_setup_sets_only_path_and_a_setup_adds_its_own() {
-        let installation = |launch| Installation {
-            executable: PathBuf::from("/opt/pi/bin/pi"),
-            version: MIN_PI,
-            launch,
-        };
-        let variables = |installation: &Installation| -> Vec<OsString> {
-            installation
-                .command()
-                .get_envs()
-                .map(|(name, _)| name.to_os_string())
-                .collect()
-        };
-        // As in 0.2.24: pi gets the app's environment with its PATH.
-        let default = installation(Launch::default());
-        assert_eq!(variables(&default), ["PATH"]);
-        assert_eq!(default.environment().len(), 1);
-
-        let setup = installation(Launch {
-            agent_dir: Some(PathBuf::from("/home/me/.pi/work")),
-            env: vec![("HTTPS_PROXY".into(), "http://proxy:3128".into())],
-            args: vec!["--no-mcp".into()],
-            ..Launch::default()
-        });
-        assert_eq!(
-            setup.environment()[1..],
-            [
-                (
-                    "PI_CODING_AGENT_DIR".to_string(),
-                    "/home/me/.pi/work".into()
-                ),
-                ("HTTPS_PROXY".to_string(), "http://proxy:3128".into())
-            ]
-        );
-        let mut names = variables(&setup);
-        names.sort();
-        assert_eq!(names, ["HTTPS_PROXY", "PATH", "PI_CODING_AGENT_DIR"]);
-    }
-}
+mod tests;

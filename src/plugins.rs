@@ -1,3 +1,8 @@
+//! [INPUT]: 应用插件清单、权限和 JSONL 事件。
+//! [OUTPUT]: 按需启动插件进程，向窗口分发已获授权的请求。
+//! [POS]: 外壳插件协议入口。异常输出只记录插件名，不写入原文。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 //! Plugin host: discovers app plugins, starts each one on first use and routes
 //! its messages. The manifest and protocol are specified in docs/PLUGINS.md.
 //!
@@ -1018,8 +1023,8 @@ impl PluginRegistry {
                         }
                     }
                 }
-                JsonlMessage::Malformed(line) => {
-                    eprintln!("iqpi: plugin {plugin_id} wrote non-JSON: {line}");
+                JsonlMessage::Malformed(_) => {
+                    eprintln!("iqpi: plugin {plugin_id} wrote invalid JSON");
                 }
                 JsonlMessage::Exited {
                     status,

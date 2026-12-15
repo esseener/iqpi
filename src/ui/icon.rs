@@ -1,4 +1,11 @@
+//! [INPUT]: 内置 SVG、金箔贴图、屏幕缩放比和透明头像。
+//! [OUTPUT]: 功能图标、无描边助理头像和加载指示器。
+//! [POS]: 品牌图标以 SVG 为蒙版。按像素尺寸和曝光缓存，旋转复用预绘帧。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use gpui::{
@@ -6,13 +13,69 @@ use gpui::{
 };
 
 use super::animation::phase;
-use super::theme::Color;
+use super::foil::Foil;
+use super::theme::{ActiveTheme as _, Color};
 
 const SPINNER_PERIOD: Duration = Duration::from_millis(900);
 
+fn avatar_texture(physical_side: usize) -> Arc<gpui::RenderImage> {
+    const SIDE: usize = 128;
+    const BGRA: &[u8; SIDE * SIDE * 4] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/iqpi-avatar.bgra"));
+    // 按预乘透明度缩放，再恢复直通 BGRA。细笔触不会被纸面染黑。
+    // 只初始化窗口用到的尺寸，同一尺寸下所有消息共享纹理。
+    static SIZES: [OnceLock<Arc<gpui::RenderImage>>; SIDE + 1] =
+        [const { OnceLock::new() }; SIDE + 1];
+    let side = physical_side.clamp(1, SIDE);
+    SIZES[side]
+        .get_or_init(|| {
+            let source = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(
+                SIDE as u32,
+                SIDE as u32,
+                &BGRA[..],
+            )
+            .unwrap();
+            let mut pixels = image::imageops::resize(
+                &source,
+                side as u32,
+                side as u32,
+                image::imageops::FilterType::Lanczos3,
+            );
+            for pixel in pixels.pixels_mut() {
+                let alpha = pixel[3];
+                if alpha < 4 {
+                    pixel.0 = [0; 4];
+                    continue;
+                }
+                for channel in &mut pixel.0[..3] {
+                    *channel = (f32::from(*channel) / f32::from(alpha))
+                        .sqrt()
+                        .mul_add(255., 0.5) as u8;
+                }
+            }
+            Arc::new(gpui::RenderImage::new(vec![image::Frame::new(pixels)]))
+        })
+        .clone()
+}
+
+/// 头像在气泡、标题栏和弹窗中直接贴合背景，不再画第二层底座。
+pub fn assistant_avatar(side: f32, _cx: &App) -> impl IntoElement + use<> {
+    gpui::canvas(
+        |_, _, _| (),
+        |bounds, _, window, _| {
+            let side = bounds.size.width.min(bounds.size.height);
+            let physical = (f32::from(side) * window.scale_factor()).round() as usize;
+            let image = avatar_texture(physical);
+            let _ = window.paint_image(bounds, gpui::Corners::default(), image, 0, false);
+        },
+    )
+    .flex_none()
+    .size(px(side))
+}
+
 macro_rules! icons {
     ($($variant:ident => $file:literal),* $(,)?) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum IconName { $($variant),* }
 
         impl IconName {
@@ -62,6 +125,8 @@ icons! {
     Rewind => "rewind",
     FolderOpen => "folder_open",
     Info => "info",
+    Image => "image",
+    Languages => "languages",
     LoadCircle => "load_circle",
     Maximize => "maximize",
     ListTree => "list_tree",
@@ -79,6 +144,7 @@ icons! {
     Stop => "stop",
     Terminal => "terminal",
     Tool => "tool",
+    Type => "type",
     Trash => "trash",
     Warning => "warning",
 }
@@ -151,12 +217,18 @@ impl Icon {
 }
 
 impl RenderOnce for Icon {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        if self.color == Color::Brand
+            && let Some(icon) = foil_icon(self.name, self.size, window, cx)
+        {
+            return icon;
+        }
         svg()
             .path(self.name.path())
             .flex_none()
             .size(self.size.pixels())
             .text_color(self.color.icon(cx))
+            .into_any_element()
     }
 }
 
@@ -188,12 +260,137 @@ impl Spinner {
 }
 
 impl RenderOnce for Spinner {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        if self.color == Color::Brand
+            && let Some(icon) = foil_icon(IconName::LoadCircle, self.size, window, cx)
+        {
+            return icon;
+        }
         svg()
             .path(IconName::LoadCircle.path())
             .flex_none()
             .size(self.size.pixels())
             .text_color(self.color.icon(cx))
             .with_transformation(Transformation::rotate(percentage(phase(SPINNER_PERIOD))))
+            .into_any_element()
+    }
+}
+
+#[derive(Default)]
+struct FoilIcons(HashMap<(IconName, Foil, u32), Arc<gpui::RenderImage>>);
+impl gpui::Global for FoilIcons {}
+
+// 只允许图标枚举中的内置资源进入蒙版。保留 SVG 的笔画宽度和圆头。
+fn foil_icon(
+    name: IconName,
+    size: IconSize,
+    window: &Window,
+    cx: &mut App,
+) -> Option<gpui::AnyElement> {
+    let side = (f32::from(size.pixels()) * window.scale_factor())
+        .round()
+        .clamp(1., 64.) as u32;
+    let foil = Foil::on(&cx.theme().colors);
+    let key = (name, foil, side);
+    let count = if name == IconName::LoadCircle { 24 } else { 1 };
+    let texture = if let Some(cached) = cx.try_global::<FoilIcons>().and_then(|c| c.0.get(&key)) {
+        cached.clone()
+    } else {
+        let bytes = Assets.load(name.path()).ok()??;
+        let symbol = std::str::from_utf8(&bytes).ok()?;
+        let mut frames = Vec::with_capacity(count);
+        for step in 0..count {
+            let angle = 360 * step / count;
+            let source = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="{side}" height="{side}" viewBox="0 0 16 16"><g transform="rotate({angle} 8 8)">{symbol}</g></svg>"#
+            );
+            let mask = gpui::Image::from_bytes(gpui::ImageFormat::Svg, source.into_bytes())
+                .to_image_data(cx.svg_renderer())
+                .ok()?;
+            let pixels = mask.as_bytes(0)?;
+            let uv = |v| (v * 2 + 1) * 128 / side;
+            let frame = image::RgbaImage::from_fn(side, side, |x, y| {
+                let alpha = pixels[((y * side + x) * 4 + 3) as usize];
+                foil.pixel(uv(x), uv(y), alpha)
+            });
+            frames.push(image::Frame::new(frame));
+        }
+        let texture = Arc::new(gpui::RenderImage::new(frames));
+        cx.default_global::<FoilIcons>()
+            .0
+            .insert(key, texture.clone());
+        texture
+    };
+    let frame = if count == 1 {
+        0
+    } else {
+        (phase(SPINNER_PERIOD) * count as f32) as usize % count
+    };
+    Some(
+        gpui::canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let _ = window.paint_image(bounds, gpui::Corners::default(), texture, frame, false);
+            },
+        )
+        .flex_none()
+        .size(size.pixels())
+        .into_any_element(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avatar_shares_each_dpi_size_and_keeps_the_mark_centered() {
+        for side in [20, 22, 24, 32, 40, 42, 48, 64, 84, 128] {
+            let texture = avatar_texture(side);
+            assert!(Arc::ptr_eq(&texture, &avatar_texture(side)));
+            let bytes = texture.as_bytes(0).unwrap();
+            assert_eq!(bytes.len(), side * side * 4);
+            for index in [0, side - 1, (side - 1) * side, side * side - 1] {
+                assert_eq!(bytes[index * 4 + 3], 0, "{side}px 头像四角应透明");
+            }
+            // 两笔中间和外面都应透出玻璃。黑圆底会遮住中间的空白。
+            let gap = bytes[((side / 2) * side + side / 2) * 4 + 3];
+            // 20px 时左右两笔之间只剩约 1px，边缘在中缝有部分覆盖。
+            assert!(
+                gap < 80 && (side < 40 || gap < 10),
+                "{side}px 中缝透明度异常 {gap}"
+            );
+            assert_eq!(bytes[(side + side / 2) * 4 + 3], 0);
+            let mut red = [false; 2];
+            let (mut left, mut right, mut top, mut bottom) = (side, 0, side, 0);
+            for (i, bgra) in bytes.chunks_exact(4).enumerate() {
+                let (x, y) = (i % side, i / side);
+                if bgra[3] >= 48 {
+                    left = left.min(x);
+                    right = right.max(x);
+                    top = top.min(y);
+                    bottom = bottom.max(y);
+                    if y > side / 2 && bgra[2] > 110 && bgra[2] / 2 > bgra[1].max(bgra[0]) {
+                        red[2 * x / side] = true;
+                    }
+                }
+            }
+            assert_eq!(red, [true, true], "{side}px 两侧红点应完整");
+            assert!(right - left > side * 4 / 5);
+            let height = bottom - top + 1;
+            let expected = 0.64 * side as f32;
+            assert!(
+                (height as f32 - expected).abs() <= 2.,
+                "{side}px 高度异常 {height}"
+            );
+            assert!(
+                left.abs_diff(side - 1 - right) <= 1,
+                "{side}px: {left}..{right}"
+            );
+            assert!(
+                top.abs_diff(side - 1 - bottom) <= 1,
+                "{side}px: {top}..{bottom}"
+            );
+        }
     }
 }

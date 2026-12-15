@@ -1,0 +1,17 @@
+# src/ui/
+> L2 | Parent: ../AGENTS.md
+
+- `animation.rs` 仅在可见加载状态下启动 80 毫秒计时器。
+- `button.rs` 统一文字和图标按钮。发送和重发使用金箔胶囊。
+- `foil.rs` 共享箔面填充和空心圆角描边。为小字和图标采样。
+- `glass.rs` 共用全窗壁纸投影。按透明度和压暗值混合磨砂纹理与中性底色。
+- `icon.rs` 缓存透明金箔红点头像。用内置 SVG 蒙版绘制品牌图标。
+- `label.rs` 设置标题、说明和加载提示。品牌字按字簇读取箔面。
+- `list_item.rs` 为列表提供行布局。用金箔圆点标记活动会话。
+- `pi_gui_theme.rs` 将内置配色转换为语义颜色。
+- `prompt.rs` 接管窗口确认。隔离快捷键，默认取消。鼠标和键盘都回传原始选项下标。
+- `raster.rs` 按方向和目标尺寸缩放。限制像素并生成 GPUI 纹理。
+- `theme.rs` 按主题设置金箔曝光。弹层和对话共用壁纸投影与中性玻璃。
+- `user_theme.rs` 解析用户 JSON 主题并补齐缺失颜色。
+
+[PROTOCOL]: Update this header on change, then check AGENTS.md

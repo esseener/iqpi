@@ -1,4 +1,12 @@
-use gpui::{App, Global, Hsla, SharedString, rgba};
+//! [INPUT]: 当前配色方案、金箔贴图、可选壁纸强调色和 GPUI 样式。
+//! [OUTPUT]: 提供语义颜色、品牌金、壁纸功能块、弹层和分角色的消息样式。
+//! [POS]: 玻璃保持中性。金色强调操作与焦点，链接沿用壁纸或主题选色。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+
+use gpui::{App, Global, Hsla, ParentElement, SharedString, Styled, px, rgba};
+
+use super::foil::Foil;
+use super::glass::Material;
 
 /// Semantic color tokens, named after Zed's theme schema so components read
 /// the same way as Zed's `ui` crate.
@@ -208,34 +216,102 @@ pub struct Theme {
 impl Global for Theme {}
 
 impl ThemeColors {
+    /// 单色样式接口取箔面高光带的中央样本。填充和描边直接绘制纹理。
+    pub fn gold(&self) -> Hsla {
+        Foil::on(self).ink(128)
+    }
+
     /// True when the active theme is translucent over a live wallpaper backdrop.
     pub fn is_wallpaper_mode(&self) -> bool {
         self.editor_background.a < 0.01
     }
 
-    /// Surface fill for user message bubbles.
-    pub fn user_bubble_background(&self) -> Hsla {
+    /// 功能块之间露出清晰壁纸。
+    pub fn wallpaper_block<E: Styled + ParentElement>(&self, view: E) -> E {
         if self.is_wallpaper_mode() {
-            hex(0x0a0a0e8c)
+            Material::Panel.surface(view, 10., self.border)
         } else {
-            self.panel_background
+            view
         }
     }
 
-    /// Surface fill for the compact bottom composer capsule.
-    pub fn composer_background(&self) -> Hsla {
+    pub fn popup_block<E: Styled + ParentElement>(&self, view: E) -> E {
+        self.popup_with_radius(view, 12.)
+    }
+
+    /// 先画弹层再添加控件。中性底色遮住下层文字和壁纸留白处的内容。
+    pub(crate) fn popup_with_radius<E: Styled + ParentElement>(&self, view: E, radius: f32) -> E {
+        let view = view.shadow_sm();
         if self.is_wallpaper_mode() {
-            hex(0x0c0c10cc)
+            Material::Panel
+                .surface(view, radius, self.border)
+                .bg(gpui::black())
         } else {
-            self.panel_background
+            view.rounded(px(radius))
+                .bg(self.elevated_surface_background)
+                .border_1()
+                .border_color(self.border)
         }
     }
 
-    /// Soft unified backdrop for collapsible Settings cards (replaces harsh
-    /// hairline row dividers with subtle depth, Hermes-style).
+    /// 用户消息靠右。壁纸模式用较亮的玻璃区分发言人。
+    pub fn user_block<E: Styled + ParentElement>(&self, view: E) -> E {
+        if self.is_wallpaper_mode() {
+            Material::User.surface(view, 20., hex(0xffffff2e))
+        } else {
+            view.rounded(px(20.))
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .bg(self.panel_background)
+                .child(Foil::on(self).fill(19.).opacity(0.12))
+                .child(Foil::on(self).rim(20.).opacity(0.32))
+        }
+    }
+
+    pub fn reply_block<E: Styled + ParentElement>(&self, view: E) -> E {
+        self.reply_with_radius(view, 21.)
+    }
+
+    pub fn reply_with_radius<E: Styled + ParentElement>(&self, view: E, radius: f32) -> E {
+        if self.is_wallpaper_mode() {
+            Material::Reply.surface(view, radius, self.border)
+        } else {
+            view.rounded(px(radius))
+                .border_1()
+                .border_color(self.border_variant)
+                .bg(self.panel_background)
+        }
+    }
+
+    pub fn composer_block<E: Styled + ParentElement>(
+        &self,
+        view: E,
+        radius: f32,
+        focused: bool,
+    ) -> E {
+        let border = if focused {
+            gpui::transparent_black()
+        } else {
+            self.border
+        };
+        let block = if self.is_wallpaper_mode() {
+            Material::Composer.surface(view, radius, border)
+        } else {
+            view.rounded(px(radius))
+                .border_1()
+                .border_color(border)
+                .bg(self.panel_background)
+        };
+        if focused {
+            block.child(Foil::on(self).rim(radius).opacity(0.82))
+        } else {
+            block
+        }
+    }
+
     pub fn section_surface(&self) -> Hsla {
         if self.is_wallpaper_mode() {
-            hex(0x0d0d137d)
+            hex(0x00000042)
         } else {
             self.panel_background
         }
@@ -248,35 +324,36 @@ impl Theme {
         self.colors.editor_background.l < 0.5
     }
 
-    /// Translucent frameless skin layered over a live wallpaper backdrop.
-    /// Removes harsh dividing lines in favor of soft translucent backdrop depth,
-    /// while keeping popups, menus, dialogs, and sub-panels crisp and legible.
+    /// 中性表面只透出壁纸的颜色，强调色保留给链接、选择和进度。
     pub fn apply_wallpaper(mut self, accent: Option<Hsla>) -> Self {
         let was_light = !self.is_dark();
         let c = &mut self.colors;
-        c.title_bar_background = hex(0x00000024);
-        c.title_bar_inactive_background = hex(0x00000018);
+        c.title_bar_background = gpui::transparent_black();
+        c.title_bar_inactive_background = gpui::transparent_black();
         c.panel_background = hex(0x00000038);
         c.editor_background = gpui::transparent_black();
-        c.elevated_surface_background = hex(0x141418f2);
-        c.element_background = hex(0x16161cb0);
+        c.elevated_surface_background = hex(0x191919fa);
+        c.element_background = hex(0xffffff15);
         c.element_hover = hex(0xffffff1a);
         c.element_active = hex(0xffffff26);
         c.element_selected = hex(0xffffff20);
         c.ghost_element_hover = hex(0xffffff14);
         c.ghost_element_active = hex(0xffffff20);
         c.ghost_element_selected = hex(0xffffff1c);
-        c.border = hex(0xdcdfe81f);
-        // Frameless Hermes feel: eliminate harsh dividing lines over wallpaper.
+        c.border = hex(0xffffff1c);
         c.border_variant = gpui::transparent_black();
-        c.text = hex(0xebedf2ff);
-        c.text_muted = hex(0xb8bcc8ff);
-        c.text_placeholder = hex(0x8c91a0ff);
-        c.text_disabled = hex(0x6b7080ff);
-        c.icon = hex(0xe2e4ecff);
-        c.icon_muted = hex(0xa8adbcff);
-        c.icon_disabled = hex(0x6b7080ff);
-        c.code_block_background = hex(0x0c0c10cc);
+        c.border_focused = hex(0xffffff62);
+        c.text = hex(0xf5f5f5ff);
+        c.text_muted = hex(0xdadadaff);
+        c.text_placeholder = hex(0xc7c7c7ff);
+        c.text_disabled = hex(0x999999ff);
+        c.icon = hex(0xeeeeeeff);
+        c.icon_muted = hex(0xd4d4d4ff);
+        c.icon_disabled = c.text_disabled;
+        c.icon_accent = c.text;
+        c.info = c.text;
+        c.info_background = hex(0xffffff26);
+        c.code_block_background = hex(0x080808aa);
         if was_light {
             c.syntax = SyntaxColors::github_dark();
             c.error = hex(0xef7177ff);
@@ -285,18 +362,9 @@ impl Theme {
             c.warning_background = hex(0x572815d9);
             c.success = hex(0xaad84cff);
             c.success_background = hex(0x294113d9);
-            c.info = hex(0x68b8f8ff);
-            c.info_background = hex(0x0d2f4ed9);
-            c.text_accent = hex(0x68b8f8ff);
-            c.icon_accent = hex(0x68b8f8ff);
-            c.border_focused = hex(0x68b8f8aa);
         }
         if let Some(accent) = accent {
             c.text_accent = accent;
-            c.icon_accent = accent;
-            c.border_focused = accent.opacity(0.75);
-        } else {
-            c.border_focused = c.text_accent.opacity(0.65);
         }
         self
     }
@@ -453,6 +521,8 @@ pub enum Color {
     Placeholder,
     Disabled,
     Accent,
+    Brand,
+    OnGold,
     Error,
     Warning,
     Success,
@@ -467,6 +537,8 @@ impl Color {
             Color::Placeholder => colors.text_placeholder,
             Color::Disabled => colors.text_disabled,
             Color::Accent => colors.text_accent,
+            Color::Brand => colors.gold(),
+            Color::OnGold => hex(0x20180aff),
             Color::Error => colors.error,
             Color::Warning => colors.warning,
             Color::Success => colors.success,
@@ -487,4 +559,67 @@ impl Color {
 
 fn hex(value: u32) -> Hsla {
     rgba(value).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn action_color_keeps_contrast_and_ignores_wallpaper_hue() {
+        let dark = Theme::ayu(true).colors.gold();
+        let light = Theme::ayu(false).colors.gold();
+        assert!(dark.l > 0.6 && light.l < 0.4);
+        let tinted = Theme::ayu(false).apply_wallpaper(Some(hex(0x66ccffff)));
+        assert_eq!(tinted.colors.gold(), dark);
+        assert_ne!(tinted.colors.text_accent, dark);
+        assert_eq!(tinted.colors.panel_background.s, 0.);
+    }
+
+    #[test]
+    fn wallpaper_chrome_stays_neutral_across_themes_and_accents() {
+        for dark in [false, true] {
+            for accent in [None, Some(hex(0x308cffff)), Some(hex(0xff8c30ff))] {
+                let theme = Theme::ayu(dark);
+                assert!(!theme.colors.is_wallpaper_mode());
+                let expected = accent.unwrap_or(theme.colors.text_accent);
+                let c = theme.apply_wallpaper(accent).colors;
+                assert!(c.is_wallpaper_mode());
+                assert_eq!(c.text_accent, expected);
+                for color in [
+                    c.panel_background,
+                    c.elevated_surface_background,
+                    c.section_surface(),
+                    c.element_background,
+                    c.element_hover,
+                    c.element_active,
+                    c.element_selected,
+                    c.ghost_element_hover,
+                    c.ghost_element_active,
+                    c.ghost_element_selected,
+                    c.border,
+                    c.border_focused,
+                    c.text,
+                    c.text_muted,
+                    c.text_placeholder,
+                    c.text_disabled,
+                    c.icon,
+                    c.icon_muted,
+                    c.icon_disabled,
+                    c.icon_accent,
+                    c.info,
+                    c.info_background,
+                    c.code_block_background,
+                ] {
+                    assert_eq!(color.s, 0., "unexpected wallpaper tint {color:?}");
+                }
+                assert!(
+                    !Theme::ayu(dark)
+                        .apply_solid_black()
+                        .colors
+                        .is_wallpaper_mode()
+                );
+            }
+        }
+    }
 }

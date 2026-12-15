@@ -1,4 +1,7 @@
-//! Slash commands in the message field, as in pi's terminal UI.
+//! [INPUT]: 内置动作、Pi 的 get_commands 响应及同版本命令说明。
+//! [OUTPUT]: 合并壳内命令、六个操作面板和终端入口，解析输入并展开技能。
+//! [POS]: 真实的动态命令优先于终端占位。终端专用命令不会变成模型消息。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
 //!
 //! pi's own commands (extension commands, prompt templates, skills) come from
 //! RPC `get_commands` and run by sending the text as a prompt. pi's built-in
@@ -19,6 +22,7 @@ use serde_json::Value;
 pub(super) enum Source {
     /// Implemented by the app.
     App,
+    Terminal,
     Extension,
     Prompt,
     Skill,
@@ -28,6 +32,7 @@ impl Source {
     pub(super) fn label(self) -> String {
         match self {
             Source::App => t!("slash-source-app"),
+            Source::Terminal => t!("slash-source-terminal"),
             Source::Extension => t!("slash-source-extension"),
             Source::Prompt => t!("slash-source-prompt"),
             Source::Skill => t!("slash-source-skill"),
@@ -92,7 +97,44 @@ pub(super) fn builtin() -> Vec<SlashCommand> {
         command("tree", t!("slash-tree"), None, Some("⌘⇧T")),
         command("fork", t!("slash-fork"), None, None),
         command("clone", t!("slash-clone"), None, None),
-        command("model", t!("slash-model"), None, Some("⌘⇧M")),
+        command(
+            "model",
+            t!("slash-model"),
+            optional("[provider/model]".into()),
+            Some("⌘⇧M"),
+        ),
+        command(
+            "thinking",
+            t!("slash-thinking"),
+            optional(t!("slash-level")),
+            None,
+        ),
+        command("settings", t!("settings-sec-pi-engine"), None, Some("⌘,")),
+        command("scoped-models", t!("cmd-scope"), None, None),
+        command(
+            "import",
+            t!("cmd-import"),
+            optional(t!("cmd-import-path")),
+            None,
+        ),
+        command("share", t!("cmd-share"), None, None),
+        command("bug", t!("cmd-bug"), optional(t!("cmd-bug-hint")), None),
+        command("trust", t!("cmd-trust"), None, None),
+        command("hotkeys", t!("cmd-keys"), None, None),
+        command("resume", t!("slash-resume"), None, Some("⌘⇧F")),
+        command("reload", t!("slash-reload"), None, Some("⌘⇧R")),
+        command("changelog", t!("piup-changelog"), None, None),
+        command("terminal", t!("piup-terminal"), None, None),
+        command("clear-queue", t!("slash-clear-queue"), None, None),
+        command("next-model", t!("slash-next-model"), None, None),
+        command("next-thinking", t!("slash-next-thinking"), None, None),
+        command(
+            "bash",
+            t!("slash-bash"),
+            required(t!("slash-command")),
+            None,
+        ),
+        command("quit", t!("slash-quit"), None, Some("⌘W")),
         command(
             "login",
             t!("slash-login"),
@@ -104,7 +146,7 @@ pub(super) fn builtin() -> Vec<SlashCommand> {
         command(
             "name",
             t!("slash-name"),
-            required(t!("slash-arguments-name")),
+            optional(t!("slash-arguments-name")),
             None,
         ),
         command("session", t!("slash-session"), None, None),
@@ -113,7 +155,61 @@ pub(super) fn builtin() -> Vec<SlashCommand> {
     ]
 }
 
-/// pi's commands from a `get_commands` response.
+/// 会话有效资源优先。剩余的原生命令只能跳转终端，永远不以 prompt 提交。
+pub(super) fn catalog(
+    data: &Value,
+    caps: &crate::pi::capabilities::Capabilities,
+) -> (Vec<SlashCommand>, Option<usize>) {
+    let mut commands = builtin();
+    let mut names = commands
+        .iter()
+        .map(|c| c.name.clone())
+        .collect::<std::collections::HashSet<_>>();
+    let before = commands.len();
+    commands.extend(
+        from_pi(data)
+            .into_iter()
+            .filter(|entry| names.insert(entry.name.clone())),
+    );
+    let count = data["commands"]
+        .is_array()
+        .then_some(commands.len() - before);
+    for name in crate::pi::capabilities::TERMINAL
+        .split_whitespace()
+        .chain(caps.terminal.iter().map(String::as_str))
+    {
+        if !names.insert(name.to_owned().into()) {
+            continue;
+        }
+        commands.push(SlashCommand {
+            name: name.to_owned().into(),
+            description: t!("slash-terminal-guide").into(),
+            source: Source::Terminal,
+            arguments: None,
+            keys: None,
+            path: None,
+        });
+    }
+    (commands, count)
+}
+
+pub(super) fn terminal_only(commands: &[SlashCommand], name: &str) -> bool {
+    commands
+        .iter()
+        .any(|cmd| cmd.name.as_ref() == name && cmd.source == Source::Terminal)
+}
+
+/// 失效的扩展命令可能带有只应留在本机的参数。保留原文，路径仍可当作消息。
+pub(super) fn unavailable(commands: &[SlashCommand], name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 256
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_:".contains(&c))
+        && !commands.iter().any(|command| command.name.as_ref() == name)
+}
+
+/// Pi 扩展、模板和技能。
 pub(super) fn from_pi(data: &Value) -> Vec<SlashCommand> {
     data["commands"]
         .as_array()
@@ -121,21 +217,37 @@ pub(super) fn from_pi(data: &Value) -> Vec<SlashCommand> {
         .flatten()
         .filter_map(|command| {
             let name = command["name"].as_str()?;
-            if name == crate::pi::NAVIGATE_COMMAND {
+            if name == crate::pi::NAVIGATE_COMMAND
+                || name.trim().is_empty()
+                || name.len() > 256
+                || name.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+            {
                 return None;
             }
+            // Pi 1.10 也会枚举终端内置扩展。RPC 下 llama 只提示需要终端，mcp 只能看状态。
+            let info = &command["sourceInfo"];
+            let needs_tui = info["source"] == "builtin"
+                && matches!(
+                    (name, info["path"].as_str()),
+                    ("llama", Some("builtin:llama.cpp")) | ("mcp", Some("builtin:mcp"))
+                );
             let source = match command["source"].as_str() {
+                Some("extension") if needs_tui => Source::Terminal,
                 Some("prompt") => Source::Prompt,
                 Some("skill") => Source::Skill,
                 _ => Source::Extension,
             };
             Some(SlashCommand {
                 name: name.to_string().into(),
-                description: command["description"]
-                    .as_str()
-                    .map(|text| crate::sessions::one_line(text, 120))
-                    .unwrap_or_default()
-                    .into(),
+                description: if needs_tui {
+                    t!("slash-terminal-guide")
+                } else {
+                    command["description"]
+                        .as_str()
+                        .map(|text| crate::sessions::one_line(text, 120))
+                        .unwrap_or_default()
+                }
+                .into(),
                 source,
                 arguments: None,
                 keys: None,
@@ -333,6 +445,65 @@ mod tests {
             keys: None,
             path,
         }
+    }
+
+    #[test]
+    fn unloaded_commands_do_not_turn_into_prompts() {
+        let cmds = builtin();
+        assert!(unavailable(&cmds, "my-old-extension"));
+        assert!(unavailable(&cmds, "skill:missing"));
+        assert!(unavailable(&cmds, crate::pi::NAVIGATE_COMMAND));
+        assert!(!unavailable(&cmds, "model"));
+        assert!(!unavailable(&cmds, "usr/bin/pi"));
+        assert!(!unavailable(&cmds, "说明.txt"));
+        assert!(!unavailable(&cmds, "/server/share"));
+    }
+
+    #[test]
+    fn builtin_terminal_extensions_are_not_full_rpc_controls() {
+        let data = serde_json::json!({"commands":[
+            {"name":"llama","source":"extension","sourceInfo":{"source":"builtin","path":"builtin:llama.cpp"}},
+            {"name":"mcp","source":"extension","sourceInfo":{"source":"builtin","path":"builtin:mcp"}},
+            {"name":"other","source":"extension","sourceInfo":{"source":"builtin","path":"builtin:other"}}
+        ]});
+        let (commands, count) = catalog(&data, &Default::default());
+        assert_eq!(count, Some(3));
+        assert!(terminal_only(&commands, "llama"));
+        assert!(terminal_only(&commands, "mcp"));
+        assert!(!terminal_only(&commands, "other"));
+    }
+
+    #[test]
+    fn present_and_future_terminal_commands_never_shadow_live_resources() {
+        let mut caps = crate::pi::capabilities::Capabilities::default();
+        caps.terminal.insert("new-cli".into());
+        let data = serde_json::json!({"commands":[{"name":"mcp","source":"extension"},{"name":"mcp"},{"name":"skill:notes","source":"skill"},{"name":"model"},{"name":"pi-gpui-navigate"},{"name":"bad arg"}]});
+        let (list, count) = catalog(&data, &caps);
+        assert_eq!(count, Some(2));
+        assert!(!terminal_only(&list, "mcp"));
+        assert!(terminal_only(&list, "new-cli"));
+        for name in crate::pi::capabilities::TERMINAL.split_whitespace() {
+            assert_eq!(
+                list.iter().filter(|c| c.name.as_ref() == name).count(),
+                1,
+                "{name}"
+            );
+        }
+        for key in [
+            "share",
+            "bug",
+            "trust",
+            "import",
+            "scoped-models",
+            "hotkeys",
+        ] {
+            assert!(!terminal_only(&list, key));
+            assert!(
+                list.iter()
+                    .any(|entry| entry.name.as_ref() == key && entry.source == Source::App)
+            );
+        }
+        assert_eq!(catalog(&Value::Null, &caps).1, None);
     }
 
     #[test]

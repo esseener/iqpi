@@ -1,0 +1,531 @@
+//! [INPUT]: HubView、主题、项目的 Pi 配置、壁纸滑轨状态和各分类渲染器。
+//! [OUTPUT]: 提供分类切换及壳内的助理口吻、外观和语言控件。
+//! [POS]: 每次只构建当前分类，保持会话原位。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+
+use gpui::{
+    AnyElement, App, Context, ElementId, Entity, FontWeight, SharedString, Window, div, point, px,
+};
+use serde_json::{Value, json};
+
+use super::{HubView, SETTINGS_FIELD_CONTEXT, SettingsPage, WIDE_CONTENT_WIDTH, open_in_editor};
+use crate::platform;
+use crate::sessions;
+use crate::settings::{self, BuiltinTheme, Settings, ThemeChoice, ThemeMode};
+use crate::text_input::TextInput;
+use crate::ui::{pi_gui_theme, prelude::*};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Section {
+    #[default]
+    Engine,
+    Models,
+    Setups,
+    Wallpaper,
+    Appearance,
+    Language,
+    Packages,
+}
+
+fn group(title: SharedString) -> impl IntoElement {
+    div().pt(px(12.)).pb(px(4.)).child(
+        Label::new(title)
+            .color(Color::Muted)
+            .weight(FontWeight::MEDIUM),
+    )
+}
+
+impl HubView {
+    /// 口吻是外壳偏好。只在创建 Pi 对话进程时读取，不写入 Pi 配置。
+    pub(super) fn render_voice_setting(&self, cx: &mut Context<Self>) -> AnyElement {
+        let assistant = Settings::get(cx).assistant_voice;
+        let choices = [
+            (true, "voice-personal", t!("assistant-voice-personal")),
+            (false, "voice-pi", t!("assistant-voice-original")),
+        ];
+        let voice = h_flex()
+            .flex_wrap()
+            .gap(px(4.))
+            .children(choices.into_iter().map(|(value, id, label)| {
+                Button::new(id, label)
+                    .toggle_state(assistant == value)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        if Settings::get(cx).assistant_voice != value {
+                            settings::set(cx, "assistant_voice", json!(value));
+                        }
+                    }))
+            }));
+        super::wallpaper_page::borderless_row(
+            t!("assistant-voice-title"),
+            t!("assistant-voice-about"),
+            voice.into_any_element(),
+        )
+        .into_any_element()
+    }
+
+    pub(super) fn select_settings_section(
+        &mut self,
+        section: Section,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(section, Section::Engine | Section::Packages) {
+            self.follow_pi_scope(cx);
+        }
+        let Some(page) = &mut self.settings_page else {
+            return;
+        };
+        self.settings_section = section;
+        page.more_categories |= section.is_secondary();
+        page.scroll.set_offset(point(px(0.), px(0.)));
+        page.wallpaper_controls.stop_drag();
+        window.focus(&page.focus_handle);
+        self.focus_active_chat = false;
+        if section == Section::Models {
+            self.show_providers_of(self.viewed_setup(cx), cx);
+            self.ensure_providers(cx);
+        } else if section == Section::Setups {
+            self.ensure_setup_fields(cx);
+        } else if section == Section::Language {
+            self.ensure_plugin_fields(cx);
+        }
+        crate::wallpaper::WallpaperStore::global(cx).update(cx, |store, cx| {
+            store.set_gallery_open(section == Section::Wallpaper, cx)
+        });
+        cx.notify();
+    }
+
+    pub(super) fn render_preferences(
+        &self,
+        page: &SettingsPage,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let colors = cx.theme().colors.clone();
+        let current = Settings::get(cx).clone();
+        let row = |title: SharedString, description: SharedString, control: AnyElement| {
+            super::wallpaper_page::borderless_row(title, description, control).into_any_element()
+        };
+        // A segmented control, as in Zed's settings.
+        let segmented =
+            |key: &'static str, options: Vec<(Value, String, bool)>, cx: &mut Context<Self>| {
+                h_flex()
+                    .when(options.len() > 3, |this| this.flex_wrap().max_w(px(320.)))
+                    .p(px(2.))
+                    .gap(px(2.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(colors.border_variant)
+                    .bg(colors.element_background)
+                    .children(options.into_iter().map(|(value, label, selected)| {
+                        div()
+                            .id(ElementId::Name(format!("{key}-{label}").into()))
+                            .h(px(28.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(6.))
+                            .border_1()
+                            .cursor_pointer()
+                            .when(selected, |this| {
+                                this.bg(colors.elevated_surface_background)
+                                    .border_color(colors.border)
+                            })
+                            .when(!selected, |this| {
+                                this.border_color(gpui::transparent_black())
+                                    .hover(|style| style.bg(colors.ghost_element_hover))
+                            })
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                settings::set(cx, key, value.clone());
+                            }))
+                            .child(Label::new(label).size(LabelSize::Small).color(if selected {
+                                Color::Default
+                            } else {
+                                Color::Muted
+                            }))
+                    }))
+                    .into_any_element()
+            };
+        if self.settings_section == Section::Language {
+            // The language of the interface: what the system has, or one of the
+            // catalogs.
+            let languages = cx.global::<crate::i18n::UserLanguages>();
+            let language_setting = current.language.clone();
+            let follows_system = language_setting.eq_ignore_ascii_case(crate::i18n::SYSTEM);
+            let language_options: Vec<(Value, String, bool)> = std::iter::once((
+                json!(crate::i18n::SYSTEM),
+                t!("settings-language-system"),
+                follows_system,
+            ))
+            .chain(languages.available.iter().map(|language| {
+                (
+                    json!(language.code),
+                    language.name.clone(),
+                    !follows_system && language.code.eq_ignore_ascii_case(&language_setting),
+                )
+            }))
+            .collect();
+            let language_problems = languages.problems.clone();
+            let languages_directory = languages.directory.clone().unwrap_or_default();
+            let languages_label = sessions::display_path(&languages_directory);
+            let language_control = segmented("language", language_options, cx);
+            let own_languages_control = h_flex()
+                .gap(px(8.))
+                .child(
+                    Button::new("new-language", t!("settings-new-language"))
+                        .icon(IconName::Plus)
+                        .on_click(cx.listener({
+                            let directory = languages_directory.clone();
+                            move |this, _, _, cx| match crate::i18n::create_language_file(
+                                &directory,
+                            ) {
+                                Ok((path, code)) => {
+                                    settings::set(cx, "language", json!(code));
+                                    open_in_editor(&path);
+                                }
+                                Err(error) => {
+                                    this.notice = Some((
+                                        t!("settings-could-not-create-a-language", error = error),
+                                        Color::Warning,
+                                    ));
+                                    cx.notify();
+                                }
+                            }
+                        })),
+                )
+                .child(
+                    IconButton::new("open-languages-folder", IconName::FolderOpen)
+                        .tooltip(Tooltip::text(t!("settings-open-the-languages-folder")))
+                        .on_click(move |_, _, _| {
+                            std::fs::create_dir_all(&languages_directory).ok();
+                            platform::reveal_in_file_manager(&languages_directory);
+                        }),
+                )
+                .into_any_element();
+            let language_banner = (!language_problems.is_empty()).then(|| {
+                v_flex()
+                    .mt(px(8.))
+                    .gap(px(4.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(6.))
+                    .bg(colors.warning_background)
+                    .children(language_problems.into_iter().map(|problem| {
+                        h_flex()
+                            .gap(px(8.))
+                            .child(
+                                Icon::new(IconName::Warning)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Warning),
+                            )
+                            .child(Label::new(problem).size(LabelSize::Small))
+                    }))
+            });
+
+            // Each plugin with settings gets its own group after the app's own.
+            let mut plugin_rows: Vec<AnyElement> = Vec::new();
+            for (name, settings) in self.plugins.read(cx).settings_sections() {
+                plugin_rows.push(group(name).into_any_element());
+                for setting in settings {
+                    let control = self.render_plugin_setting(page, &setting, &current, cx);
+                    plugin_rows.push(row(
+                        setting.title.clone(),
+                        setting.description.clone().unwrap_or_default(),
+                        control,
+                    ));
+                }
+            }
+            let mut out: Vec<AnyElement> = vec![
+                row(
+                    t!("settings-language").into(),
+                    t!("settings-language-about").into(),
+                    language_control,
+                ),
+                row(
+                    t!("settings-your-languages").into(),
+                    t!("settings-your-languages-about", folder = languages_label).into(),
+                    own_languages_control,
+                ),
+            ];
+            if let Some(banner) = language_banner {
+                out.push(banner.into_any_element());
+            }
+            out.extend(plugin_rows);
+            return out;
+        }
+        let user_themes = cx.global::<settings::UserThemes>();
+        let (selected_builtin, selected_custom) =
+            match ThemeChoice::from_setting(&current.theme, &user_themes.themes) {
+                ThemeChoice::Builtin(theme) => (Some(theme), None),
+                ThemeChoice::Custom(theme) => (None, Some(theme.name.clone())),
+                ThemeChoice::Missing => (None, None),
+            };
+        let themes_directory = user_themes.directory.clone();
+        let theme_names: Vec<SharedString> = user_themes
+            .themes
+            .iter()
+            .map(|theme| theme.name.clone())
+            .collect();
+        let theme_problems: Vec<String> = user_themes
+            .theme_error
+            .iter()
+            .cloned()
+            .chain(
+                user_themes
+                    .errors
+                    .iter()
+                    .map(|error| t!("settings-theme-not-loaded", error = error)),
+            )
+            .collect();
+        let builtin = selected_builtin.unwrap_or_default();
+        let palette_control = segmented(
+            "theme",
+            {
+                // Ayu, the default, comes first; the rest keep their order.
+                let mut presets: Vec<_> = pi_gui_theme::presets().collect();
+                presets.sort_by_key(|(preset, _)| *preset != "ayu");
+                presets
+                    .into_iter()
+                    .map(|(preset, name)| {
+                        let choice = BuiltinTheme { preset, ..builtin };
+                        let selected = selected_builtin == Some(choice);
+                        (json!(choice.setting()), name.to_string(), selected)
+                    })
+                    .collect()
+            },
+            cx,
+        );
+        let mode_control = segmented(
+            "theme",
+            ThemeMode::OPTIONS
+                .into_iter()
+                .map(|mode| {
+                    let choice = BuiltinTheme { mode, ..builtin };
+                    let selected = selected_builtin == Some(choice);
+                    (json!(choice.setting()), mode.label(), selected)
+                })
+                .collect(),
+            cx,
+        );
+        // A width typed into the file that is none of these selects nothing.
+        let width_control = segmented(
+            "content_max_width",
+            vec![
+                (
+                    json!(settings::DEFAULT_CONTENT_WIDTH),
+                    t!("settings-width-standard"),
+                    current.content_max_width == Some(settings::DEFAULT_CONTENT_WIDTH),
+                ),
+                (
+                    json!(WIDE_CONTENT_WIDTH),
+                    t!("settings-width-wide"),
+                    current.content_max_width == Some(WIDE_CONTENT_WIDTH),
+                ),
+                (
+                    json!(settings::CONTENT_WIDTH_FULL),
+                    t!("settings-width-full"),
+                    current.content_max_width.is_none(),
+                ),
+            ],
+            cx,
+        );
+
+        let custom_chips = (!theme_names.is_empty()).then(|| {
+            h_flex()
+                .flex_wrap()
+                .min_w(px(0.))
+                .max_w(px(320.))
+                .p(px(2.))
+                .gap(px(2.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(colors.border_variant)
+                .bg(colors.element_background)
+                .children(theme_names.into_iter().map(|name| {
+                    let selected = selected_custom.as_ref() == Some(&name);
+                    div()
+                        .id(ElementId::Name(format!("user-theme-{name}").into()))
+                        .h(px(28.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(6.))
+                        .border_1()
+                        .cursor_pointer()
+                        .when(selected, |this| {
+                            this.bg(colors.elevated_surface_background)
+                                .border_color(colors.border)
+                        })
+                        .when(!selected, |this| {
+                            this.border_color(gpui::transparent_black())
+                                .hover(|style| style.bg(colors.ghost_element_hover))
+                        })
+                        .on_click({
+                            let name = name.clone();
+                            cx.listener(move |_, _, _, cx| {
+                                settings::set(cx, "theme", json!(name.to_string()));
+                            })
+                        })
+                        .child(Label::new(name).size(LabelSize::Small).color(if selected {
+                            Color::Default
+                        } else {
+                            Color::Muted
+                        }))
+                }))
+        });
+        let custom_control = h_flex()
+            .flex_wrap()
+            .justify_end()
+            .gap(px(8.))
+            .children(custom_chips)
+            .child(
+                Button::new("new-theme", t!("settings-new-theme"))
+                    .icon(IconName::Plus)
+                    .on_click(
+                        cx.listener(|this, _, _, cx| match settings::create_theme_file() {
+                            Ok((path, name)) => {
+                                settings::set(cx, "theme", json!(name));
+                                open_in_editor(&path);
+                            }
+                            Err(error) => {
+                                this.notice = Some((
+                                    t!("settings-could-not-create-a-theme", error = error),
+                                    Color::Warning,
+                                ));
+                                cx.notify();
+                            }
+                        }),
+                    ),
+            )
+            .child(
+                IconButton::new("open-themes-folder", IconName::FolderOpen)
+                    .tooltip(Tooltip::text(t!("settings-open-the-themes-folder")))
+                    .on_click(move |_, _, _| {
+                        std::fs::create_dir_all(&themes_directory).ok();
+                        platform::reveal_in_file_manager(&themes_directory);
+                    }),
+            )
+            .into_any_element();
+        let themes_label = sessions::display_path(&settings::themes_directory());
+        let theme_banner = (!theme_problems.is_empty()).then(|| {
+            v_flex()
+                .mt(px(8.))
+                .gap(px(4.))
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(6.))
+                .bg(colors.warning_background)
+                .children(theme_problems.into_iter().map(|problem| {
+                    h_flex()
+                        .gap(px(8.))
+                        .child(
+                            Icon::new(IconName::Warning)
+                                .size(IconSize::XSmall)
+                                .color(Color::Warning),
+                        )
+                        .child(Label::new(problem).size(LabelSize::Small))
+                }))
+        });
+
+        let stepper = |key: &'static str, value: f32, cx: &mut Context<Self>| {
+            let step = |delta: f32| {
+                move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                    let next = (value + delta).clamp(8., 32.);
+                    settings::set(cx, key, json!(next as u64));
+                }
+            };
+            let _ = cx;
+            h_flex()
+                .gap(px(4.))
+                .child(
+                    IconButton::new(
+                        ElementId::Name(format!("{key}-down").into()),
+                        IconName::Dash,
+                    )
+                    .tooltip(Tooltip::text(t!("settings-smaller")))
+                    .on_click(step(-1.)),
+                )
+                .child(
+                    div()
+                        .w(px(44.))
+                        .flex()
+                        .justify_center()
+                        .child(Label::new(format!("{} px", value as u64))),
+                )
+                .child(
+                    IconButton::new(ElementId::Name(format!("{key}-up").into()), IconName::Plus)
+                        .tooltip(Tooltip::text(t!("settings-larger")))
+                        .on_click(step(1.)),
+                )
+                .into_any_element()
+        };
+
+        let field = |key: &'static str, input: &Entity<TextInput>, cx: &mut Context<Self>| {
+            div()
+                .w(px(220.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.editor_background)
+                .key_context(SETTINGS_FIELD_CONTEXT)
+                .on_action(cx.listener(move |this, _: &crate::chat::Submit, _, cx| {
+                    this.commit_font_field(key, cx)
+                }))
+                .on_mouse_down_out(
+                    cx.listener(move |this, _, _, cx| this.commit_font_field(key, cx)),
+                )
+                .child(input.clone())
+                .into_any_element()
+        };
+        let mut out: Vec<AnyElement> = vec![
+            row(
+                t!("settings-theme-palette").into(),
+                t!("settings-theme-palette-about").into(),
+                palette_control,
+            ),
+            row(
+                t!("settings-theme-mode").into(),
+                t!("settings-theme-mode-about").into(),
+                mode_control,
+            ),
+            row(
+                t!("settings-your-themes").into(),
+                t!("settings-your-themes-about", folder = themes_label).into(),
+                custom_control,
+            ),
+        ];
+        if let Some(banner) = theme_banner {
+            out.push(banner.into_any_element());
+        }
+        out.push(row(
+            t!("settings-chat-width").into(),
+            match current.content_max_width {
+                Some(width) => t!("settings-chat-width-about", width = width),
+                None => t!("settings-chat-width-full-about"),
+            }
+            .into(),
+            width_control,
+        ));
+        out.push(group(t!("settings-fonts").into()).into_any_element());
+        out.push(row(
+            t!("settings-interface-font").into(),
+            t!("settings-interface-font-about").into(),
+            field("ui_font_family", &page.ui_font, cx),
+        ));
+        out.push(row(
+            t!("settings-message-size").into(),
+            t!("settings-message-size-about").into(),
+            stepper("agent_font_size", current.agent_font_size, cx),
+        ));
+        out.push(row(
+            t!("settings-code-font").into(),
+            t!("settings-code-font-about").into(),
+            field("buffer_font_family", &page.code_font, cx),
+        ));
+        out.push(row(
+            t!("settings-code-size").into(),
+            t!("settings-code-size-about").into(),
+            stepper("buffer_font_size", current.buffer_font_size, cx),
+        ));
+        out
+    }
+}

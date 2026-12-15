@@ -1,9 +1,15 @@
+//! [INPUT]: 语义颜色、系统文字布局和金箔纹理的字簇采样。
+//! [OUTPUT]: 标题、说明和随进度明暗变化的提示。
+//! [POS]: 品牌字沿用原有字体和省略规则。其余文字走单色路径。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 use std::time::Duration;
 
 use gpui::{App, FontWeight, Pixels, SharedString, Window, div, prelude::*, pulsating_between, px};
 
 use super::animation::phase;
-use super::theme::Color;
+use super::foil::Foil;
+use super::theme::{ActiveTheme as _, Color};
 
 const PULSE_PERIOD: Duration = Duration::from_millis(1600);
 
@@ -109,7 +115,13 @@ impl RenderOnce for Label {
                 )
             })
             .when(self.truncate, |this| this.min_w(px(0.)).truncate())
-            .child(self.text)
+            .map(|label| {
+                if self.color == Color::Brand {
+                    label.child(Foil::on(&cx.theme().colors).text(self.text))
+                } else {
+                    label.child(self.text)
+                }
+            })
     }
 }
 

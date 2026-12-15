@@ -1,7 +1,13 @@
+//! [INPUT]: GPUI 行交互、快捷键、主题和金箔贴图。
+//! [OUTPUT]: 可点击列表行、会话状态点、键位和提示。
+//! [POS]: 统一项目栏和菜单的槽位布局。品牌状态点复用金箔。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 use gpui::{
     AnyElement, AnyView, App, ClickEvent, ElementId, SharedString, Window, div, prelude::*, px,
 };
 
+use super::foil::Foil;
 use super::label::{Label, LabelSize};
 use super::theme::{ActiveTheme as _, Color};
 
@@ -189,11 +195,13 @@ impl Indicator {
 
 impl RenderOnce for Indicator {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        div()
-            .flex_none()
-            .size(px(6.))
-            .rounded_full()
-            .bg(self.color.icon(cx))
+        div().flex_none().size(px(6.)).rounded_full().map(|dot| {
+            if self.color == Color::Brand {
+                dot.child(Foil::on(&cx.theme().colors).fill(3.))
+            } else {
+                dot.bg(self.color.icon(cx))
+            }
+        })
     }
 }
 

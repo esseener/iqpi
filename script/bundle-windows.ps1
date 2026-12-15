@@ -1,43 +1,61 @@
-# Builds the Windows release in target/release:
-#   pi-gpui.app\
-#     bin\pi-gpui.exe
-#     share\pi-gpui\            plugins and licenses
-#   pi-gpui-<version>-<arch>-windows.zip
-# The updater replaces the whole pi-gpui.app folder, as on Linux.
+# [INPUT]: Cargo 工程、Windows 目标和 cargo-about。
+# [OUTPUT]: 生成只含程序、许可和空配置目录的 iqpi 便携包。
+# [POS]: 本地打包与 Windows CI 使用同一入口。
+# [PROTOCOL]: Update this header on change, then check AGENTS.md
 $ErrorActionPreference = 'Stop'
-Set-Location (Split-Path $PSScriptRoot -Parent)
+Set-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
 
 cargo build --release --locked
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $version = [regex]::Match(
     (Get-Content Cargo.toml -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
-$hostLine = (& rustc -vV | Select-String '^host:').ToString()
-$arch = ($hostLine -replace '^host: ', '') -replace '-.*$', ''
+$triple = ((& rustc -vV | Select-String '^host:').ToString() -replace '^host: ', '').Trim()
+$arch = $triple -replace '-.*$', ''
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
-$release = Join-Path $target 'release'
-$app = Join-Path $release 'pi-gpui.app'
+$release = (Resolve-Path -LiteralPath (Join-Path $target 'release')).Path
+$binary = Join-Path $release 'iqpi.exe'
+$asset = Join-Path $release "iqpi-$version-$arch-windows.zip"
+$job = [guid]::NewGuid().ToString('N')
+$licenses = Join-Path $release "$job-licenses.txt"
+$staged = Join-Path $release "$job.zip"
 
-if (Test-Path $app) { Remove-Item $app -Recurse -Force }
-New-Item -ItemType Directory -Force -Path `
-    (Join-Path $app 'bin'), (Join-Path $app 'share\pi-gpui') | Out-Null
-Copy-Item (Join-Path $release 'pi-gpui.exe') (Join-Path $app 'bin\pi-gpui.exe')
-if (Test-Path plugins) {
-    Copy-Item plugins (Join-Path $app 'share\pi-gpui\plugins') -Recurse
+try {
+    # 只收集本次 Windows 构建的依赖许可。
+    cargo about generate --locked --fail --target $triple about.hbs -o $licenses
+    if ($LASTEXITCODE -ne 0) { throw 'cargo-about failed' }
+    $syntax = & $binary --syntax-licenses | Out-String
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($syntax)) {
+        throw 'No syntax licenses returned by iqpi'
+    }
+    Add-Content -LiteralPath $licenses -Encoding utf8 -Value @(
+        '', 'Syntax definitions for code highlighting (two-face, from bat)', '', $syntax
+    )
+
+    # 使用文件白名单，避免打包调用者放在程序目录中的配置、插件和会话。
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [IO.Compression.ZipFile]::Open($staged, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        $files = [ordered]@{
+            'iqpi/iqpi.exe' = $binary
+            'iqpi/LICENSE' = (Resolve-Path -LiteralPath LICENSE).Path
+            'iqpi/JetBrainsMono-OFL.txt' = (Resolve-Path -LiteralPath 'assets\fonts\OFL.txt').Path
+            'iqpi/THIRD_PARTY_LICENSES.txt' = $licenses
+        }
+        foreach ($file in $files.GetEnumerator()) {
+            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $archive, $file.Value, $file.Key, [IO.Compression.CompressionLevel]::Optimal
+            ) | Out-Null
+        }
+        $archive.CreateEntry('iqpi/data/') | Out-Null
+        $archive.CreateEntry('iqpi/agent/') | Out-Null
+    } finally {
+        $archive.Dispose()
+    }
+    [IO.File]::Move($staged, $asset, $true)
+    Write-Output $asset
+} finally {
+    foreach ($path in $licenses, $staged) {
+        if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path }
+    }
 }
-Copy-Item LICENSE (Join-Path $app 'share\pi-gpui\LICENSE')
-# The bundled JetBrains Mono font is distributed under this license.
-Copy-Item assets\fonts\OFL.txt (Join-Path $app 'share\pi-gpui\JetBrainsMono-OFL.txt')
-
-# Writes the Rust crates' licenses and appends the syntax definitions' ones.
-& bash script/third-party-licenses.sh `
-    (Join-Path $app 'bin\pi-gpui.exe') `
-    (Join-Path $app 'share\pi-gpui\THIRD_PARTY_LICENSES.txt')
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-# "windows" comes last: a name ending in -<arch>.zip is what the Mac app's
-# updater looks for, and an Intel Mac must not be handed this zip.
-$asset = Join-Path $release "pi-gpui-$version-$arch-windows.zip"
-if (Test-Path $asset) { Remove-Item $asset -Force }
-Compress-Archive -Path $app -DestinationPath $asset
-Write-Output $asset

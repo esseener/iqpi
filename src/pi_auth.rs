@@ -1,3 +1,8 @@
+//! [INPUT]: 当前 Pi 的模型表、账户状态和交互终端。
+//! [OUTPUT]: 只查询可用供应商，用户确认后交给 Pi 登录或退出。
+//! [POS]: 向设置页提供状态和终端提示。凭据由 Pi 保存。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+//!
 //! Logging pi in to model providers with pi's own `pi auth` commands.
 //!
 //! `pi auth login` needs a terminal, so it runs in a pseudo-terminal: the app
@@ -5,17 +10,17 @@
 //! itself (it opens the browser and saves the credential in its auth.json);
 //! the app never sees a token, only an API key the user types for pi.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::channel::mpsc;
 use serde_json::Value;
 
-use crate::pi::Installation;
+use crate::pi::{self, Installation};
 
 /// Not a provider: asking pi to log in to it makes pi list the real ones.
 const NO_PROVIDER: &str = "__pi-gpui__";
@@ -32,77 +37,124 @@ pub enum AuthState {
 pub struct ProviderStatus {
     pub id: String,
     pub state: AuthState,
-    /// pi stored a credential for it (`pi auth logout` can remove it).
-    pub stored: bool,
+    /// 只有可由 Pi 登录的供应商才提供手动退出入口。
+    pub can_logout: bool,
 }
 
-fn command(installation: &Installation) -> Command {
-    installation.command()
+const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 从模型表选出拥有可用模型的供应商。重复模型只需查询一次。
+fn available_providers(table: &str) -> BTreeSet<&str> {
+    let mut lines = table.lines();
+    if !lines.any(|line| line.split_whitespace().take(2).eq(["provider", "model"])) {
+        return BTreeSet::new();
+    }
+    lines
+        .filter_map(|line| {
+            let mut columns = line.split_whitespace();
+            let id = columns.next()?;
+            columns.next()?;
+            valid_id(id).then_some(id)
+        })
+        .collect()
 }
 
-/// The providers pi can log in to, with their state. Blocking: runs pi
-/// once to list them and once per provider to check it, a few at a time.
-pub fn providers(installation: &Installation) -> Result<Vec<ProviderStatus>, String> {
-    let listed = command(installation)
-        .args(["auth", "login", NO_PROVIDER])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| t!("login-could-not-run-pi", error = error))?;
-    let ids = list_after(&String::from_utf8_lossy(&listed.stderr), "Providers:");
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('-')
+        && id.len() <= 256
+        && !id.contains(|c: char| c.is_control() || c.is_whitespace())
+}
+
+fn provider_list(installation: &Installation) -> Result<Vec<String>, String> {
+    // Pi 在非交互终端对不存在的供应商返回可登录的 ID。
+    let output = pi::run_captured(
+        installation.command().args(["auth", "login", NO_PROVIDER]),
+        QUERY_TIMEOUT,
+    )
+    .map_err(|error| t!("login-could-not-run-pi", error = error))?;
+    let ids = list_after(&String::from_utf8_lossy(&output.stderr), "Providers:");
     if ids.is_empty() {
         return Err(t!("login-no-provider-list"));
     }
-    let stored = command(installation)
-        .args(["auth", "logout", NO_PROVIDER])
-        .stdin(Stdio::null())
-        .output()
-        .map(|output| {
-            list_after(
-                &String::from_utf8_lossy(&output.stderr),
-                "Stored credentials:",
-            )
-        })
-        .unwrap_or_default();
+    Ok(ids)
+}
 
-    let states: Vec<Mutex<Option<AuthState>>> = ids.iter().map(|_| Mutex::new(None)).collect();
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..8 {
-            scope.spawn(|| {
-                loop {
-                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(id) = ids.get(index) else {
-                        break;
-                    };
-                    *states[index].lock().unwrap() = Some(check(installation, id));
-                }
-            });
-        }
+/// 用两次查询取得列表，只向有可用模型的供应商询问登录类型。
+pub fn providers(installation: &Installation) -> Result<Vec<ProviderStatus>, String> {
+    let (ids, models) = std::thread::scope(|scope| {
+        let list = scope.spawn(|| provider_list(installation));
+        let models = pi::run_with_timeout(
+            installation
+                .command()
+                .env("NO_COLOR", "1")
+                .env("PI_SKIP_VERSION_CHECK", "1")
+                .arg("--list-models"),
+            QUERY_TIMEOUT,
+        );
+        (
+            list.join()
+                .unwrap_or_else(|_| Err(t!("login-no-provider-list"))),
+            models,
+        )
     });
-    Ok(ids
-        .iter()
-        .zip(states)
-        .map(|(id, state)| ProviderStatus {
-            stored: stored.contains(id),
-            id: id.clone(),
-            state: state.into_inner().unwrap().unwrap_or(AuthState::Invalid),
-        })
-        .collect())
+    let ids = ids?;
+    // 模型目录暂不可用时仍允许用户选择供应商登录。
+    match models {
+        Ok(models) => Ok(statuses(ids, &models, |id| check(installation, id))),
+        Err(_) => Ok(ids
+            .into_iter()
+            .map(|id| ProviderStatus {
+                id,
+                state: AuthState::Invalid,
+                can_logout: false,
+            })
+            .collect()),
+    }
+}
+
+fn statuses(
+    ids: Vec<String>,
+    models: &str,
+    check: impl Fn(&str) -> AuthState,
+) -> Vec<ProviderStatus> {
+    let mut available = available_providers(models);
+    let mut list = Vec::with_capacity(ids.len());
+    for id in ids {
+        let state = if available.remove(id.as_str()) {
+            check(&id)
+        } else {
+            AuthState::NotReady
+        };
+        let can_logout =
+            matches!(&state, AuthState::Ready(kind) if kind == "oauth" || kind == "api_key");
+        list.push(ProviderStatus {
+            id,
+            state,
+            can_logout,
+        });
+    }
+    // 本地服务和自定义配置在模型表中可用，但不提供 Pi 登录。
+    list.extend(available.into_iter().map(|id| ProviderStatus {
+        id: id.to_owned(),
+        state: AuthState::Ready(String::new()),
+        can_logout: false,
+    }));
+    list
 }
 
 fn check(installation: &Installation, provider: &str) -> AuthState {
-    let Ok(output) = command(installation)
-        .args([
+    let Ok(output) = pi::run_captured(
+        installation.command().args([
             "auth",
             "check",
             "--provider",
             provider,
             "--json",
             "--no-refresh",
-        ])
-        .stdin(Stdio::null())
-        .output()
-    else {
+        ]),
+        QUERY_TIMEOUT,
+    ) else {
         return AuthState::Invalid;
     };
     let result: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
@@ -120,7 +172,7 @@ fn list_after(text: &str, prefix: &str) -> Vec<String> {
         .map(|list| {
             list.split(',')
                 .map(str::trim)
-                .filter(|id| !id.is_empty() && *id != "none")
+                .filter(|id| valid_id(id) && *id != "none")
                 .map(str::to_string)
                 .collect()
         })
@@ -129,12 +181,18 @@ fn list_after(text: &str, prefix: &str) -> Vec<String> {
 
 /// `pi auth logout <provider>`. Blocking.
 pub fn logout(installation: &Installation, provider: &str) -> Result<(), String> {
-    let output = command(installation)
-        .args(["auth", "logout", provider])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| t!("login-could-not-run-pi", error = error))?;
+    if !valid_id(provider) {
+        return Err(t!("login-logout-failed"));
+    }
+    let output = pi::run_captured(
+        installation.command().args(["auth", "logout", provider]),
+        QUERY_TIMEOUT,
+    )
+    .map_err(|error| t!("login-could-not-run-pi", error = error))?;
     if output.status.success() {
+        if String::from_utf8_lossy(&output.stdout).contains("No stored credentials") {
+            return Err(t!("login-no-stored-account"));
+        }
         Ok(())
     } else {
         Err(last_line(&String::from_utf8_lossy(&output.stderr))
@@ -171,6 +229,9 @@ impl LoginProcess {
         provider: &str,
         api_key: bool,
     ) -> std::io::Result<(Self, mpsc::UnboundedReceiver<LoginEvent>)> {
+        if !valid_id(provider) {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+        }
         let mut args: Vec<OsString> = vec!["auth".into(), "login".into(), provider.into()];
         if api_key {
             args.push("--api-key".into());
@@ -378,9 +439,17 @@ impl Transcript {
 /// Whether a question asks for something to keep hidden.
 pub fn is_secret_question(question: &str) -> bool {
     let question = question.to_lowercase();
-    ["api key", "token", "password", "secret"]
-        .iter()
-        .any(|word| question.contains(word))
+    [
+        "api key",
+        "token",
+        "password",
+        "secret",
+        "authorization code",
+        "redirect url",
+        "paste the code",
+    ]
+    .iter()
+    .any(|word| question.contains(word))
 }
 
 #[cfg(test)]
@@ -419,11 +488,41 @@ mod tests {
         transcript.feed(&bytes[3..]);
         assert_eq!(transcript.question(), Some("Ключ API key:"));
         assert!(is_secret_question("Enter DeepSeek API key:"));
-        assert!(!is_secret_question(
+        assert!(is_secret_question(
             "Paste the authorization code / redirect URL here:"
         ));
+        assert!(is_secret_question(
+            "Paste the code (http://localhost/callback):"
+        ));
+        assert!(!is_secret_question("Choose a provider:"));
         transcript.answered("sk-123", true);
         assert_eq!(transcript.lines[0], "Ключ API key: ••••••");
+    }
+
+    #[test]
+    fn provider_queries_only_check_active_login_providers_once() {
+        let calls = std::cell::Cell::new(0);
+        let list = statuses(
+            vec!["a".into(), "b".into()],
+            "provider  model  context\na  first  64K\na  second  4K\nlocal  one  8K",
+            |id| {
+                assert_eq!(id, "a");
+                calls.set(calls.get() + 1);
+                AuthState::Ready("oauth".into())
+            },
+        );
+        assert_eq!(calls.get(), 1);
+        assert!(list[0].can_logout);
+        assert_eq!(list[1].state, AuthState::NotReady);
+        assert_eq!(list[2].id, "local");
+        assert!(!list[2].can_logout);
+        assert_eq!(
+            statuses(vec!["a".into()], "No models available", |_| unreachable!())[0].state,
+            AuthState::NotReady
+        );
+        for invalid in ["--option", "a\nb", "a b", ""] {
+            assert!(!valid_id(invalid));
+        }
     }
 
     #[test]

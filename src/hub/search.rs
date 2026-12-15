@@ -1,3 +1,8 @@
+//! [INPUT]: 会话索引、查询输入和 HubView。
+//! [OUTPUT]: 项目搜索、结果导航与会话定位。
+//! [POS]: 搜索接管主视图时释放设置弹窗。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 //! The session search page (⌘⇧F), modeled on Zed's project search: a query
 //! field with match case, whole word and regex toggles, and the matching
 //! lines grouped by session. Enter or a click opens the session at the line.
@@ -92,7 +97,11 @@ impl HubView {
                 _input_subscription: subscription,
             });
         }
-        self.settings_active = false;
+        if let Some(chat) = &self.active_chat {
+            chat.update(cx, |chat, cx| chat.suspend_animation(cx));
+        }
+        self.close_settings(cx);
+        self.focus_active_chat = false;
         self.search_open = true;
         if let Some(page) = &self.search {
             let input = page.input.clone();

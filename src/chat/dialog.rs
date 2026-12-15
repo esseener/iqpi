@@ -1,3 +1,8 @@
+//! [INPUT]: Pi 交互请求、会话消息行、助理回复样式与输入栏。
+//! [OUTPUT]: 响应选择、确认、输入和编辑。替换提问时取消旧请求并保留草稿。
+//! [POS]: 历史插入前端时，活动问答与回复行一起调整位置。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+//!
 //! Extension dialogs (`extension_ui_request` with `select`, `confirm`,
 //! `input` or `editor`), asked inline in the transcript instead of a popup.
 //!
@@ -45,10 +50,10 @@ pub(super) struct DialogRow {
 /// The dialog pi is waiting on.
 pub(super) struct PendingDialog {
     id: String,
-    row: usize,
+    pub(super) row: usize,
     highlight: usize,
-    /// Composer text before an `editor` prefill replaced it.
-    saved_draft: Option<SharedString>,
+    /// 提问期间只编辑临时答案，结束后完整归还原输入状态。
+    pub(super) saved_draft: Box<TextInput>,
     _timeout: Task<()>,
 }
 
@@ -56,8 +61,36 @@ impl DialogKind {
     fn choices(&self) -> Vec<String> {
         match self {
             DialogKind::Select(options) => options.clone(),
-            DialogKind::Confirm(_) => vec![t!("dialog-yes"), "No".to_string()],
+            DialogKind::Confirm(_) => vec![t!("dialog-yes"), t!("dialog-no")],
             DialogKind::Input | DialogKind::Editor => Vec::new(),
+        }
+    }
+
+    fn typed_choice(&self, text: &str) -> Option<usize> {
+        let Self::Select(options) = self else {
+            return None;
+        };
+        let text = text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        if let Ok(index) = text.parse::<usize>()
+            && (1..=options.len()).contains(&index)
+        {
+            return Some(index - 1);
+        }
+        options
+            .iter()
+            .position(|item| item.starts_with(FREE_TEXT_PREFIX))
+    }
+
+    pub(super) fn accepts(&self, text: &str) -> bool {
+        match self {
+            Self::Input => !text.trim().is_empty(),
+            // 编辑器允许用户有意清空原文。
+            Self::Editor => true,
+            Self::Select(_) => self.typed_choice(text).is_some(),
+            Self::Confirm(_) => false,
         }
     }
 
@@ -99,33 +132,31 @@ impl ChatView {
             _ => return false,
         };
 
-        // A dialog still pending was resolved by pi (timeout): close its card.
+        // Pi 的两个提问可以重叠。先取消被替换的请求，不能只关闭它的卡片。
+        if let Some(old) = self.dialog.as_ref().map(|dialog| dialog.id.clone())
+            && old != id
+        {
+            self.respond_dialog(&old, json!({"cancelled":true}));
+        }
         self.close_dialog(DialogState::Closed, changed, cx);
 
         let queued_answer = self.queued_dialog_answer.take();
-        if let (DialogKind::Input, Some(answer)) = (&kind, &queued_answer) {
-            // The answer was typed before pi asked for it.
-            self.respond_dialog(&id, json!({ "value": answer }));
+        if let (DialogKind::Input, Some(answer)) = (&kind, &queued_answer)
+            && self.respond_dialog(&id, json!({ "value": answer }))
+        {
             self.push_dialog_row(title, kind, DialogState::Answered(answer.clone()), changed);
             return true;
         }
 
         let row = self.push_dialog_row(title, kind.clone(), DialogState::Pending, changed);
-        let saved_draft = match (&kind, record["prefill"].as_str()) {
-            (DialogKind::Editor, Some(prefill)) if !prefill.is_empty() => {
-                let draft = self.composer.read(cx).text();
-                let prefill = prefill.to_string();
-                self.composer
-                    .update(cx, |composer, cx| composer.set_text(prefill, cx));
-                Some(draft)
-            }
-            _ => None,
+        self.close_popovers(cx);
+        let prefill = match kind {
+            DialogKind::Editor => record["prefill"].as_str().unwrap_or_default(),
+            _ => "",
         };
-        if kind.uses_composer() {
-            self.composer.update(cx, |composer, cx| {
-                composer.set_placeholder(t!("dialog-answer-placeholder"), cx)
-            });
-        }
+        let saved_draft = self
+            .composer
+            .update(cx, |input, cx| input.begin_answer(prefill, cx));
         // pi answers by itself when the timeout passes; close the card then.
         let timeout = match record["timeout"].as_u64() {
             Some(ms) if ms > 0 => {
@@ -153,6 +184,7 @@ impl ChatView {
             saved_draft,
             _timeout: timeout,
         });
+        self.refresh_placeholder(cx);
         self.focus_dialog = true;
         true
     }
@@ -190,18 +222,15 @@ impl ChatView {
             return;
         };
         if let Some(Row::Dialog(row)) = self.rows.get_mut(dialog.row) {
-            if row.kind.uses_composer() {
-                self.composer.update(cx, |composer, cx| {
-                    composer.set_placeholder(composer_placeholder(), cx)
-                });
-            }
             row.state = state;
             changed.push(dialog.row);
         }
-        if let Some(draft) = dialog.saved_draft {
-            self.composer
-                .update(cx, |composer, cx| composer.set_text(draft, cx));
-        }
+        self.composer.update(cx, |input, cx| {
+            *input = *dialog.saved_draft;
+            cx.notify();
+        });
+        self.refresh_placeholder(cx);
+        self.focus_dialog = true;
     }
 
     /// Sends the response for the pending dialog and updates its card.
@@ -209,26 +238,32 @@ impl ChatView {
         let Some(id) = self.dialog.as_ref().map(|dialog| dialog.id.clone()) else {
             return;
         };
-        self.respond_dialog(&id, response);
+        let previous_len = self.rows.len();
         let mut changed = Vec::new();
-        self.close_dialog(state, &mut changed, cx);
-        self.sync_list(self.rows.len(), changed);
+        if self.respond_dialog(&id, response) {
+            self.close_dialog(state, &mut changed, cx);
+        } else {
+            self.queued_dialog_answer = None;
+        }
+        self.sync_list(previous_len, changed);
         cx.emit(ChatEvent::Changed);
         cx.notify();
     }
 
     /// Writes an `extension_ui_response`. Its id must be the request's, so it
     /// bypasses `send`, which stamps a fresh id on every command.
-    pub(super) fn respond_dialog(&mut self, id: &str, mut response: Value) {
+    pub(super) fn respond_dialog(&mut self, id: &str, mut response: Value) -> bool {
         response["type"] = json!("extension_ui_response");
         response["id"] = json!(id);
         let result = match &self.connection {
             Connection::Ready(process) => process.send(response),
-            _ => Err("pi is not connected".to_string()),
+            _ => Err(t!("chat-pi-is-not-connected")),
         };
         if let Err(error) = result {
             self.push_notice(Tone::Error, error);
+            return false;
         }
+        true
     }
 
     /// The question pi waits on, for plugins (`sessions.get`).
@@ -317,9 +352,6 @@ impl ChatView {
             }
             DialogKind::Input | DialogKind::Editor => {
                 let text = answer.ok_or("give answer: the text")?.to_string();
-                if row.kind.uses_composer() {
-                    self.composer.update(cx, |composer, cx| composer.clear(cx));
-                }
                 self.answer_dialog(
                     json!({ "value": text }),
                     DialogState::Answered(text.clone()),
@@ -335,103 +367,74 @@ impl ChatView {
     }
 
     fn pick_choice(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(dialog) = &self.dialog else {
-            return;
-        };
-        let Some(Row::Dialog(row)) = self.rows.get(dialog.row) else {
-            return;
-        };
-        let choices = row.kind.choices();
-        let Some(choice) = choices.get(index).cloned() else {
-            return;
-        };
-        match row.kind {
-            DialogKind::Confirm(_) => self.answer_dialog(
+        match self.question() {
+            Some(DialogKind::Confirm(_)) if index < 2 => self.answer_dialog(
                 json!({ "confirmed": index == 0 }),
-                DialogState::Answered(choice),
+                DialogState::Answered(if index == 0 {
+                    t!("dialog-yes")
+                } else {
+                    t!("dialog-no")
+                }),
                 cx,
             ),
-            _ => self.answer_dialog(
-                json!({ "value": choice }),
-                DialogState::Answered(choice),
-                cx,
-            ),
+            Some(DialogKind::Select(options)) => {
+                if let Some(choice) = options.get(index).cloned() {
+                    self.answer_dialog(
+                        json!({ "value": choice }),
+                        DialogState::Answered(choice),
+                        cx,
+                    );
+                }
+            }
+            _ => {}
         }
     }
 
-    /// The pending dialog's choices when it shows them in the card.
-    /// What the message field says while it is empty: a question that
-    /// takes typed text asks for the answer there.
-    pub(super) fn placeholder_now(&self) -> String {
-        let answering = self
-            .dialog
-            .as_ref()
-            .and_then(|dialog| self.rows.get(dialog.row))
-            .is_some_and(|row| matches!(row, Row::Dialog(row) if row.kind.uses_composer()));
-        if answering {
-            t!("dialog-answer-placeholder")
-        } else {
-            composer_placeholder()
-        }
+    pub(super) fn question(&self) -> Option<&DialogKind> {
+        let Row::Dialog(row) = self.rows.get(self.dialog.as_ref()?.row)? else {
+            return None;
+        };
+        Some(&row.kind)
     }
 
-    fn pending_choices(&self) -> Option<Vec<String>> {
-        let dialog = self.dialog.as_ref()?;
-        match self.rows.get(dialog.row) {
-            Some(Row::Dialog(row)) if !row.kind.uses_composer() => Some(row.kind.choices()),
+    fn choice_count(&self) -> Option<usize> {
+        match self.question()? {
+            DialogKind::Select(options) => Some(options.len()),
+            DialogKind::Confirm(_) => Some(2),
             _ => None,
         }
     }
 
-    /// The card takes the keys while a select or confirm waits.
     pub(super) fn dialog_takes_keys(&self) -> bool {
-        self.pending_choices().is_some()
+        self.choice_count().is_some()
     }
 
-    /// Enter in the composer while a dialog waits. Returns true when the text
-    /// went to the dialog instead of being sent as a prompt.
-    pub(super) fn submit_to_dialog(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
-        let Some(dialog) = &self.dialog else {
-            return false;
-        };
-        let Some(Row::Dialog(row)) = self.rows.get(dialog.row) else {
-            return false;
-        };
-        match &row.kind {
+    /// 编号、点击和键盘选项使用同一索引。自由回答仅交给紧随其后的输入提问。
+    pub(super) fn submit_to_dialog(&mut self, text: &str, cx: &mut Context<Self>) {
+        let Some(kind) = self.question() else { return };
+        match kind {
             DialogKind::Input | DialogKind::Editor => {
-                let text = text.trim().to_string();
-                self.composer.update(cx, |composer, cx| composer.clear(cx));
+                let answer = if matches!(kind, DialogKind::Editor) {
+                    text
+                } else {
+                    text.trim()
+                };
                 self.answer_dialog(
-                    json!({ "value": text }),
-                    DialogState::Answered(text.clone()),
+                    json!({ "value": answer }),
+                    DialogState::Answered(answer.to_owned()),
                     cx,
                 );
-                true
             }
-            DialogKind::Select(options) => {
-                let text = text.trim();
-                if let Ok(number) = text.parse::<usize>()
-                    && (1..=options.len()).contains(&number)
-                {
-                    self.composer.update(cx, |composer, cx| composer.clear(cx));
-                    self.pick_choice(number - 1, cx);
-                    return true;
+            DialogKind::Select(_) => {
+                if let Some(index) = kind.typed_choice(text) {
+                    let text = text.trim();
+                    if text.parse::<usize>().ok() != Some(index + 1) {
+                        self.queued_dialog_answer = Some(text.to_owned());
+                    }
+                    self.pick_choice(index, cx);
                 }
-                // Free text answers a select through its free-text choice.
-                let Some(index) = options
-                    .iter()
-                    .position(|option| option.starts_with(FREE_TEXT_PREFIX))
-                else {
-                    return false;
-                };
-                let text = text.to_string();
-                self.composer.update(cx, |composer, cx| composer.clear(cx));
-                // The input that choice leads to is answered with this text.
-                self.queued_dialog_answer = Some(text);
-                self.pick_choice(index, cx);
-                true
             }
-            DialogKind::Confirm(_) => false,
+            DialogKind::Confirm(_) => {}
         }
     }
 
@@ -444,7 +447,7 @@ impl ChatView {
     }
 
     fn move_dialog_highlight(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let Some(count) = self.pending_choices().map(|choices| choices.len()) else {
+        let Some(count) = self.choice_count() else {
             return;
         };
         if count == 0 {
@@ -454,7 +457,7 @@ impl ChatView {
             dialog.highlight =
                 (dialog.highlight as isize + delta).rem_euclid(count as isize) as usize;
             let row = dialog.row;
-            self.list_state.splice(row..row + 1, 1);
+            self.invalidate_row(row);
         }
         cx.notify();
     }
@@ -485,17 +488,18 @@ impl ChatView {
         if modifiers.platform || modifiers.control || modifiers.alt || modifiers.function {
             return;
         }
-        let Some(choices) = self.pending_choices() else {
+        let Some(count) = self.choice_count() else {
             return;
         };
+        let confirm = matches!(self.question(), Some(DialogKind::Confirm(_)));
         let key = event.keystroke.key.as_str();
         let index = match key {
-            "y" if choices.len() == 2 && choices[0] == t!("dialog-yes") => Some(0),
-            "n" if choices.len() == 2 && choices[1] == t!("dialog-no") => Some(1),
+            "y" if confirm => Some(0),
+            "n" if confirm => Some(1),
             _ => key
                 .parse::<usize>()
                 .ok()
-                .filter(|number| (1..=choices.len().min(9)).contains(number))
+                .filter(|number| (1..=count.min(9)).contains(number))
                 .map(|number| number - 1),
         };
         if let Some(index) = index {
@@ -506,7 +510,10 @@ impl ChatView {
 
     /// Moves focus where the new dialog is answered. Called from render.
     pub(super) fn focus_pending_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !std::mem::take(&mut self.focus_dialog) || self.dialog.is_none() {
+        if !std::mem::take(&mut self.focus_dialog) {
+            return;
+        }
+        if self.dialog.is_none() && !self.focus_handle.is_focused(window) {
             return;
         }
         if self.dialog_takes_keys() {
@@ -528,7 +535,14 @@ impl ChatView {
                 .dialog
                 .as_ref()
                 .is_some_and(|dialog| dialog.row == index);
-        let highlight = self.dialog.as_ref().map_or(0, |dialog| dialog.highlight);
+        let highlight = if pending
+            && matches!(row.kind, DialogKind::Select(_))
+            && !self.composer.read(cx).text().is_empty()
+        {
+            row.kind.typed_choice(&self.composer.read(cx).text())
+        } else {
+            self.dialog.as_ref().map(|dialog| dialog.highlight)
+        };
         let key = |part: &str| SharedString::from(format!("{index}:{part}"));
 
         let title = (!row.title.trim().is_empty()).then(|| {
@@ -560,7 +574,7 @@ impl ChatView {
         let body: AnyElement = match &row.state {
             DialogState::Pending if pending && !row.kind.uses_composer() => {
                 let choices = row.kind.choices();
-                let numbered = matches!(row.kind, DialogKind::Confirm(_));
+                let confirm = matches!(row.kind, DialogKind::Confirm(_));
                 v_flex()
                     .gap(px(2.))
                     .children(choices.into_iter().enumerate().map(|(position, choice)| {
@@ -570,19 +584,21 @@ impl ChatView {
                             }
                             None => (choice.clone(), None),
                         };
-                        let active = position == highlight;
+                        let active = Some(position) == highlight;
                         h_flex()
                             .id(("dialog-choice", position))
                             .items_start()
                             .gap(px(8.))
                             .px(px(8.))
                             .py(px(5.))
-                            .rounded(px(5.))
+                            .rounded(px(10.))
                             .cursor_pointer()
                             .when(active, |this| this.bg(colors.element_selected))
                             .hover(|style| style.bg(colors.element_hover))
-                            .when(numbered, |this| {
-                                this.child(KeyHint::new(if position == 0 { "Y" } else { "N" }))
+                            .child(if confirm {
+                                KeyHint::new(if position == 0 { "Y" } else { "N" })
+                            } else {
+                                KeyHint::new((position + 1).to_string())
                             })
                             .child(
                                 v_flex()
@@ -660,7 +676,8 @@ impl ChatView {
                 )
             };
             h_flex()
-                .gap(px(12.))
+                .flex_wrap()
+                .gap(px(8.))
                 .when(!row.kind.uses_composer(), |this| {
                     this.child(hint("↑↓", t!("dialog-key-choose")))
                         .child(hint("Enter", t!("dialog-key-answer")))
@@ -669,7 +686,7 @@ impl ChatView {
                     this.child(hint("Enter", t!("dialog-key-send")))
                 })
                 .child(hint("Esc", t!("dialog-key-cancel")))
-                .when(matches!(row.kind, DialogKind::Select(_)), |this| {
+                .when(matches!(&row.kind, DialogKind::Select(options) if options.iter().any(|option| option.starts_with(FREE_TEXT_PREFIX))), |this| {
                     this.child(
                         Label::new(t!("dialog-or-type"))
                             .size(LabelSize::XSmall)
@@ -682,37 +699,52 @@ impl ChatView {
             .gap(px(8.))
             .px(px(12.))
             .py(px(10.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(if pending {
-                colors.border_focused
-            } else {
-                colors.border_variant
-            })
-            .bg(colors.panel_background)
+            .map(|dialog| colors.reply_with_radius(dialog, 18.))
+            .when(pending, |dialog| dialog.border_color(colors.border_focused))
+            .min_w(px(0.))
+            .overflow_hidden()
             .child(
-                h_flex()
-                    .gap(px(6.))
-                    .child(
-                        Icon::new(IconName::Message)
-                            .size(IconSize::XSmall)
-                            .color(if pending { Color::Accent } else { Color::Muted }),
-                    )
-                    .child(
-                        Label::new(if pending {
-                            t!("dialog-pi-is-asking")
-                        } else {
-                            t!("dialog-pi-asked")
-                        })
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted)
-                        .weight(FontWeight::MEDIUM),
-                    ),
+                h_flex().gap(px(6.)).child(assistant_avatar(26., cx)).child(
+                    Label::new(if pending {
+                        t!("dialog-pi-is-asking")
+                    } else {
+                        t!("dialog-pi-asked")
+                    })
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted)
+                    .weight(FontWeight::MEDIUM),
+                ),
             )
             .children(title)
             .children(message)
             .child(body)
             .children(hints)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_choices_or_explicit_free_text_answer_a_selection() {
+        let choices = DialogKind::Select(vec!["上午".into(), "下午".into()]);
+        assert!(choices.accepts(" 2 "));
+        assert_eq!(choices.typed_choice(" 2 "), Some(1));
+        for invalid in ["", "0", "3", "/login", "下午"] {
+            assert!(!choices.accepts(invalid));
+        }
+        let custom = DialogKind::Select(vec![format!("{FREE_TEXT_PREFIX} 其他")]);
+        assert!(custom.accepts("明天再说"));
+        assert!(!custom.accepts("  "));
+        assert!(!DialogKind::Confirm(String::new()).accepts("1"));
+    }
+
+    #[test]
+    fn an_answer_can_start_with_slash_and_an_editor_can_clear_its_prefill() {
+        assert!(DialogKind::Input.accepts("/login"));
+        assert!(!DialogKind::Input.accepts("  "));
+        assert!(DialogKind::Editor.accepts(""));
     }
 }

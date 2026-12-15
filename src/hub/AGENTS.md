@@ -1,0 +1,24 @@
+# src/hub/
+> L2 | Parent: ../AGENTS.md
+
+- `start.rs` 空项目仅显示品牌图标和操作。安装异常时提供修复入口。
+- `title_bar.rs` 单击标志切换左栏。右键和更多菜单按会话打开助理菜单。保留更新入口和窗口命中区。
+- `panels.rs` 两侧拖动条从中点渐隐。整条边缘可拖动，双击复位。底部显示 Pi 版本与外壳名。
+- `settings_frame.rs` 标记当前分类。按窗口高度布置壁纸控件。承接玻璃重置和滑轨拖动。
+- `settings_page.rs` 切换七个分类，渲染助理口吻、外观和语言。
+- `pi_settings_page.rs` 按当前项目选择配置目录。保存后向同目录会话同步最后的即时选项。
+- `pi_engine.rs` 常驻更新和口吻入口。展开后再构造七类高级选项。
+- `pi_extra.rs` 显示模型轮换、终端选项和本机清单新增的有限显示选项。
+- `pi_packages.rs` 按用户请求搜索包、调用包命令或启动资源选择器。
+- `pi_monitor.rs` 分开核验本机安装和官方版本。等待会话空闲后切换。
+- `pi_status.rs` 显示安装版本、会话版本与差异。提供提醒开关和终端入口。
+- `updates.rs` 标注 Pi 版本和 iqpi 外壳名。内核和扩展共用主题弹层。模型目录独立更新。
+- `reload.rs` 汇集手动、自动与单会话重载。复核配置和忙闲。
+- `login.rs` 搜索及展开提供商，转发登录问答。确认退出前核对账户。
+- `setups_page.rs` 编辑启动配置。项目菜单提供切换、重载和移除入口。
+- `wallpaper_page.rs` 并列展示默认压暗、全部统一开关与玻璃选项。按需展开来源、缩放与轮换。
+- `wallpaper_controls.rs` 全局设置和单图压暗共用滑轨与步进。单图拖动绑定原路径。
+- `wallpaper_gallery.rs` 在选中图上调节压暗值。其他缩略图显示已启用的独立值。
+- `search.rs` 维护跨会话搜索条件并打开匹配消息。
+
+[PROTOCOL]: Update this header on change, then check AGENTS.md

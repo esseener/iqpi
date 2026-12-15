@@ -1,3 +1,8 @@
+//! [INPUT]: 已标注样式的只读文本、选区与 GPUI 字形布局。
+//! [OUTPUT]: 文本测量、中文避头标点换行、绘制、选择、复制与链接打开。
+//! [POS]: 消息和 Markdown 共用同一套测量与绘制规则。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+//!
 //! Read-only text that can be selected with the mouse and copied: messages,
 //! thoughts and tool output in the transcript. Plain GPUI text cannot be
 //! selected, so this element shapes and paints its text itself.
@@ -343,10 +348,44 @@ fn shape_lines(
             return Some(unwrapped.into_vec());
         }
     }
-    text_system
+    let lines = text_system
         .shape_text(text.clone(), font_size, runs, width, None)
-        .ok()
-        .map(|lines| lines.into_vec())
+        .ok()?;
+    // 短句末行只剩标点时，收窄一次，让前面的字一起换行。
+    // 测量与绘制共用结果，原文和链接的字节位置保持不变。
+    if let Some(width) = width
+        && width >= font_size * 6.
+        && text.len() <= 512
+        && let [line] = lines.as_slice()
+        && let Some(last) = line.wrap_boundaries().last()
+        && punctuation_only(
+            &line.text,
+            line.runs()[last.run_ix].glyphs[last.glyph_ix].index,
+        )
+        && let Ok(balanced) = text_system.shape_text(
+            text.clone(),
+            font_size,
+            runs,
+            Some(width - font_size * 1.25),
+            None,
+        )
+        && let [new_line] = balanced.as_slice()
+        && new_line.wrap_boundaries().len() == line.wrap_boundaries().len()
+    {
+        return Some(balanced.into_vec());
+    }
+    Some(lines.into_vec())
+}
+
+fn punctuation_only(text: &str, start: usize) -> bool {
+    let Some(tail) = text.get(start..).map(str::trim) else {
+        return false;
+    };
+    start > 0
+        && !tail.is_empty()
+        && tail
+            .chars()
+            .all(|c| "。，、！？；：”’）》】」』…".contains(c))
 }
 
 impl IntoElement for SelectableText {
@@ -680,8 +719,19 @@ fn percent_decode(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod link_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn soft_wrap_keeps_final_chinese_punctuation_with_the_previous_words() {
+        assert!(punctuation_only("下午有空吗？", "下午有空吗".len()));
+        assert!(punctuation_only("“收到。” ", "“收到".len()));
+        assert!(!punctuation_only("下午有空吗？", "下午有空".len()));
+        assert!(!punctuation_only("。", 0));
+        assert!(!punctuation_only("hi! ", 2));
+        assert!(!punctuation_only("已完成", 1));
+        assert!(!punctuation_only("已完成 ", "已完成".len()));
+    }
 
     #[test]
     fn file_links_resolve_like_paths() {

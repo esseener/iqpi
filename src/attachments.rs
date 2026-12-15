@@ -1,3 +1,8 @@
+//! [INPUT]: 用户选取、粘贴、拖入的本地文件和 Pi 图片数据。
+//! [OUTPUT]: 创建短路径和显示名。编辑消息时恢复附件标签。按可见区域解码缩略图。
+//! [POS]: 文件和剪贴板图片在后台准备。提交时才展开标签，目录不递归复制。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+//!
 //! Files and images attached to a message, the way pi's terminal UI does it:
 //! the message carries a path and the model reads the file with its tools.
 //!
@@ -6,11 +11,13 @@
 //! - A pasted or dropped file gets a temporary link,
 //!   `$TMPDIR/pi-gpui-attachments/<id>/<name>`, so the path in the message is
 //!   short and stable while the original stays where it is. Windows cannot
-//!   make symlinks without extra privileges, so there the file is copied.
+//!   make symlinks without extra privileges. Only individual files are copied.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use gpui::AppContext as _;
 
 const IMAGE_EXTENSIONS: [&str; 7] = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tiff"];
 
@@ -29,7 +36,47 @@ pub struct Attachment {
     pub kind: AttachmentKind,
 }
 
+/// 输入栏只获取剪贴板内容，图片转码和文件系统操作由会话后台任务执行。
+#[derive(Clone)]
+pub enum AttachmentBatch {
+    Files(Vec<PathBuf>),
+    Image {
+        label: String,
+        image: std::sync::Arc<gpui::Image>,
+    },
+}
+
+impl AttachmentBatch {
+    pub fn prepare(self) -> Result<Vec<Attachment>, ()> {
+        match self {
+            Self::Files(files) => Ok(files.iter().map(|file| Attachment::prepare(file)).collect()),
+            Self::Image { label, image } => {
+                let path = save_clipboard_image(&image).map_err(|_| ())?;
+                Ok(vec![Attachment {
+                    label,
+                    path,
+                    kind: AttachmentKind::Image,
+                }])
+            }
+        }
+    }
+}
+
 impl Attachment {
+    pub fn prepare(path: &Path) -> Self {
+        let kind = if is_image(path) {
+            AttachmentKind::Image
+        } else {
+            AttachmentKind::File
+        };
+        let label = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let path = link_file(path).unwrap_or_else(|_| path.to_path_buf());
+        Self { label, path, kind }
+    }
+
     pub fn token(&self) -> String {
         format!("[{}]", self.label)
     }
@@ -43,51 +90,38 @@ pub fn is_image(path: &Path) -> bool {
         })
 }
 
-/// A temporary link to `original`, keeping its file name.
-pub fn link_file(original: &Path) -> std::io::Result<PathBuf> {
+/// 文件夹保持引用。Windows 无权建链接时也不递归复制目录。
+fn link_file(original: &Path) -> std::io::Result<PathBuf> {
     let name = original
         .file_name()
         .ok_or_else(|| std::io::Error::other("the path has no file name"))?;
-    let directory = std::env::temp_dir()
-        .join("pi-gpui-attachments")
-        .join(unique_id());
-    std::fs::create_dir_all(&directory)?;
+    let base = std::env::temp_dir().join("pi-gpui-attachments");
+    std::fs::create_dir_all(&base)?;
+    let directory = base.join(unique_id());
+    std::fs::create_dir(&directory)?;
     let link = directory.join(name);
     #[cfg(unix)]
-    std::os::unix::fs::symlink(original, &link)?;
+    let linked = std::os::unix::fs::symlink(original, &link);
     #[cfg(target_os = "windows")]
-    {
-        let linked = if original.is_dir() {
-            std::os::windows::fs::symlink_dir(original, &link)
-        } else {
-            std::os::windows::fs::symlink_file(original, &link)
-        };
-        if linked.is_err() {
-            // Developer mode is off: copy instead, so the message still works.
-            copy_path(original, &link)?;
-        }
+    let linked = if original.is_dir() {
+        std::os::windows::fs::symlink_dir(original, &link)
+    } else {
+        std::os::windows::fs::symlink_file(original, &link)
+            .or_else(|_| std::fs::copy(original, &link).map(drop))
+    };
+    if let Err(error) = linked {
+        // 创建失败时只清理本次的临时文件。原始路径由调用方保留。
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_dir(&directory);
+        return Err(error);
     }
     Ok(link)
-}
-
-#[cfg(target_os = "windows")]
-fn copy_path(original: &Path, destination: &Path) -> std::io::Result<()> {
-    if original.is_dir() {
-        std::fs::create_dir_all(destination)?;
-        for entry in std::fs::read_dir(original)? {
-            let entry = entry?;
-            copy_path(&entry.path(), &destination.join(entry.file_name()))?;
-        }
-        Ok(())
-    } else {
-        std::fs::copy(original, destination).map(drop)
-    }
 }
 
 /// Writes a clipboard image where pi's terminal UI writes it. TIFF and BMP
 /// (what macOS screenshots often put on the clipboard) become PNG, which
 /// every model and pi's `read` tool understand.
-pub fn save_clipboard_image(image: &gpui::Image) -> std::io::Result<PathBuf> {
+fn save_clipboard_image(image: &gpui::Image) -> std::io::Result<PathBuf> {
     use gpui::ImageFormat;
     let extension = match image.format {
         ImageFormat::Png | ImageFormat::Tiff | ImageFormat::Bmp => "png",
@@ -116,34 +150,29 @@ pub fn save_clipboard_image(image: &gpui::Image) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
-/// Absolute paths of existing image files mentioned in `text`, in order.
-/// Paths may contain spaces, so every path start (`/`, and `C:\` or `C:/` on
-/// Windows) that begins a word is tried against every image extension after it.
+/// 支持空格和中英文标点。只比较扩展名的几个字节，避免反复复制整段回复。
 pub fn image_paths_in(text: &str) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut search_from = 0;
     while let Some(start) = next_path_start(text, search_from) {
         search_from = start + 1;
-        let rest = &text[start..];
+        let rest = text[start..].split(['\r', '\n']).next().unwrap_or_default();
         let mut best = None;
         for (index, _) in rest.match_indices('.') {
-            let tail = &rest[index + 1..];
-            let Some(extension) = IMAGE_EXTENSIONS
-                .iter()
-                .find(|extension| tail.to_ascii_lowercase().starts_with(*extension))
-            else {
+            let tail = &rest.as_bytes()[index + 1..];
+            let Some(extension) = IMAGE_EXTENSIONS.iter().find(|extension| {
+                tail.get(..extension.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(extension.as_bytes()))
+            }) else {
                 continue;
             };
             let end = index + 1 + extension.len();
             let ends_word = rest[end..]
                 .chars()
                 .next()
-                .is_none_or(|character| character.is_whitespace() || "\"').,`".contains(character));
+                .is_none_or(|c| c.is_whitespace() || "\"').,`，。！？；、：）》】”」".contains(c));
             if ends_word && Path::new(&rest[..end]).is_file() {
                 best = Some(end);
-            }
-            if rest[..index].contains('\n') {
-                break;
             }
         }
         if let Some(end) = best {
@@ -165,8 +194,9 @@ fn next_path_start(text: &str, from: usize) -> Option<usize> {
     let mut previous = text[..from].chars().next_back();
     for (offset, character) in text[from..].char_indices() {
         let index = from + offset;
-        let starts_word =
-            previous.is_none_or(|previous| previous.is_whitespace() || "\"'(`".contains(previous));
+        let starts_word = previous.is_none_or(|previous| {
+            previous.is_whitespace() || "\"'(`：“（《【「，。、".contains(previous)
+        });
         previous = Some(character);
         if !starts_word {
             continue;
@@ -242,11 +272,100 @@ mod tests {
     fn links_keep_the_file_name_and_point_at_the_original() {
         let original = std::env::temp_dir().join(format!("pi-gpui-original-{}.txt", unique_id()));
         std::fs::write(&original, "hello").unwrap();
-        let link = link_file(&original).unwrap();
+        let file = Attachment::prepare(&original);
+        assert_eq!(file.label, original.file_name().unwrap().to_string_lossy());
+        assert_eq!(file.kind, AttachmentKind::File);
+        let link = file.path;
+        assert_ne!(link, original);
         assert_eq!(link.file_name(), original.file_name());
         assert_eq!(std::fs::read_to_string(&link).unwrap(), "hello");
+        let display = display_text(&format!("核对 {} 谢谢", link.display()));
         let _ = std::fs::remove_file(&original);
         let _ = std::fs::remove_dir_all(link.parent().unwrap());
+        assert_eq!(display, format!("核对 [{}] 谢谢", file.label));
+    }
+
+    #[test]
+    fn a_folder_attachment_never_copies_the_tree() {
+        let folder = std::env::temp_dir().join(format!("iqpi-folder-{}", unique_id()));
+        std::fs::create_dir(&folder).unwrap();
+        let file = folder.join("示例.txt");
+        std::fs::write(&file, "first").unwrap();
+        let attachment = Attachment::prepare(&folder);
+        std::fs::write(&file, "changed").unwrap();
+        let content = std::fs::read_to_string(attachment.path.join("示例.txt")).unwrap();
+        if attachment.path != folder {
+            assert!(attachment.path.is_symlink());
+            #[cfg(windows)]
+            std::fs::remove_dir(&attachment.path).unwrap();
+            #[cfg(unix)]
+            std::fs::remove_file(&attachment.path).unwrap();
+            std::fs::remove_dir(attachment.path.parent().unwrap()).unwrap();
+        }
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(&folder).unwrap();
+        assert_eq!(content, "changed");
+    }
+
+    #[test]
+    fn labels_keep_punctuation_and_ignore_unrelated_paths() {
+        let image = std::env::temp_dir().join("pi-clipboard-abc.png");
+        let unrelated = std::env::temp_dir().join("other.png");
+        let text = format!("参考{}。原图为{}。", image.display(), unrelated.display());
+        assert_eq!(
+            display_text(&text),
+            format!("参考[Image]。原图为{}。", unrelated.display())
+        );
+        assert_eq!(attachment_label("pi-gpui-attachments/../file"), None);
+    }
+
+    #[test]
+    fn editing_restores_distinct_attachments_without_overwriting_literal_labels() {
+        let one = std::env::temp_dir().join("pi-clipboard-first.png");
+        let two = std::env::temp_dir().join("pi-clipboard-second.png");
+        let original = format!("[Image] {}，再看{}。", one.display(), two.display());
+        let (mut draft, files) = editable_text(&original);
+        assert_eq!(draft, "[Image] [Image 2]，再看[Image 3]。");
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].path, one);
+        assert_eq!(files[1].path, two);
+        for file in files {
+            draft = draft.replacen(&file.token(), &file.path.to_string_lossy(), 1);
+        }
+        assert_eq!(draft, original);
+        assert!(editable_text("[Image] fake.png").1.is_empty());
+    }
+
+    #[test]
+    fn chinese_punctuation_keeps_an_image_visible() {
+        let path = std::env::temp_dir().join(format!("临时 照片-{}.PNG", unique_id()));
+        std::fs::write(&path, b"image").unwrap();
+        let text = format!("请看：{}，这是原图。", path.display());
+        let pictures = image_paths_in(&text);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(pictures, vec![path]);
+    }
+
+    #[test]
+    fn previews_limit_both_local_and_inline_images() {
+        let path = Path::new("resources/linux/pi-gpui.png");
+        let bytes = std::fs::read(path).unwrap();
+        let data = Picture::Data(std::sync::Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            bytes,
+        )));
+        for picture in [Picture::File(path.into()), data] {
+            let image = picture.decode_preview().unwrap();
+            assert!(
+                image.as_bytes(0).unwrap().len()
+                    <= (PREVIEW_PIXELS.0 * PREVIEW_PIXELS.1 * 4) as usize
+            );
+        }
+        assert!(
+            Picture::File(PathBuf::from("Cargo.toml"))
+                .decode_preview()
+                .is_err()
+        );
     }
 
     #[test]
@@ -270,18 +389,135 @@ mod tests {
 
 /// An image shown in the transcript: a file on disk, or bytes that came
 /// inline with a message (base64 image blocks).
-#[derive(Clone)]
+#[derive(Clone, Hash)]
 pub enum Picture {
     File(PathBuf),
     Data(std::sync::Arc<gpui::Image>),
 }
 
-impl Picture {
-    pub fn source(&self) -> gpui::ImageSource {
-        match self {
-            Picture::File(path) => path.clone().into(),
-            Picture::Data(image) => image.clone().into(),
+const PREVIEW_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+const PREVIEW_PIXELS: (u32, u32) = (480, 320);
+
+/// 多张大图一起出现时，按顺序解码，避免同时分配多张原图的内存。
+#[derive(Default)]
+struct PreviewQueue(std::sync::Arc<futures::lock::Mutex<()>>);
+impl gpui::Global for PreviewQueue {}
+
+struct PreviewState {
+    result: Option<Result<std::sync::Arc<gpui::RenderImage>, ()>>,
+    _task: gpui::Task<()>,
+}
+
+impl PreviewState {
+    fn start(picture: Picture, cx: &mut gpui::Context<Self>) -> Self {
+        let queue = cx.default_global::<PreviewQueue>().0.clone();
+        let job = cx.background_spawn(async move {
+            let _guard = queue.lock().await;
+            picture.decode_preview()
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let result = job.await;
+            this.update(cx, |state, cx| {
+                state.result = Some(result);
+                cx.notify();
+            })
+            .ok();
+        });
+        cx.on_release(|state, cx| {
+            if let Some(Ok(image)) = state.result.take() {
+                cx.drop_image(image, None);
+            }
+        })
+        .detach();
+        Self {
+            result: None,
+            _task: task,
         }
+    }
+}
+
+#[derive(gpui::IntoElement)]
+pub(crate) struct PicturePreview(Picture);
+
+impl gpui::RenderOnce for PicturePreview {
+    fn render(self, window: &mut gpui::Window, cx: &mut gpui::App) -> impl gpui::IntoElement {
+        use crate::ui::prelude::*;
+        use std::hash::{Hash as _, Hasher as _};
+
+        if let Picture::Data(image) = &self.0
+            && image.format == gpui::ImageFormat::Svg
+        {
+            return gpui::img(image.clone())
+                .size_full()
+                .object_fit(gpui::ObjectFit::Contain)
+                .into_any_element();
+        }
+        // 状态绑定到列表中的预览。离开渲染区后 GPUI 回收任务和纹理。
+        let mut key = std::collections::hash_map::DefaultHasher::new();
+        self.0.hash(&mut key);
+        let state = window.use_keyed_state(("attachment", key.finish()), cx, |_, cx| {
+            PreviewState::start(self.0, cx)
+        });
+        let icon = match &state.read(cx).result {
+            Some(Ok(image)) => {
+                // 直接使用已经量好的槽位，防止图片固有比例反过来撑高列表。
+                let image = image.clone();
+                return gpui::canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let dest = gpui::ObjectFit::Contain.get_bounds(bounds, image.size(0));
+                        let corners =
+                            gpui::Corners::all(gpui::px(9.)).clamp_radii_for_quad_size(dest.size);
+                        let _ = window.paint_image(dest, corners, image, 0, false);
+                    },
+                )
+                .size_full()
+                .into_any_element();
+            }
+            Some(Err(())) => IconName::Warning,
+            None => IconName::Image,
+        };
+        h_flex()
+            .size_full()
+            .justify_center()
+            .child(Icon::new(icon).color(Color::Muted))
+            .into_any_element()
+    }
+}
+
+impl Picture {
+    pub fn preview(&self) -> PicturePreview {
+        PicturePreview(self.clone())
+    }
+
+    fn decode_preview(&self) -> Result<std::sync::Arc<gpui::RenderImage>, ()> {
+        use crate::ui::raster::{self, Fit};
+        let fit = Fit::Thumbnail(PREVIEW_PIXELS.0, PREVIEW_PIXELS.1);
+        let pixels = match self {
+            Picture::File(path) => {
+                let file = std::fs::File::open(path).map_err(|_| ())?;
+                let meta = file.metadata().map_err(|_| ())?;
+                if !meta.is_file() || meta.len() > PREVIEW_SOURCE_BYTES {
+                    return Err(());
+                }
+                let reader = image::ImageReader::new(std::io::BufReader::new(file))
+                    .with_guessed_format()
+                    .map_err(|_| ())?;
+                raster::decode(reader, fit)
+            }
+            Picture::Data(image) => {
+                if image.bytes.len() as u64 > PREVIEW_SOURCE_BYTES {
+                    return Err(());
+                }
+                let reader = image::ImageReader::new(std::io::Cursor::new(&image.bytes))
+                    .with_guessed_format()
+                    .map_err(|_| ())?;
+                raster::decode(reader, fit)
+            }
+        };
+        pixels
+            .map(|decoded| raster::texture(decoded.pixels))
+            .map_err(|_| ())
     }
 
     /// Image blocks of a message or tool result:
@@ -314,54 +550,90 @@ impl Picture {
     }
 }
 
-/// Text for display: paths of attachments this app (or pi's terminal UI)
-/// created in the temp folder become `[Image]` or `[file name]`, as they
-/// looked in the message field. The message itself keeps the real paths.
+/// 将本程序的临时路径还原为文件标签。保留正文的标点和空格。
 pub fn display_text(text: &str) -> String {
+    replace_attachment_paths(text, |label, _| label)
+}
+
+/// 只还原本应用生成的临时路径。相同文件名使用不同标签，保留原文中的方括号。
+pub fn editable_text(text: &str) -> (String, Vec<Attachment>) {
+    let mut files: Vec<Attachment> = Vec::new();
+    let display = replace_attachment_paths(text, |token, path| {
+        let base = &token[1..token.len() - 1];
+        let mut label = base.to_string();
+        let mut n = 1;
+        while files.iter().any(|a| a.label == label) || text.contains(&format!("[{label}]")) {
+            n += 1;
+            label = format!("{base} {n}");
+        }
+        let file = Attachment {
+            label,
+            kind: if is_image(path) {
+                AttachmentKind::Image
+            } else {
+                AttachmentKind::File
+            },
+            path: path.to_path_buf(),
+        };
+        let token = file.token();
+        files.push(file);
+        token
+    });
+    (display, files)
+}
+
+fn replace_attachment_paths(text: &str, mut render: impl FnMut(String, &Path) -> String) -> String {
     let temp = std::env::temp_dir();
     let temp = temp.to_string_lossy();
-    let temp = temp.trim_end_matches('/');
-    if !text.contains(temp) {
+    let temp = temp.trim_end_matches(std::path::is_separator);
+    if temp.is_empty() || !text.contains(temp) {
         return text.to_string();
     }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(position) = rest.find(temp) {
         out.push_str(&rest[..position]);
-        let after = &rest[position + temp.len()..];
-        let after = after.strip_prefix('/').unwrap_or(after);
-        let replaced = if after.starts_with("pi-clipboard-") {
-            let end = after.find(char::is_whitespace).unwrap_or(after.len());
-            Some(("[Image]".to_string(), end))
-        } else if let Some(tail) = after.strip_prefix("pi-gpui-attachments/") {
-            tail.split_once('/').and_then(|(id, name_and_rest)| {
-                let directory = std::env::temp_dir().join("pi-gpui-attachments").join(id);
-                let name = std::fs::read_dir(directory)
-                    .ok()?
-                    .flatten()
-                    .next()?
-                    .file_name()
-                    .to_string_lossy()
-                    .into_owned();
-                name_and_rest.starts_with(&name).then(|| {
-                    let consumed = "pi-gpui-attachments/".len() + id.len() + 1 + name.len();
-                    (format!("[{name}]"), consumed)
-                })
-            })
+        let original = &rest[position..];
+        rest = &rest[position + temp.len()..];
+        if let Some(after) = rest.strip_prefix(std::path::is_separator)
+            && let Some((label, remaining)) = attachment_label(after)
+        {
+            let path = Path::new(&original[..original.len() - remaining.len()]);
+            out.push_str(&render(label, path));
+            rest = remaining;
         } else {
-            None
-        };
-        match replaced {
-            Some((label, consumed)) => {
-                out.push_str(&label);
-                rest = &after[consumed..];
-            }
-            None => {
-                out.push_str(&rest[position..position + temp.len()]);
-                rest = &rest[position + temp.len()..];
-            }
+            out.push_str(temp);
         }
     }
     out.push_str(rest);
     out
+}
+
+fn attachment_label(path: &str) -> Option<(String, &str)> {
+    if let Some(image) = path.strip_prefix("pi-clipboard-") {
+        let end = image
+            .find(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '-' | '_' | '.'))
+            .unwrap_or(image.len());
+        let file = image[..end].trim_end_matches('.');
+        if is_image(Path::new(file)) {
+            return Some((
+                format!("[{}]", t!("attachment-image-label")),
+                &image[file.len()..],
+            ));
+        }
+    }
+    let (folder, tail) = path.split_once(std::path::is_separator)?;
+    if folder != "pi-gpui-attachments" {
+        return None;
+    }
+    let (id, file_and_rest) = tail.split_once(std::path::is_separator)?;
+    // 只识别本程序创建的临时目录编号。
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        return None;
+    }
+    let directory = std::env::temp_dir().join(folder).join(id);
+    let name = std::fs::read_dir(directory).ok()?.next()?.ok()?.file_name();
+    let name = name.to_string_lossy();
+    let remaining = file_and_rest.strip_prefix(name.as_ref())?;
+    Some((format!("[{name}]"), remaining))
 }

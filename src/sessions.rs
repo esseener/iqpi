@@ -1,3 +1,8 @@
+//! [INPUT]: 项目路径、Pi 启动参数、会话目录偏好及 JSONL 会话文件。
+//! [OUTPUT]: 查找会话及占用。提取用户正文，保留图片以外的原文。
+//! [POS]: 会话索引、回放和编辑共用正文提取规则。不改动 Pi 日志。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+//!
 //! Read-only access to pi's session files: where they live, short summaries for
 //! the sidebar and pi-gui's single-writer leases. Never writes into pi's data.
 //!
@@ -68,7 +73,8 @@ pub fn list_sessions(workspace: &Path, limit: usize) -> Vec<SessionSummary> {
         .collect()
 }
 
-/// Mirrors pi's lookup order: `PI_CODING_AGENT_SESSION_DIR`, the project and
+/// Pi 优先采用 --session-dir，再看 PI_CODING_AGENT_SESSION_DIR。
+/// The project and
 /// global `sessionDir` settings, then `<agent dir>/sessions`. Sessions are
 /// normally grouped in a per-workspace subdirectory; a custom directory may be
 /// flat, so both locations are scanned and filtered by the header `cwd`.
@@ -104,11 +110,16 @@ pub fn set_setup_launches(launches: Vec<Launch>) {
 
 /// Where a pi started with `launch` keeps the sessions of `workspace`.
 pub fn session_directories_of(workspace: &Path, launch: &Launch) -> Vec<PathBuf> {
-    let agent_directory = launch.agent_directory();
+    let agent_directory = launch.agent_directory().map(|dir| workspace.join(dir));
 
     let base = launch
-        .variable("PI_CODING_AGENT_SESSION_DIR")
-        .map(PathBuf::from)
+        .directory_arg("--session-dir")
+        .or_else(|| {
+            launch
+                .variable("PI_CODING_AGENT_SESSION_DIR")
+                .filter(|p| !p.is_empty())
+                .map(|s| crate::setups::expand(&s.to_string_lossy()))
+        })
         .or_else(|| setting_session_dir(&workspace.join(".pi/settings.json")))
         .or_else(|| {
             agent_directory
@@ -130,11 +141,14 @@ pub fn session_directories_of(workspace: &Path, launch: &Launch) -> Vec<PathBuf>
 
 fn setting_session_dir(settings_path: &Path) -> Option<PathBuf> {
     let settings: Value = serde_json::from_slice(&fs::read(settings_path).ok()?).ok()?;
-    settings["sessionDir"].as_str().map(PathBuf::from)
+    settings["sessionDir"]
+        .as_str()
+        .filter(|p| !p.is_empty())
+        .map(crate::setups::expand)
 }
 
 /// `/Users/me/project` → `--Users-me-project--`, as documented in pi's session format.
-fn encode_workspace(workspace: &Path) -> String {
+pub(crate) fn encode_workspace(workspace: &Path) -> String {
     let path = workspace.to_string_lossy();
     let trimmed = path.trim_start_matches(['/', '\\']);
     format!("--{}--", trimmed.replace(['/', '\\', ':'], "-"))
@@ -161,8 +175,9 @@ fn read_title(path: &Path, workspace: &Path) -> Option<String> {
             Ok(_) => {}
         }
         let text = trim_line(&line);
-        let is_session_info = contains(text, br#""type":"session_info""#);
-        let is_user_message = first_user_text.is_none() && contains(text, br#""role":"user""#);
+        // 外部 JSONL 的冒号两侧也允许空格。先筛值，再由 JSON 解析核对字段和角色。
+        let is_session_info = contains(text, br#""session_info""#);
+        let is_user_message = first_user_text.is_none() && contains(text, br#""user""#);
         if !is_session_info && !is_user_message {
             continue;
         }
@@ -253,13 +268,56 @@ pub fn message_text(message: &Value) -> String {
     if let Some(text) = message["content"].as_str() {
         return text.to_string();
     }
-    message["content"]
+    let content = message["content"]
         .as_array()
-        .into_iter()
-        .flatten()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if message["role"] == "user"
+        && let Some((first, images)) = content.split_first()
+        && !images.is_empty()
+        && first["type"] == "text"
+        && let Some(text) = first["text"].as_str()
+        && images.iter().all(|block| block["type"] == "image")
+    {
+        return image_prompt(text, images.len()).to_owned();
+    }
+    content
+        .iter()
         .filter_map(|block| block["text"].as_str())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+// Pi 1.10 在压缩或转码后向提问末尾追加坐标提示。仅识别完整的末段，
+// 每张图至多一条转码和一条尺寸提示。混有用户文字时保留整段。
+fn image_prompt(text: &str, images: usize) -> &str {
+    use std::sync::LazyLock;
+    static HINT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^\[Image(?: converted from image/[A-Za-z0-9.+-]+ to image/(?:png|jpeg|webp|gif)\.",
+            r"|: original [1-9][0-9]*x[1-9][0-9]*, displayed at [1-9][0-9]*x[1-9][0-9]*\.",
+            r" Multiply coordinates by [0-9]+\.[0-9]{2} to map to original image\.)\]$",
+        ))
+        .unwrap()
+    });
+    let Some((body, notes)) = text.rsplit_once("\n\n") else {
+        return text;
+    };
+    let (mut converted, mut resized) = (0, 0);
+    for line in notes.split('\n') {
+        if !HINT.is_match(line) {
+            return text;
+        }
+        if line.starts_with("[Image:") {
+            resized += 1;
+        } else {
+            converted += 1;
+        }
+        if converted > images || resized > images {
+            return text;
+        }
+    }
+    body
 }
 
 /// The skills a sent message loads and the text after them. pi keeps a
@@ -441,6 +499,45 @@ mod tests {
     use std::io::Write as _;
 
     #[test]
+    fn explicit_session_dir_wins_over_env_and_only_before_end_of_options() {
+        let root = std::env::temp_dir().join("iqpi-session-options");
+        let launch = Launch {
+            args: ["--session-dir", "local", "--", "--session-dir", "other"]
+                .map(str::to_owned)
+                .into(),
+            env: vec![("PI_CODING_AGENT_SESSION_DIR".into(), "env".into())],
+            ..Default::default()
+        };
+        let dirs = session_directories_of(&root, &launch);
+        assert_eq!(dirs[1], root.join("local"));
+        assert!(dirs[0].starts_with(root.join("local")));
+    }
+
+    #[test]
+    fn keep_user_text_around_image_hints_and_non_user_blocks() {
+        let hint = "[Image: original 3000x2000, displayed at 1500x1000. Multiply coordinates by 2.00 to map to original image.]";
+        let text = format!("请看\n\n[Image converted from image/bmp to image/png.]\n{hint}");
+        let mut msg = serde_json::json!({"role":"user", "content":[{"type":"text","text":text}]});
+        assert_eq!(message_text(&msg), text);
+        msg["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"type":"image"}));
+        assert_eq!(message_text(&msg), "请看");
+        msg["role"] = serde_json::json!("toolResult");
+        assert_eq!(message_text(&msg), text);
+        let repeated = format!("请看\n\n{hint}\n{hint}");
+        assert_eq!(image_prompt(&repeated, 1), repeated);
+        assert_eq!(image_prompt(&repeated, 2), "请看");
+        for input in [
+            format!("{text}\n保留这句"),
+            "请看\n\n[Image: original caption]".to_string(),
+        ] {
+            assert_eq!(image_prompt(&input, 1), input);
+        }
+    }
+
+    #[test]
     fn skill_blocks_come_off_a_sent_message() {
         let block = |name: &str| {
             format!(
@@ -502,7 +599,7 @@ mod tests {
             "cwd": workspace.to_string_lossy(),
         });
         writeln!(file, "{header}").expect("write");
-        writeln!(file, r#"{{"type":"message","id":"a","message":{{"role":"user","content":"  \nFirst question\nsecond line"}}}}"#).expect("write");
+        writeln!(file, r#"{{"type": "message","id":"a","message":{{"role" : "user","content":"  \nFirst question\nsecond line"}}}}"#).expect("write");
         drop(file);
         assert_eq!(
             read_title(&session, &workspace).as_deref(),
@@ -515,7 +612,7 @@ mod tests {
             .expect("append");
         writeln!(
             file,
-            r#"{{"type":"session_info","id":"b","name":"Refactoring"}}"#
+            r#"{{"type" : "session_info","id":"b","name":"Refactoring"}}"#
         )
         .expect("write");
         drop(file);

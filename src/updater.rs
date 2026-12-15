@@ -1,3 +1,8 @@
+//! [INPUT]: 外壳构建版本与上游发布信息。
+//! [OUTPUT]: 为外壳和插件提供版本查询状态。
+//! [POS]: 定制版停用上游轮询。Pi 内核由 pi_updates 更新。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+//!
 //! Updates, as in Zed: check GitHub Releases in the background, download and
 //! stage the new app, then offer "Restart to update" in the title bar.
 //!
@@ -60,7 +65,8 @@ impl AutoUpdater {
     pub fn init(cx: &mut App) {
         let updater = cx.new(|_cx| {
             let bundle = running_bundle();
-            let this = Self {
+            // 定制版不能被上游 pi-gpui 自动替换。
+            Self {
                 status: UpdateStatus::Idle,
                 current: pretend_version().unwrap_or_else(Version::app),
                 pi: None,
@@ -71,10 +77,7 @@ impl AutoUpdater {
                 waiters: Vec::new(),
                 _poll: Task::ready(()),
                 _check: Task::ready(()),
-            };
-            // iqpi is a standalone customized build: never auto-replace it with
-            // upstream pi-gpui releases in the background.
-            this
+            }
         });
         cx.set_global(GlobalUpdater(updater));
     }
@@ -124,10 +127,9 @@ impl AutoUpdater {
     }
 
     pub fn check(&mut self, manual: bool, cx: &mut Context<Self>) {
-        // Standalone custom build: report current version directly instead of
-        // fetching or overwriting with upstream pi-gpui releases.
+        // 定制版没有外壳发布源，不能把未检查报告为已是最新版。
         if manual {
-            self.report(UpdateStatus::UpToDate, cx);
+            self.report(UpdateStatus::Idle, cx);
         }
         return;
         #[allow(unreachable_code)]

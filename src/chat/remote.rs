@@ -1,3 +1,8 @@
+//! [INPUT]: 具有 sessions 权限的插件请求和 Pi 回执。
+//! [OUTPUT]: 校验会话操作。将插件消息和排队回执关联到消息行。
+//! [POS]: 使用原请求编号回复调用者。展示复用当前会话的附件标签。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+//!
 //! Session control for plugins with the `sessions` permission: prompts,
 //! aborts, answers to extension questions and a set of pi RPC commands. What a
 //! plugin does here shows in the transcript as if the user did it.
@@ -41,6 +46,9 @@ const RPC_ALLOWED: &[&str] = &[
 /// user's own commands.
 const RPC_SYNCED: &[&str] = &[
     "get_state",
+    "cycle_model",
+    "cycle_thinking_level",
+    "clear_queue",
     "get_session_stats",
     "get_commands",
     "set_model",
@@ -99,7 +107,7 @@ impl ChatView {
             Some("message is empty")
         } else if self.compacting {
             Some("pi is compacting the context; try again when it is done")
-        } else if self.navigating.is_some() || self.forking.is_some() {
+        } else if self.editing.is_some() || self.navigating.is_some() || self.forking.is_some() {
             Some("the session is switching branches; try again in a moment")
         } else if !matches!(self.connection, Connection::Ready(_)) {
             Some("pi is not running in this session")
@@ -121,10 +129,20 @@ impl ChatView {
         let previous_len = self.rows.len();
         match self.send(command) {
             Ok(id) => {
+                if queued {
+                    self.runtime.track(
+                        &id,
+                        previous_len,
+                        message.to_owned().into(),
+                        params["mode"] == "followUp",
+                    );
+                }
                 self.rows.push(Row::User {
+                    display: Default::default(),
                     at: Some(now_ms()),
                     text: SharedString::from(message.to_string()),
                     steering: queued,
+                    follow_up: queued && params["mode"] == "followUp",
                     images: attachments::image_paths_in(message)
                         .into_iter()
                         .map(Picture::File)

@@ -1,3 +1,8 @@
+//! [INPUT]: GPUI 输入事件、剪贴板和附件。
+//! [OUTPUT]: 提供编辑、选区与输入法支持。发出附件请求并插入已准备的标签。
+//! [POS]: 助理问答与历史编辑暂存完整草稿，保留附件、选区和撤销历史。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+//!
 //! Text editor for the message field (multi-line, soft-wrapped) and for small
 //! single-line fields such as filters: IME, selection, clipboard, undo/redo and
 //! the standard macOS editing keys.
@@ -19,7 +24,7 @@ use gpui::{
 };
 use unicode_segmentation::*;
 
-use crate::attachments::{self, Attachment, AttachmentKind};
+use crate::attachments::{Attachment, AttachmentBatch, AttachmentKind};
 use crate::ui::ActiveTheme as _;
 
 pub const KEY_CONTEXT: &str = "TextInput";
@@ -348,6 +353,8 @@ pub struct TextInput {
     hovered_chip: Option<usize>,
 }
 
+impl gpui::EventEmitter<AttachmentBatch> for TextInput {}
+
 impl TextInput {
     /// A multi-line field that wraps and grows up to a few lines.
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
@@ -385,6 +392,29 @@ impl TextInput {
         self
     }
 
+    /// 临时回答沿用键盘焦点，内容、附件与撤销记录同普通草稿彻底分开。
+    pub fn begin_answer(&mut self, prefill: &str, cx: &mut Context<Self>) -> Box<Self> {
+        let mut answer = Self::new("", cx);
+        answer.focus_handle = self.focus_handle.clone();
+        answer.set_text(prefill.to_owned(), cx);
+        self.marked_range = None;
+        self.hovered_chip = None;
+        Box::new(std::mem::replace(self, answer))
+    }
+
+    /// 编辑旧消息共享输入焦点。撤销、附件和即时草稿相互隔离。
+    pub fn begin_revision(&mut self, text: &str, cx: &mut Context<Self>) -> Box<Self> {
+        let (prefill, files) = crate::attachments::editable_text(text);
+        let saved = self.begin_answer(&prefill, cx);
+        self.attachments_enabled = true;
+        self.attachments = files;
+        saved
+    }
+
+    pub fn composing(&self) -> bool {
+        self.marked_range.is_some()
+    }
+
     /// Chip ranges in the text, sorted, with their attachment index.
     fn chips(&self) -> Vec<(Range<usize>, usize)> {
         let mut chips: Vec<(Range<usize>, usize)> = self
@@ -412,24 +442,8 @@ impl TextInput {
         text
     }
 
-    /// Adds files (pasted, dropped or picked) as chips at the cursor.
-    pub fn attach_paths(&mut self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
-        for path in paths {
-            let kind = if attachments::is_image(path) {
-                AttachmentKind::Image
-            } else {
-                AttachmentKind::File
-            };
-            let linked = attachments::link_file(path).unwrap_or_else(|error| {
-                eprintln!("iqpi: could not link {}: {error}", path.display());
-                path.clone()
-            });
-            let name = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string());
-            self.insert_attachment(name, linked, kind, cx);
-        }
+    pub fn attach_prepared(&mut self, file: Attachment, cx: &mut Context<Self>) {
+        self.insert_attachment(file.label, file.path, file.kind, cx);
     }
 
     fn insert_attachment(
@@ -513,8 +527,11 @@ impl TextInput {
         placeholder: impl Into<SharedString>,
         cx: &mut Context<Self>,
     ) {
-        self.placeholder = placeholder.into();
-        cx.notify();
+        let placeholder = placeholder.into();
+        if self.placeholder != placeholder {
+            self.placeholder = placeholder;
+            cx.notify();
+        }
     }
 
     /// Hides or shows the text of a field holding a secret.
@@ -527,9 +544,10 @@ impl TextInput {
         self.masked
     }
 
-    /// Multi-line fields wrap; so do masked ones, so a long key stays visible as dots.
+    /// 输入栏占位符保持一行，正文与密文在有限宽度内换行。
     fn wraps(&self) -> bool {
-        !self.single_line || self.masked
+        (!self.single_line || self.masked)
+            && (!self.attachments_enabled || !self.content.is_empty())
     }
 
     pub fn set_vertical_passthrough(&mut self, passthrough: bool) {
@@ -1049,30 +1067,29 @@ impl TextInput {
 
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
         if self.attachments_enabled {
-            // Like pi's terminal UI: copied files first, then an image, then text.
             let files = crate::platform::clipboard_file_paths();
             if !files.is_empty() {
-                self.attach_paths(&files, cx);
-                return;
-            }
-            let image = cx.read_from_clipboard().and_then(|item| {
-                item.entries().iter().find_map(|entry| match entry {
-                    gpui::ClipboardEntry::Image(image) => Some(image.clone()),
-                    _ => None,
-                })
-            });
-            if let Some(image) = image {
-                match attachments::save_clipboard_image(&image) {
-                    Ok(path) => {
-                        let label = self.image_label();
-                        self.insert_attachment(label, path, AttachmentKind::Image, cx);
-                    }
-                    Err(error) => eprintln!("iqpi: could not save the pasted image: {error}"),
-                }
+                cx.emit(AttachmentBatch::Files(files));
                 return;
             }
         }
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        let text = item.text();
+        if self.attachments_enabled
+            && let Some(image) = item.into_entries().find_map(|entry| match entry {
+                gpui::ClipboardEntry::Image(image) => Some(image),
+                _ => None,
+            })
+        {
+            cx.emit(AttachmentBatch::Image {
+                label: self.image_label(),
+                image: std::sync::Arc::new(image),
+            });
+            return;
+        }
+        if let Some(text) = text {
             let text = self.normalize(&text);
             self.record_undo(EditKind::Other);
             self.replace(self.selected_range.clone(), &text);
@@ -1544,7 +1561,11 @@ impl Element for TextElement {
         }
 
         // Keep the cursor visible inside the scrolling field after edits and moves.
-        if input.scroll_to_cursor {
+        let reflow = input.attachments_enabled
+            && input
+                .last_bounds
+                .is_some_and(|last| last.size.width != bounds.size.width);
+        if input.scroll_to_cursor || reflow {
             let viewport = input.scroll_handle.bounds();
             let cursor_offset = if input.content.is_empty() {
                 0
@@ -1555,11 +1576,15 @@ impl Element for TextElement {
             let cursor_bottom = cursor_top + line_height;
             let mut offset = input.scroll_handle.offset();
             if viewport.size.height > px(0.) {
-                if cursor_top < viewport.top() {
-                    offset.y += viewport.top() - cursor_top;
-                } else if cursor_bottom > viewport.bottom() {
-                    offset.y -= cursor_bottom - viewport.bottom();
+                let inset = px(if input.attachments_enabled { 4. } else { 0. });
+                if cursor_top < viewport.top() + inset {
+                    offset.y += viewport.top() + inset - cursor_top;
+                } else if cursor_bottom > viewport.bottom() - inset {
+                    offset.y -= cursor_bottom - viewport.bottom() + inset;
                 }
+                offset.y = offset
+                    .y
+                    .clamp(-input.scroll_handle.max_offset().height, px(0.));
                 if offset != input.scroll_handle.offset() {
                     input.scroll_handle.set_offset(offset);
                     window.request_animation_frame();
@@ -1677,14 +1702,10 @@ impl TextInput {
         let colors = cx.theme().colors.clone();
         let content = match attachment.kind {
             AttachmentKind::Image => div()
+                .w(px(248.))
+                .h(px(168.))
                 .p(px(4.))
-                .child(
-                    gpui::img(attachment.path.clone())
-                        .max_w(px(320.))
-                        .max_h(px(240.))
-                        .object_fit(gpui::ObjectFit::Contain)
-                        .rounded(px(4.)),
-                )
+                .child(crate::attachments::Picture::File(attachment.path.clone()).preview())
                 .into_any_element(),
             AttachmentKind::File => div()
                 .px(px(10.))
@@ -1723,13 +1744,16 @@ impl TextInput {
 }
 
 impl Render for TextInput {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let max_lines = if self.single_line && self.masked {
             MAX_MASKED_LINES
         } else if self.single_line {
             1.
         } else {
-            MAX_VISIBLE_LINES
+            // 普通草稿和临时回答都给消息列表留出空间。
+            (f32::from(window.viewport_size().height) * 0.22 / LINE_HEIGHT)
+                .floor()
+                .clamp(3., MAX_VISIBLE_LINES)
         };
         let preview = self.render_chip_preview(cx);
         div()
@@ -1789,11 +1813,13 @@ impl Render for TextInput {
                 div()
                     .id("text-input-scroll")
                     .w_full()
-                    .max_h(px(LINE_HEIGHT * max_lines + 10.))
+                    .max_h(px(
+                        LINE_HEIGHT * max_lines + if self.attachments_enabled { 8. } else { 10. }
+                    ))
                     .overflow_y_scroll()
+                    .when(self.attachments_enabled, |input| input.overflow_x_hidden())
                     .track_scroll(&self.scroll_handle)
-                    // Compact padding keeps the idle composer a sleek single-line bar.
-                    .px(px(if self.single_line { 8. } else { 8. }))
+                    .px(px(if self.attachments_enabled { 3. } else { 8. }))
                     .py(px(if self.single_line { 3. } else { 4. }))
                     .child(TextElement { input: cx.entity() }),
             )

@@ -1,8 +1,14 @@
+//! [INPUT]: GPUI 点击事件、语义颜色、金箔贴图和图标。
+//! [OUTPUT]: 通用文字和图标按钮。发送与重新发送共用金箔胶囊。
+//! [POS]: 所有造型复用键盘焦点、禁用、等待和点击规则。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 use gpui::{
     AnyView, App, ClickEvent, ElementId, Hsla, MouseButton, Pixels, SharedString, Window, div,
     prelude::*, px,
 };
 
+use super::foil::Foil;
 use super::icon::{Icon, IconName, IconSize, Spinner};
 use super::label::{Label, LabelSize};
 use super::theme::{ActiveTheme as _, Color};
@@ -14,6 +20,7 @@ pub enum ButtonStyle {
     /// Background only on hover. The default, like Zed.
     #[default]
     Subtle,
+    Send,
     /// A colored background for the one action that matters most here.
     Tinted(TintColor),
     Outlined,
@@ -75,13 +82,11 @@ impl ButtonStyle {
                 active: colors.ghost_element_active,
                 border: Some(colors.border),
             },
-            // Themes define status backgrounds as opaque (Ayu) or translucent
-            // (One Dark); mixing in the accent works for both.
-            ButtonStyle::Tinted(TintColor::Accent) => StyleColors {
-                background: colors.info_background,
-                hover: colors.info_background.blend(colors.info.opacity(0.15)),
-                active: colors.info_background.blend(colors.info.opacity(0.28)),
-                border: Some(colors.info.opacity(0.35)),
+            ButtonStyle::Send | ButtonStyle::Tinted(TintColor::Accent) => StyleColors {
+                background: transparent,
+                hover: transparent,
+                active: transparent,
+                border: (self != ButtonStyle::Send).then_some(transparent),
             },
             ButtonStyle::Tinted(TintColor::Error) => StyleColors {
                 background: colors.error_background,
@@ -106,6 +111,7 @@ struct ButtonLike {
     selected: bool,
     loading: bool,
     square: bool,
+    circular: bool,
     full_width: bool,
     on_click: Option<ClickHandler>,
     tooltip: Option<TooltipBuilder>,
@@ -121,6 +127,7 @@ impl ButtonLike {
             selected: false,
             loading: false,
             square: false,
+            circular: false,
             full_width: false,
             on_click: None,
             tooltip: None,
@@ -137,7 +144,8 @@ impl ButtonLike {
 
     fn style_foreground(&self) -> Option<Color> {
         match self.style {
-            ButtonStyle::Tinted(TintColor::Accent) => Some(Color::Accent),
+            ButtonStyle::Send => Some(Color::OnGold),
+            ButtonStyle::Tinted(TintColor::Accent) => Some(Color::Brand),
             ButtonStyle::Tinted(TintColor::Error) => Some(Color::Error),
             _ => None,
         }
@@ -148,7 +156,16 @@ impl ButtonLike {
         let theme = &cx.theme().colors;
         let height = self.size.height();
         let interactive = !self.disabled && !self.loading;
-        let background = if self.selected {
+        let send = self.style == ButtonStyle::Send;
+        let tinted = self.style == ButtonStyle::Tinted(TintColor::Accent);
+        let radius = if self.circular || send {
+            f32::from(height) / 2.
+        } else {
+            5.
+        };
+        let background = if self.disabled && self.style == ButtonStyle::Send {
+            theme.element_background
+        } else if self.selected {
             theme.element_selected
         } else {
             colors.background
@@ -162,13 +179,42 @@ impl ButtonLike {
             .justify_center()
             .gap(px(4.))
             .h(height)
-            .rounded(px(5.))
+            .rounded(px(radius))
             .bg(background)
             .when(self.square, |this| this.w(height))
             .when(!self.square, |this| this.px(px(8.)))
             .when(self.full_width, |this| this.w_full())
             .when_some(colors.border, |this, border| {
                 this.border_1().border_color(border)
+            })
+            .when(!self.disabled && send, |this| {
+                this.group("send-button")
+                    .child(Foil::Natural.fill(radius))
+                    .when(interactive, |button| {
+                        button.child(
+                            div()
+                                .id("send-feedback")
+                                .absolute()
+                                .inset_0()
+                                .rounded(px(radius))
+                                .group_hover("send-button", |s| s.bg(gpui::white().opacity(0.14)))
+                                .group_active("send-button", |s| s.bg(gpui::black().opacity(0.18))),
+                        )
+                    })
+            })
+            .when(!self.disabled && tinted, |this| {
+                let foil = Foil::on(theme);
+                this.group("accent-button")
+                    .child(
+                        foil.fill(radius - 1.)
+                            .opacity(0.12)
+                            .id("accent-finish")
+                            .when(interactive, |face| {
+                                face.group_hover("accent-button", |s| s.opacity(0.20))
+                                    .group_active("accent-button", |s| s.opacity(0.29))
+                            }),
+                    )
+                    .child(foil.rim(radius).opacity(0.46))
             })
             .when(interactive, |this| {
                 this.cursor_pointer()
@@ -315,6 +361,11 @@ impl IconButton {
             icon_size: IconSize::Small,
             icon_color: Color::Muted,
         }
+    }
+
+    pub fn circular(mut self) -> Self {
+        self.base.circular = true;
+        self
     }
 
     pub fn icon_size(mut self, size: IconSize) -> Self {

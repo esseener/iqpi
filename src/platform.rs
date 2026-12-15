@@ -1,3 +1,8 @@
+//! [INPUT]: 操作系统窗口、文件系统与子进程接口。
+//! [OUTPUT]: 提供窗口拖动、路径操作和进程树退出。
+//! [POS]: 仅此层封装 GPUI 未覆盖的平台能力。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 //! Platform pieces gpui 0.2.2 does not provide: AppKit calls on macOS, the
 //! freedesktop equivalents on Linux, and Win32 calls on Windows.
 
@@ -76,9 +81,8 @@ pub fn start_window_drag(window: &Window) {
         let _ = ReleaseCapture();
         let mut cursor = POINT::default();
         let _ = GetCursorPos(&mut cursor);
-        let lparam = LPARAM(
-            ((cursor.y as i16 as u16 as isize) << 16) | (cursor.x as i16 as u16 as isize),
-        );
+        let lparam =
+            LPARAM(((cursor.y as i16 as u16 as isize) << 16) | (cursor.x as i16 as u16 as isize));
         let _ = PostMessageW(
             Some(hwnd),
             WM_NCLBUTTONDOWN,
@@ -194,12 +198,13 @@ pub fn move_to_trash(path: &std::path::Path) -> Result<(), String> {
         lpszProgressTitle: PCWSTR::null(),
     };
     let code = unsafe { SHFileOperationW(&mut op) };
-    if code == 0 && !op.fAnyOperationsAborted.as_bool() {
-        Ok(())
-    } else if !resolved.exists() {
+    if (code == 0 && !op.fAnyOperationsAborted.as_bool()) || !resolved.exists() {
         Ok(())
     } else {
-        Err(format!("{} (Win32 0x{code:X})", t!("trash-failed-recycle-bin")))
+        Err(format!(
+            "{} (Win32 0x{code:X})",
+            t!("trash-failed-recycle-bin")
+        ))
     }
 }
 
@@ -544,8 +549,16 @@ pub fn kill_process_tree(child: &mut std::process::Child) -> std::io::Result<()>
     {
         use std::process::Command;
 
-        let mut command = Command::new("taskkill");
+        let program = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+            .join("System32")
+            .join("taskkill.exe");
+        let mut command = Command::new(program);
         command.args(["/PID", &child.id().to_string(), "/T", "/F"]);
+        command
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
         hide_console(&mut command);
         if command.status().is_ok_and(|status| status.success()) {
             return Ok(());

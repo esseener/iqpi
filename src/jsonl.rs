@@ -1,3 +1,8 @@
+//! [INPUT]: Pi 和插件进程的标准输入、输出及错误流。
+//! [OUTPUT]: 提供带背压的 JSONL 通道、退出通知和独占交接前的停止确认。
+//! [POS]: 隔离阻塞读写，关闭会话时回收子进程。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 //! Child processes that speak line-delimited JSON over stdio: pi in RPC mode
 //! and app plugins. Blocking I/O runs on dedicated threads; the UI receives
 //! [`JsonlMessage`] values through a bounded channel.
@@ -19,12 +24,16 @@ use serde_json::Value;
 /// buffering without limit.
 const EVENT_QUEUE_CAPACITY: usize = 1024;
 const STDERR_TAIL_LINES: usize = 40;
+const STDERR_LINE_BYTES: usize = 4096;
+const REUSABLE_RECORD_BYTES: usize = 256 * 1024;
+// 聊天页最多显示 300 个字符。多留一个完整字符用于判断截断。
+const MALFORMED_PREVIEW_BYTES: usize = (300 + 1) * 4;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
 /// What the reader threads deliver to the UI.
 pub enum JsonlMessage {
     Record(Value),
-    /// A stdout line that was not valid JSON. Kept visible instead of dropped.
+    /// 非 JSON 行的有界预览。
     Malformed(String),
     Exited {
         status: Option<ExitStatus>,
@@ -76,6 +85,21 @@ impl JsonlProcess {
             },
             receiver,
         ))
+    }
+
+    /// 交给原生终端前，须确认旧进程已停止，防止两个写入者共用会话。
+    pub fn stop_and_wait(self) -> bool {
+        let child = self.child.clone();
+        drop(self);
+        let deadline = Instant::now() + SHUTDOWN_GRACE + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            match child.lock().map(|mut child| child.try_wait()) {
+                Ok(Ok(Some(_))) => return true,
+                Ok(Ok(None)) => thread::sleep(Duration::from_millis(40)),
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// Queues one command. Writing happens on a dedicated thread, so a full
@@ -136,13 +160,42 @@ fn write_commands(mut stdin: ChildStdin, commands: std_mpsc::Receiver<String>) {
 }
 
 fn collect_stderr(stderr: impl Read, tail: Arc<Mutex<VecDeque<String>>>) {
-    for line in BufReader::new(stderr).lines() {
-        let Ok(line) = line else { return };
+    let mut reader = BufReader::new(stderr);
+    let mut line = Vec::with_capacity(STDERR_LINE_BYTES);
+    loop {
+        line.clear();
+        match reader
+            .by_ref()
+            .take(STDERR_LINE_BYTES as u64)
+            .read_until(b'\n', &mut line)
+        {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        if line.len() == STDERR_LINE_BYTES && !line.ends_with(b"\n") {
+            // 只保留诊断行的开头，排空其余内容，不阻塞写入端。
+            if reader.skip_until(b'\n').is_err() {
+                return;
+            }
+        }
+        let line = String::from_utf8_lossy(&line)
+            .trim_end_matches(['\r', '\n'])
+            .to_owned();
         if let Ok(mut tail) = tail.lock() {
             if tail.len() == STDERR_TAIL_LINES {
                 tail.pop_front();
             }
             tail.push_back(line);
+        }
+    }
+}
+
+fn parse_record(bytes: &[u8]) -> JsonlMessage {
+    match serde_json::from_slice::<Value>(bytes) {
+        Ok(value) => JsonlMessage::Record(value),
+        Err(_) => {
+            let preview = &bytes[..bytes.len().min(MALFORMED_PREVIEW_BYTES)];
+            JsonlMessage::Malformed(String::from_utf8_lossy(preview).into_owned())
         }
     }
 }
@@ -173,17 +226,18 @@ fn read_records(
         if buffer.is_empty() {
             continue;
         }
-        let message = match serde_json::from_slice::<Value>(&buffer) {
-            Ok(value) => JsonlMessage::Record(value),
-            Err(_) => JsonlMessage::Malformed(String::from_utf8_lossy(&buffer).into_owned()),
-        };
+        let message = parse_record(&buffer);
+        // get_messages 包含图片时可达数十 MB，读完后释放单次大分配。
+        if buffer.capacity() > REUSABLE_RECORD_BYTES {
+            buffer = Vec::new();
+        }
         // Blocking here is the backpressure path: the UI is behind, so stop reading.
         if futures::executor::block_on(sender.send(message)).is_err() {
             return;
         }
     }
 
-    let status = child.lock().ok().and_then(|mut child| child.wait().ok());
+    let status = wait_for_exit(&child);
     // Give the stderr thread a moment to drain the final lines.
     thread::sleep(Duration::from_millis(100));
     let stderr_tail = stderr_tail
@@ -195,4 +249,73 @@ fn read_records(
         stderr_tail,
     }))
     .ok();
+}
+
+/// 等待期间释放锁，让关闭会话的看门狗能终止已关闭输出却未退出的进程。
+fn wait_for_exit(child: &Mutex<Child>) -> Option<ExitStatus> {
+    loop {
+        let status = child.lock().ok()?.try_wait().ok()?;
+        if status.is_some() {
+            return status;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_malformed_output_is_shortened_before_queueing() {
+        let long = "🚀".repeat(10_000);
+        let JsonlMessage::Malformed(preview) = parse_record(long.as_bytes()) else {
+            panic!("invalid JSON was accepted");
+        };
+        assert_eq!(preview.chars().count(), 301);
+        let json = serde_json::to_vec(&long).unwrap();
+        let JsonlMessage::Record(record) = parse_record(&json) else {
+            panic!("valid JSON was truncated");
+        };
+        assert_eq!(record, long);
+    }
+
+    #[test]
+    fn stderr_keeps_bounded_diagnostics_and_continues_after_invalid_bytes() {
+        let tail = Arc::new(Mutex::new(VecDeque::new()));
+        let mut bytes = vec![b'x'; STDERR_LINE_BYTES * 8];
+        bytes.extend_from_slice(b"\n\xff\nlast\r\n");
+        collect_stderr(bytes.as_slice(), tail.clone());
+        let lines = tail.lock().unwrap();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].len(), STDERR_LINE_BYTES);
+        assert_eq!(lines[2], "last");
+    }
+
+    #[test]
+    fn waiting_for_exit_does_not_block_the_shutdown_watchdog() {
+        const CHILD: &str = "IQPI_TEST_EXIT_WAITER";
+        if std::env::var_os(CHILD).is_some() {
+            thread::sleep(Duration::from_secs(4));
+            return;
+        }
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "jsonl::tests::waiting_for_exit_does_not_block_the_shutdown_watchdog",
+            ])
+            .env(CHILD, "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        crate::platform::hide_console(&mut command);
+        let child = Arc::new(Mutex::new(command.spawn().unwrap()));
+        let watcher = child.clone();
+        let waiter = thread::spawn(move || wait_for_exit(&watcher));
+        thread::sleep(Duration::from_millis(100));
+        let start = Instant::now();
+        child.lock().unwrap().kill().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(waiter.join().unwrap().is_some());
+    }
 }

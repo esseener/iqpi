@@ -1,3 +1,8 @@
+//! [INPUT]: GPUI 窗口尺寸、壁纸投影与调节控件、会话、Pi 安装信息和设置。
+//! [OUTPUT]: 协调工作区、会话、主题确认框、顶部菜单和设置。按配置记录上次确认的 Pi 版本。
+//! [POS]: 主窗口持有各启动配置独立的运行状态。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 //! Root view: side panels (projects and sessions, files, changes)
 //! around the active chat.
 //!
@@ -12,11 +17,11 @@ use gpui::{
     AnyElement, AnyView, App, ClickEvent, Context, ElementId, Entity, FocusHandle, Focusable,
     FontWeight, KeyBinding, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     Pixels, Point, ScrollHandle, SharedString, StyleRefinement, Subscription, Task, Window,
-    WindowControlArea, actions, anchored, deferred, div, point, px,
+    actions, anchored, deferred, div, px,
 };
 use serde_json::{Value, json};
 
-use crate::chat::{ChatEvent, ChatStatus, ChatView, DetailsExpanded, TreePreviewHeight};
+use crate::chat::{ChatEvent, ChatView, DetailsExpanded, TreePreviewHeight};
 use crate::diff::DiffPanel;
 use crate::dock::{DockSide, Docks, PanelKind};
 use crate::file_tree::{FilesEvent, FilesPanel};
@@ -28,11 +33,10 @@ use crate::plugins::{
     RunPluginCommand, SettingKind,
 };
 use crate::sessions::{self, SessionSummary};
-use crate::settings::{self, BuiltinTheme, Settings, ThemeChoice, ThemeMode};
+use crate::settings::{self, Settings};
 use crate::setups::{self, PiSetup, SetupKey};
 use crate::text_input::TextInput;
 use crate::ui::AnimationTicker;
-use crate::ui::pi_gui_theme;
 use crate::ui::prelude::*;
 use crate::updater::{AutoUpdater, UpdateStatus};
 
@@ -45,6 +49,8 @@ actions!(
         ToggleDetails,
         CancelRename,
         OpenSettings,
+        OpenPiSettings,
+        CloseSettings,
         Minimize,
         Zoom,
         ToggleFullScreen,
@@ -63,10 +69,26 @@ actions!(
 );
 
 mod login;
+mod panels;
+mod pi_engine;
+mod pi_extra;
+mod pi_monitor;
+mod pi_packages;
 mod pi_settings_page;
+mod pi_status;
+mod reload;
 mod search;
+mod settings_frame;
+mod settings_page;
 mod setups_page;
+mod start;
+mod title_bar;
+mod updates;
+mod wallpaper_controls;
+mod wallpaper_gallery;
 mod wallpaper_page;
+
+use settings_page::Section;
 
 /// ⌘1…⌘9: the n-th open session tab (1-based).
 #[derive(Clone, PartialEq, Debug, gpui::Action)]
@@ -78,6 +100,7 @@ pub struct SelectSession {
 const KEY_CONTEXT: &str = "Hub";
 const RENAME_CONTEXT: &str = "SessionRename";
 const SETTINGS_FIELD_CONTEXT: &str = "SettingsField";
+const SETTINGS_MODAL_CONTEXT: &str = "SettingsModal";
 /// The "Wide" choice of the chat width setting, in pixels.
 const WIDE_CONTENT_WIDTH: f32 = 1200.;
 /// Height of the strip of open session tabs above the chat.
@@ -92,6 +115,28 @@ pub const TITLE_BAR_HEIGHT: f32 = 38.;
 const TRAFFIC_LIGHT_PADDING: f32 = 84.;
 
 pub fn bind_keys(cx: &mut App) {
+    // GPUI 先派发快捷键动作，再派发按键。菜单必须先于聊天的 Esc 取消动作响应。
+    cx.intercept_keystrokes(|event, window, cx| {
+        if crate::ui::prompt::is_active(&event.context_stack) {
+            if !crate::ui::prompt::accepts_key(&event.keystroke) {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if event.keystroke.key != "escape" {
+            return;
+        }
+        let Some(Some(hub)) = window.root::<HubView>() else {
+            return;
+        };
+        if hub.read(cx).has_open_menu() {
+            window.prevent_default();
+            cx.stop_propagation();
+            hub.update(cx, |hub, cx| hub.dismiss_menus(cx));
+        }
+    })
+    .detach();
     cx.bind_keys([
         KeyBinding::new(
             &crate::keys::binding("cmd-o"),
@@ -106,6 +151,7 @@ pub fn bind_keys(cx: &mut App) {
             Some(KEY_CONTEXT),
         ),
         KeyBinding::new("escape", CancelRename, Some(RENAME_CONTEXT)),
+        KeyBinding::new("escape", CloseSettings, Some(SETTINGS_MODAL_CONTEXT)),
         KeyBinding::new(
             &crate::keys::binding("cmd-,"),
             OpenSettings,
@@ -178,6 +224,8 @@ struct SetupState {
     installation: InstallationState,
     /// Available pi and extension updates (applied only on request).
     updates: pi_updates::Updates,
+    monitor: pi_monitor::Monitor,
+    changed_from: Option<pi::Version>,
     _check_task: Task<()>,
     _updates_task: Task<()>,
 }
@@ -187,6 +235,8 @@ impl SetupState {
         Self {
             installation: InstallationState::Checking,
             updates: pi_updates::Updates::default(),
+            monitor: pi_monitor::Monitor::default(),
+            changed_from: None,
             _check_task: Task::ready(()),
             _updates_task: Task::ready(()),
         }
@@ -238,23 +288,22 @@ enum UpdatePopover {
     Extensions,
 }
 
-/// Text fields and collapsible state of the open Settings page.
+/// 仅在弹窗打开期间保留编辑器和滚动状态。
 struct SettingsPage {
+    more_categories: bool,
+    wallpaper_detail: Option<wallpaper_page::Detail>,
+    engine_advanced: bool,
+    pi_details: bool,
     ui_font: Entity<TextInput>,
     code_font: Entity<TextInput>,
     /// Text and number fields of plugin settings, by settings.json key.
     plugin_fields: std::collections::HashMap<String, Entity<TextInput>>,
     /// The fields of each setup, by setup name and field.
     setup_fields: HashMap<String, Entity<TextInput>>,
-    /// Which top-level Settings accordion cards are expanded.
-    pub(super) expanded_sections: HashSet<&'static str>,
-    /// Direct numeric input for global wallpaper darkening (0..=95).
-    pub(super) wallpaper_dim_input: Entity<TextInput>,
-    /// Last rendered bounds of the draggable global dimming slider track.
-    pub(super) wallpaper_dim_slider: std::rc::Rc<std::cell::Cell<gpui::Bounds<Pixels>>>,
-    pub(super) wallpaper_dim_dragging: bool,
+    wallpaper_controls: wallpaper_controls::WallpaperControls,
     /// Full Pi CLI settings & package/plugin manager state.
     pub(in crate::hub) pi: pi_settings_page::PiSettingsState,
+    focus_handle: FocusHandle,
     scroll: ScrollHandle,
 }
 
@@ -366,6 +415,7 @@ pub struct HubView {
     active_chat: Option<Entity<ChatView>>,
     /// The pi of each setup; the default setup has the key `None`.
     setups: HashMap<SetupKey, SetupState>,
+    known_versions: HashMap<SetupKey, pi::Version>,
     /// The project that was used last. While no session is in view, the
     /// footer and the main area show the pi of its setup.
     last_project: Option<PathBuf>,
@@ -385,20 +435,21 @@ pub struct HubView {
     /// Workspaces whose hidden sessions are shown for now.
     show_hidden: HashSet<PathBuf>,
     session_menu: Option<SessionMenu>,
+    /// 未打开会话时，删除确认框暂时取代居中的项目欢迎卡片。
+    confirming_delete: bool,
     /// Linux has no menu bar: Settings, updates and Quit live in this menu,
     /// opened from the title bar. Holds where it opens.
-    app_menu: Option<Point<Pixels>>,
-    app_menu_closed_at: Option<std::time::Instant>,
+    app_menu: Option<title_bar::TitleMenu>,
+    app_menu_closed_at: Option<(std::time::Instant, bool)>,
     renaming: Option<Renaming>,
     /// Sessions being renamed through a short-lived pi process.
     renaming_sessions: HashSet<PathBuf>,
     /// ⌘ is held: the tabs show ⌘1…⌘9.
     command_held: bool,
-    /// The Settings tab, once opened: it stays in the tab bar, with its
-    /// fields and scroll position, until it is closed.
+    /// 设置弹窗覆盖会话，不加入标签页。
     settings_page: Option<SettingsPage>,
-    /// The Settings tab is the one on screen.
-    settings_active: bool,
+    /// 记住上次使用的分类，关闭弹窗后不保留文本输入框。
+    settings_section: Section,
     /// Model providers on the Settings page (logging pi in), once opened.
     providers: Option<login::Providers>,
     /// `/login` asked for the providers; `Some(None)` without a provider.
@@ -416,8 +467,8 @@ pub struct HubView {
     panel_menu: Option<PanelMenu>,
     /// Right-click on a project: which setup it runs on.
     project_menu: Option<setups_page::ProjectMenu>,
-    /// A dock edge is being dragged.
-    resizing_dock: Option<DockSide>,
+    /// 拖动开始时记录指针和分隔线的偏移，点击热区不会让面板跳动。
+    resizing_dock: Option<(DockSide, f32)>,
     /// The chat the panels last followed; they catch up in the next render.
     panels_follow: Option<gpui::EntityId>,
     /// Tab order set by dragging; open sessions missing here go last.
@@ -426,7 +477,8 @@ pub struct HubView {
     update_popover: Option<UpdatePopover>,
     update_popover_closed_at: Option<std::time::Instant>,
     /// What `pi update` is doing right now.
-    pi_updating: Option<String>,
+    pi_updating: Option<(SetupKey, String)>,
+    package_job: Option<String>,
     /// The setup whose providers Settings shows and logs in to.
     providers_setup: SetupKey,
     /// `pi_setups` as the app last acted on it, to see what an edit changed.
@@ -440,6 +492,7 @@ pub struct HubView {
     /// The projects whose pi is checked before their open sessions get a
     /// fresh one.
     reloading: HashSet<PathBuf>,
+    state_save: crate::storage::PendingSave,
     _save_task: Task<()>,
     animation: AnimationTicker,
 }
@@ -483,27 +536,26 @@ impl HubView {
             }
             if Settings::get(cx).pi_setups != this.known_setups {
                 this.setups_changed(cx);
+                this.follow_pi_scope(cx);
             }
-            this.ensure_setup_fields(cx);
+            if Settings::get(cx).pi_update_reminders {
+                for key in this.setups.keys().cloned().collect::<Vec<_>>() {
+                    this.check_pi_updates(&key, cx);
+                }
+            }
+            if this.showing_settings() && this.settings_section == Section::Setups {
+                this.ensure_setup_fields(cx);
+            }
             cx.notify();
         })
         .detach();
-        // Installed or updated pi in a terminal? Coming back checks again.
         cx.observe_window_activation(window, |this: &mut Self, window, cx| {
-            if !window.is_window_active() {
-                return;
-            }
-            let failed: Vec<SetupKey> = this
-                .setups
-                .iter()
-                .filter(|(_, setup)| matches!(setup.installation, InstallationState::Failed(_)))
-                .map(|(key, _)| key.clone())
-                .collect();
-            for key in failed {
-                this.check_setup(key, cx);
+            if window.is_window_active() {
+                this.poll_pi(cx);
             }
         })
         .detach();
+        Self::start_pi_monitor(cx);
         let state_path = state_file_path();
         let expanded = state_path.as_deref().is_some_and(load_expand_details);
         cx.set_global(DetailsExpanded { expanded });
@@ -589,18 +641,28 @@ impl HubView {
         })
         .detach();
         let wallpaper_store = crate::wallpaper::WallpaperStore::global(cx);
-        let wallpaper_subscription = cx.observe(&wallpaper_store, |this, _, cx| {
-            for workspace in &this.workspaces {
-                for chat in &workspace.chats {
-                    chat.view.update(cx, |_, cx| cx.notify());
-                }
+        wallpaper_store.update(cx, |wp, cx| wp.fit_window(window, cx));
+        cx.observe_window_bounds(window, |_, window, cx| {
+            crate::wallpaper::WallpaperStore::global(cx)
+                .update(cx, |wp, cx| wp.fit_window(window, cx));
+        })
+        .detach();
+        // 调光和缩略图只影响根视图。主题变化由 settings::apply_theme 更新所有视图。
+        let wallpaper_subscription = cx.observe(&wallpaper_store, |_, _, cx| cx.notify());
+        let state_save = crate::storage::PendingSave::default();
+        let final_save = state_save.clone();
+        cx.on_app_quit(move |_, _| {
+            if let Err(error) = final_save.flush() {
+                eprintln!("iqpi: saving workspace failed: {error}");
             }
-            cx.notify();
-        });
+            async {}
+        })
+        .detach();
         let mut this = Self {
             workspaces: Vec::new(),
             active_chat: None,
             setups: HashMap::new(),
+            known_versions: pi_monitor::load_versions(state_path.as_deref()),
             last_project: None,
             notice: None,
             opening_session: None,
@@ -611,13 +673,14 @@ impl HubView {
             hidden_sessions: HashSet::new(),
             show_hidden: HashSet::new(),
             session_menu: None,
+            confirming_delete: false,
             app_menu: None,
             app_menu_closed_at: None,
             renaming: None,
             renaming_sessions: HashSet::new(),
             command_held: false,
             settings_page: None,
-            settings_active: false,
+            settings_section: Section::default(),
             providers: None,
             pending_login: None,
             search: None,
@@ -635,6 +698,7 @@ impl HubView {
             update_popover: None,
             update_popover_closed_at: None,
             pi_updating: None,
+            package_job: None,
             providers_setup: None,
             known_setups: Settings::get(cx).pi_setups.clone(),
             focus_handle: cx.focus_handle(),
@@ -644,6 +708,7 @@ impl HubView {
             _prompt_task: Task::ready(()),
             _open_task: Task::ready(()),
             reloading: HashSet::new(),
+            state_save,
             _save_task: Task::ready(()),
             animation: AnimationTicker::default(),
         };
@@ -710,7 +775,7 @@ impl HubView {
             gpui::PromptLevel::Warning,
             &t!("hub-restart-question"),
             Some(&t!("hub-restart-about")),
-            &[t!("hub-restart").as_str(), t!("hub-cancel").as_str()],
+            &crate::ui::prompt::confirm_actions(t!("hub-restart")),
             cx,
         );
         cx.spawn(async move |_, cx| {
@@ -730,163 +795,6 @@ impl HubView {
             .collect()
     }
 
-    /// ⌘⇧R: every open session of the project in view gets a fresh pi, so
-    /// an updated pi, extensions, skills and settings take effect without
-    /// reopening each one. Other projects keep working.
-    fn reload_sessions(&mut self, _: &ReloadSessions, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(project) = self.viewed_project(cx) {
-            self.reload_project_sessions(Some(project), window, cx);
-        }
-    }
-
-    /// The same for every project (File → Reload All Sessions).
-    fn reload_all_sessions(
-        &mut self,
-        _: &ReloadAllSessions,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.reload_project_sessions(None, window, cx);
-    }
-
-    /// The open sessions of `project`, or of every project.
-    fn chats_of(&self, project: Option<&Path>) -> Vec<Entity<ChatView>> {
-        self.workspaces
-            .iter()
-            .filter(|entry| project.is_none_or(|project| entry.path == project))
-            .flat_map(|entry| entry.chats.iter().map(|chat| chat.view.clone()))
-            .collect()
-    }
-
-    /// Asks first when pi is working in a session that would be restarted.
-    fn reload_project_sessions(
-        &mut self,
-        project: Option<PathBuf>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let chats = self.chats_of(project.as_deref());
-        let busy = match &project {
-            Some(project) => self.reloading.contains(project),
-            None => !self.reloading.is_empty(),
-        };
-        if chats.is_empty() || busy {
-            return;
-        }
-        let running = chats
-            .iter()
-            .filter(|chat| chat.read(cx).is_running())
-            .count();
-        if running == 0 {
-            self.restart_sessions(project, cx);
-            return;
-        }
-        let question = t!("hub-reload-question", count = running);
-        let answer = window.prompt(
-            gpui::PromptLevel::Warning,
-            &question,
-            Some(&t!("hub-restart-about")),
-            &[t!("hub-reload").as_str(), t!("hub-cancel").as_str()],
-            cx,
-        );
-        cx.spawn(async move |this, cx| {
-            if answer.await.ok() == Some(0) {
-                this.update(cx, |this, cx| this.restart_sessions(project, cx))
-                    .ok();
-            }
-        })
-        .detach();
-    }
-
-    /// Checks pi again (it may have been updated), then restarts the open
-    /// sessions of `project`, or of every project, with it. Each setup is
-    /// checked once.
-    fn restart_sessions(&mut self, project: Option<PathBuf>, cx: &mut Context<Self>) {
-        let projects = self
-            .workspaces
-            .iter()
-            .filter(|entry| {
-                project
-                    .as_ref()
-                    .is_none_or(|project| *project == entry.path)
-            })
-            .map(|entry| entry.path.clone())
-            .collect();
-        self.restart_projects(projects, true, cx);
-    }
-
-    /// The projects that run on the setup `key`.
-    fn projects_on(&self, key: &SetupKey, cx: &App) -> Vec<PathBuf> {
-        self.workspaces
-            .iter()
-            .filter(|entry| self.setup_key(&entry.path, cx) == *key)
-            .map(|entry| entry.path.clone())
-            .collect()
-    }
-
-    /// Restarts the open sessions of `projects` once their pi is checked.
-    /// `announce` says how many restarted; callers with a message of their
-    /// own pass false, so it is not replaced.
-    fn restart_projects(&mut self, projects: Vec<PathBuf>, announce: bool, cx: &mut Context<Self>) {
-        let mut by_setup: Vec<(SetupKey, Vec<PathBuf>)> = Vec::new();
-        for entry in &self.workspaces {
-            if entry.chats.is_empty() || !projects.contains(&entry.path) {
-                continue;
-            }
-            let key = self.setup_key(&entry.path, cx);
-            match by_setup.iter_mut().find(|(known, _)| *known == key) {
-                Some((_, projects)) => projects.push(entry.path.clone()),
-                None => by_setup.push((key, vec![entry.path.clone()])),
-            }
-        }
-        for (key, projects) in by_setup {
-            self.reloading.extend(projects.iter().cloned());
-            let launch = Settings::get(cx).launch(&key);
-            let check = cx.background_spawn(async move { pi::check_installation(&launch) });
-            cx.spawn(async move |this, cx| {
-                let result = check.await;
-                this.update(cx, |this, cx| {
-                    for project in &projects {
-                        this.reloading.remove(project);
-                    }
-                    match result {
-                        Ok(installation) => {
-                            eprintln!(
-                                "iqpi: reloading open sessions with pi {}",
-                                installation.version
-                            );
-                            this.set_installation(
-                                &key,
-                                InstallationState::Ready(installation.clone()),
-                                cx,
-                            );
-                            let chats: Vec<Entity<ChatView>> = projects
-                                .iter()
-                                .flat_map(|project| this.chats_of(Some(project)))
-                                .collect();
-                            for chat in &chats {
-                                chat.update(cx, |chat, cx| chat.restart(installation.clone(), cx));
-                            }
-                            if announce {
-                                this.notice =
-                                    Some((t!("hub-reloaded", count = chats.len()), Color::Default));
-                            }
-                            this.check_pi_updates(&key, cx);
-                        }
-                        Err(error) => {
-                            eprintln!("iqpi: {error}");
-                            this.set_installation(&key, InstallationState::Failed(error), cx);
-                        }
-                    }
-                    cx.notify();
-                })
-                .ok();
-            })
-            .detach();
-        }
-        cx.notify();
-    }
-
     // The pi of each setup.
 
     /// `pi_setups` was edited, in Settings or in the file. Checks the pi of
@@ -904,6 +812,7 @@ impl HubView {
         let mut keys: Vec<SetupKey> = vec![None];
         keys.extend(new.iter().map(|setup| Some(setup.name.clone())));
         self.setups.retain(|key, _| keys.contains(key));
+        self.known_versions.retain(|key, _| keys.contains(key));
         for key in &keys {
             if !self.setups.contains_key(key) || launch_in(&old, key) != launch_in(&new, key) {
                 self.check_setup(key.clone(), cx);
@@ -918,7 +827,7 @@ impl HubView {
         }
         if providers_changed {
             self.providers = None;
-            if self.settings_page.is_some() {
+            if self.showing_settings() && self.settings_section == Section::Models {
                 self.ensure_providers(cx);
             }
         }
@@ -997,18 +906,35 @@ impl HubView {
     }
 
     /// The updates found for the setup in view.
-    fn pi_updates(&self, cx: &App) -> pi_updates::Updates {
+    fn pi_updates(&self, cx: &App) -> &pi_updates::Updates {
+        static EMPTY: std::sync::LazyLock<pi_updates::Updates> =
+            std::sync::LazyLock::new(Default::default);
         self.setups
             .get(&self.viewed_setup(cx))
-            .map(|setup| setup.updates.clone())
-            .unwrap_or_default()
+            .map_or(&EMPTY, |setup| &setup.updates)
     }
 
-    fn set_installation(&mut self, key: &SetupKey, state: InstallationState, cx: &mut App) {
-        self.setups
+    fn set_installation(
+        &mut self,
+        key: &SetupKey,
+        state: InstallationState,
+        cx: &mut Context<Self>,
+    ) {
+        if let InstallationState::Ready(installation) = &state {
+            self.remember_version(key, installation.version, cx);
+        }
+        let setup = self
+            .setups
             .entry(key.clone())
-            .or_insert_with(SetupState::new)
-            .installation = state;
+            .or_insert_with(SetupState::new);
+        if !matches!((&setup.installation, &state),
+            (InstallationState::Ready(a), InstallationState::Ready(b)) if a == b)
+        {
+            setup._updates_task = Task::ready(());
+            setup.updates = pi_updates::Updates::default();
+            setup.monitor = pi_monitor::Monitor::default();
+        }
+        setup.installation = state;
         // The app only updates itself to a release that supports every pi
         // in use, so the updater hears about the oldest one.
         let in_use = self.setups_in_use(cx);
@@ -1136,7 +1062,12 @@ impl HubView {
                                     .map(|name| format!(" for the setup {name}"))
                                     .unwrap_or_default()
                             );
-                            this.set_installation(&key, InstallationState::Ready(installation), cx);
+                            this.set_installation(
+                                &key,
+                                InstallationState::Ready(installation.clone()),
+                                cx,
+                            );
+                            this.activate_updated_pi(&key, &installation, cx);
                             this.check_pi_updates(&key, cx);
                             // Settings asked this pi for its providers too early.
                             if this.providers_setup == key && this.providers.is_some() {
@@ -1168,6 +1099,9 @@ impl HubView {
             }
         });
         let setup = self.setups.entry(key).or_insert_with(SetupState::new);
+        setup._updates_task = Task::ready(());
+        setup.updates = pi_updates::Updates::default();
+        setup.monitor = pi_monitor::Monitor::default();
         setup.installation = InstallationState::Checking;
         setup._check_task = task;
         cx.notify();
@@ -1360,18 +1294,14 @@ impl HubView {
         }
     }
 
-    fn new_chat(&mut self, _: &NewChat, _: &mut Window, cx: &mut Context<Self>) {
+    fn new_chat(&mut self, _: &NewChat, window: &mut Window, cx: &mut Context<Self>) {
         let workspace = self
-            .active_chat
-            .as_ref()
-            .map(|chat| chat.read(cx).workspace().to_path_buf())
+            .viewed_project(cx)
+            .filter(|path| self.workspaces.iter().any(|entry| &entry.path == path))
             .or_else(|| self.workspaces.first().map(|entry| entry.path.clone()));
         match workspace {
             Some(workspace) => self.start_chat(&workspace, None, cx),
-            None => {
-                self.notice = Some((t!("hub-add-a-project-first"), Color::Warning));
-                cx.notify();
-            }
+            None => self.prompt_add_workspace(&AddWorkspace, window, cx),
         }
     }
 
@@ -1442,7 +1372,7 @@ impl HubView {
                     // A session of a project on another setup may be in
                     // view; the steps are about this project's pi.
                     self.active_chat = None;
-                    self.settings_active = false;
+                    self.close_settings(cx);
                     self.search_open = false;
                 }
                 self.notice = Some((t!("hub-pi-not-ready-steps"), Color::Warning));
@@ -1654,48 +1584,7 @@ impl HubView {
         .detach();
     }
 
-    /// `sessions.reload`: a fresh pi for one session, like ⌘⇧R does for all.
-    fn reload_session_for_plugin(
-        &mut self,
-        chat: Entity<ChatView>,
-        params: &Value,
-        reply: PluginReply,
-        cx: &mut Context<Self>,
-    ) {
-        if chat.read(cx).is_running() && params["force"].as_bool() != Some(true) {
-            let error = "pi is working in this session; stop it first or pass force".to_string();
-            reply.finish(&self.plugins, Err(error), cx);
-            return;
-        }
-        let key = self.setup_key(chat.read(cx).workspace(), cx);
-        let launch = Settings::get(cx).launch(&key);
-        let check = cx.background_spawn(async move { pi::check_installation(&launch) });
-        cx.spawn(async move |this, cx| {
-            let result = check.await;
-            this.update(cx, |this, cx| {
-                let installation = match result {
-                    Ok(installation) => installation,
-                    Err(error) => {
-                        let message = error.to_string();
-                        this.set_installation(&key, InstallationState::Failed(error), cx);
-                        reply.finish(&this.plugins, Err(message), cx);
-                        cx.notify();
-                        return;
-                    }
-                };
-                this.set_installation(&key, InstallationState::Ready(installation.clone()), cx);
-                chat.update(cx, |chat, cx| chat.restart(installation, cx));
-                let info = this.session_info(&chat, cx);
-                reply.finish(&this.plugins, Ok(info), cx);
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// `app.checkUpdates`: checks the app (and stages a newer release) and
-    /// pi with its packages, then answers with both.
+    /// 向插件分别报告外壳发布源、当前 Pi 和扩展的检查结果。
     fn check_updates_for_plugin(&mut self, reply: PluginReply, cx: &mut Context<Self>) {
         let key = self.viewed_setup(cx);
         let installation = match self.installation_of(&key) {
@@ -1705,6 +1594,7 @@ impl HubView {
         let pi_version = installation
             .as_ref()
             .map(|installation| installation.version);
+        let checked = installation.clone();
         let pi_check = cx.background_spawn(async move {
             installation.map(|installation| pi_updates::check(&installation))
         });
@@ -1725,14 +1615,22 @@ impl HubView {
                         app["status"] = json!("failed");
                         app["error"] = json!(error);
                     }
-                    _ => app["status"] = json!("upToDate"),
+                    UpdateStatus::Idle => app["status"] = json!("disabled"),
+                    UpdateStatus::UpToDate => app["status"] = json!("upToDate"),
+                    _ => app["status"] = json!("checking"),
                 }
                 let mut result = json!({ "app": app });
                 if let Some(updates) = pi {
                     result["pi"] = json!({
                         "version": pi_version.map(|version| version.to_string()),
-                        "available": updates.pi.map(|version| version.to_string()),
+                        "status": updates.pi.status(),
+                        "source": updates.source,
+                        "tested": pi_version.is_some_and(|v| pi::supports(v) && !pi::is_untested(v)),
+                        "available": updates.pi.available().map(|version| version.to_string()),
                     });
+                    if let pi_updates::CoreUpdate::Failed(reason) = &updates.pi {
+                        result["pi"]["error"] = json!(reason);
+                    }
                     result["packages"] = updates
                         .packages
                         .iter()
@@ -1745,8 +1643,16 @@ impl HubView {
                             })
                         })
                         .collect();
-                    if let Some(setup) = this.setups.get_mut(&key) {
-                        setup.updates = updates;
+                    if let Some(setup) = this.setups.get_mut(&key)
+                        && matches!(&setup.installation, InstallationState::Ready(current) if Some(current) == checked.as_ref())
+                    {
+                        setup.updates.packages = updates.packages;
+                        if !matches!(setup.updates.pi, pi_updates::CoreUpdate::Checking)
+                            && this.pi_updating.is_none() {
+                            setup.monitor.checked();
+                            setup.updates.source=updates.source;
+                            setup.updates.pi = updates.pi;
+                        }
                     }
                 }
                 reply.finish(&this.plugins, Ok(result), cx);
@@ -1951,13 +1857,17 @@ impl HubView {
         .detach();
     }
 
-    /// Whether the main area shows the Settings tab.
     fn showing_settings(&self) -> bool {
-        self.settings_active && self.settings_page.is_some()
+        self.settings_page.is_some()
     }
 
     fn activate(&mut self, view: Entity<ChatView>, cx: &mut Context<Self>) {
-        self.settings_active = false;
+        if let Some(previous) = &self.active_chat
+            && previous != &view
+        {
+            previous.update(cx, |chat, cx| chat.suspend_animation(cx));
+        }
+        self.close_settings(cx);
         self.search_open = false;
         self.active_chat = Some(view);
         self.focus_active_chat = true;
@@ -1968,6 +1878,7 @@ impl HubView {
     fn on_chat_event(&mut self, chat: Entity<ChatView>, event: &ChatEvent, cx: &mut Context<Self>) {
         match event {
             ChatEvent::Changed => {
+                self.resume_updated_chat(&chat, cx);
                 self.report_session_state(&chat, cx);
                 cx.notify();
             }
@@ -1983,11 +1894,30 @@ impl HubView {
                 let (workspace, file) = (workspace.clone(), file.clone());
                 self.open_session(&workspace, file, cx);
             }
+            ChatEvent::Imported { workspace, file } => {
+                self.add_workspace(workspace.clone(), cx);
+                self.save(cx);
+                self.open_session(workspace, file.clone(), cx);
+            }
+            ChatEvent::AssistantApplied => {
+                if self.active_chat.as_ref() == Some(&chat) {
+                    self.focus_active_chat = true;
+                }
+                self.resume_updated_chat(&chat, cx);
+                cx.notify();
+            }
             ChatEvent::NewSession => {
                 let workspace = chat.read(cx).workspace().to_path_buf();
                 self.start_chat(&workspace, None, cx);
             }
+            ChatEvent::InstallationChanged => {
+                let key = self.setup_key(chat.read(cx).workspace(), cx);
+                if self.pi_updating.is_none() && self.package_job.is_none() {
+                    self.check_setup(key, cx);
+                }
+            }
             ChatEvent::Settled => {
+                self.resume_updated_chat(&chat, cx);
                 // The run is written to disk now; refresh titles and order.
                 let workspace = chat.read(cx).workspace().to_path_buf();
                 self.load_sessions(&workspace, cx);
@@ -2024,6 +1954,7 @@ impl HubView {
         };
         let state = json!({
             "version": 1,
+            "piVersions": pi_monitor::versions_json(&self.known_versions),
             "expandDetails": cx.global::<DetailsExpanded>().expanded,
             "treePreviewHeight": cx.global::<TreePreviewHeight>().0,
             "docks": self.docks.to_json(),
@@ -2033,7 +1964,9 @@ impl HubView {
                 "expanded": entry.expanded,
             })).collect::<Vec<_>>(),
         });
-        let write = cx.background_spawn(async move { write_atomically(&state_path, &state) });
+        self.state_save.replace(state_path, state);
+        let save = self.state_save.clone();
+        let write = cx.background_spawn(async move { save.flush() });
         self._save_task = cx.spawn(async move |this, cx| {
             if let Err(error) = write.await {
                 eprintln!("iqpi: saving workspaces failed: {error}");
@@ -2053,6 +1986,25 @@ impl HubView {
         self.setups
             .values()
             .any(|setup| matches!(setup.installation, InstallationState::Checking))
+            || (self.showing_settings()
+                && self.settings_section == Section::Engine
+                && self
+                    .setups
+                    .get(&self.viewed_setup(cx))
+                    .is_some_and(|s| matches!(s.updates.pi, pi_updates::CoreUpdate::Checking)))
+            || (self.showing_settings()
+                && self.settings_section == Section::Wallpaper
+                && crate::wallpaper::WallpaperStore::global(cx)
+                    .read(cx)
+                    .scanning())
+            || (self.settings_section == Section::Packages
+                && self
+                    .settings_page
+                    .as_ref()
+                    .is_some_and(|page| self.package_job.is_some() || page.pi.registry_loading))
+            || (self.showing_settings()
+                && self.settings_section == Section::Models
+                && self.providers_busy())
             || self.pi_updating.is_some()
             || !self.reloading.is_empty()
             || self.opening_session.is_some()
@@ -2064,501 +2016,6 @@ impl HubView {
                             && chat.view.read(cx).is_running()
                     })
             })
-    }
-
-    /// Projects and their sessions, in whichever dock holds them.
-    fn render_sessions_panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut workspaces = Vec::with_capacity(self.workspaces.len());
-        for (index, entry) in self.workspaces.iter().enumerate() {
-            workspaces.push(self.render_workspace(index, entry, cx));
-        }
-        v_flex()
-            .size_full()
-            .child(
-                div()
-                    .id("sidebar-scroll")
-                    .when(
-                        // Dim only when no project can work: the default
-                        // pi is missing and no setup has its own.
-                        matches!(self.installation_of(&None), InstallationState::Failed(_))
-                            && !self.setups.values().any(|setup| {
-                                matches!(setup.installation, InstallationState::Ready(_))
-                            }),
-                        |this| this.opacity(0.55),
-                    )
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .px(px(6.))
-                    .pb(px(10.))
-                    .children(workspaces),
-            )
-            .child(self.render_installation_status(cx))
-            .into_any_element()
-    }
-
-    /// Both docks are plain sidebars, flush with the window edges.
-    fn render_dock(
-        &self,
-        side: DockSide,
-        corners: gpui::Corners<Pixels>,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let dock = self.docks.dock(side);
-        if !dock.is_shown() {
-            return None;
-        }
-        let active = dock.active?;
-        let colors = cx.theme().colors.clone();
-        let content = match active {
-            PanelKind::Sessions => self.render_sessions_panel(cx),
-            PanelKind::Files => AnyView::from(self.files_panel.clone())
-                .cached(StyleRefinement::default().size_full())
-                .into_any_element(),
-            PanelKind::Diff => AnyView::from(self.diff_panel.clone())
-                .cached(StyleRefinement::default().size_full())
-                .into_any_element(),
-        };
-        let body = v_flex()
-            .size_full()
-            .child(self.render_dock_header(side, cx))
-            .child(v_flex().flex_1().min_h(px(0.)).child(content));
-        let handle = div()
-            .id(match side {
-                DockSide::Left => "left-dock-resize",
-                DockSide::Right => "right-dock-resize",
-            })
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .w(px(5.))
-            .map(|this| match side {
-                DockSide::Left => this.right_0(),
-                DockSide::Right => this.left_0(),
-            })
-            .cursor_col_resize()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    this.resizing_dock = Some(side);
-                    cx.stop_propagation();
-                }),
-            );
-        Some(
-            div()
-                .relative()
-                .flex_none()
-                .w(px(dock.width))
-                .h_full()
-                .bg(colors.panel_background)
-                .map(|this| match side {
-                    DockSide::Left => this.rounded_bl(corners.bottom_left),
-                    DockSide::Right => this.rounded_br(corners.bottom_right),
-                })
-                .border_color(colors.border_variant)
-                .map(|this| match side {
-                    DockSide::Left => this.border_r_1(),
-                    DockSide::Right => this.border_l_1(),
-                })
-                .child(body)
-                .child(handle)
-                .into_any_element(),
-        )
-    }
-
-    /// Tabs for the open sessions only, in sidebar order. Hidden while no
-    /// session is open.
-    fn render_tab_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let colors = cx.theme().colors.clone();
-        let mut tabs: Vec<AnyElement> = self
-            .tab_chats()
-            .into_iter()
-            .enumerate()
-            .map(|(index, (name, view))| self.render_tab(index + 1, &name, view, cx))
-            .collect();
-        let sessions = tabs.len();
-        // Settings is a tab of its own, after the sessions.
-        if self.settings_page.is_some() {
-            tabs.push(self.render_settings_tab(cx));
-        }
-        if tabs.is_empty() {
-            return None;
-        }
-        let close_all = (sessions > 1).then(|| {
-            div()
-                .flex_none()
-                .h_full()
-                .px(px(4.))
-                .flex()
-                .items_center()
-                .border_r_1()
-                .border_b_1()
-                .border_color(colors.border_variant)
-                .child(
-                    IconButton::new("close-all-tabs", IconName::CloseAll)
-                        .size(ButtonSize::Compact)
-                        .icon_size(IconSize::Small)
-                        .tooltip(Tooltip::text(t!("hub-close-all-sessions")))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.confirm_close_all(window, cx);
-                        })),
-                )
-        });
-        Some(
-            h_flex()
-                .id("session-tabs")
-                .flex_none()
-                .w_full()
-                .h(px(TAB_BAR_HEIGHT))
-                .bg(colors.panel_background)
-                .overflow_x_scroll()
-                .children(close_all)
-                .children(tabs)
-                // Fills the rest of the strip and carries its bottom border.
-                // Dropping a tab here moves it to the end.
-                .child(
-                    div()
-                        .id("session-tabs-end")
-                        .on_drop(cx.listener(|this, dragged: &DraggedTab, _, cx| {
-                            this.move_tab(dragged.id, usize::MAX, cx);
-                        }))
-                        .flex_1()
-                        .min_w(px(0.))
-                        .h_full()
-                        .border_b_1()
-                        .border_color(colors.border_variant),
-                )
-                .into_any_element(),
-        )
-    }
-
-    /// The Settings tab: like a session's, without a number or dragging.
-    fn render_settings_tab(&self, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors.clone();
-        let is_active = self.showing_settings();
-        let group = SharedString::new_static("settings-tab");
-        h_flex()
-            .id("settings-tab")
-            .group(group.clone())
-            .flex_none()
-            .h_full()
-            .pl(px(10.))
-            .pr(px(4.))
-            .gap(px(6.))
-            .border_r_1()
-            .border_color(colors.border_variant)
-            .cursor_pointer()
-            .map(|this| {
-                if is_active {
-                    this.bg(colors.editor_background)
-                } else {
-                    this.border_b_1()
-                        .hover(|style| style.bg(colors.ghost_element_hover))
-                }
-            })
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.open_settings(&OpenSettings, window, cx);
-            }))
-            .on_mouse_down(
-                MouseButton::Middle,
-                cx.listener(|this, _, _, cx| this.close_settings(cx)),
-            )
-            .child(
-                Icon::new(IconName::Settings)
-                    .size(IconSize::XSmall)
-                    .color(Color::Muted),
-            )
-            .child(
-                Label::new(t!("hub-settings"))
-                    .size(LabelSize::Small)
-                    .color(if is_active {
-                        Color::Default
-                    } else {
-                        Color::Muted
-                    }),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .when(!is_active, |this| {
-                        this.opacity(0.)
-                            .group_hover(group, |style| style.opacity(1.))
-                    })
-                    .child(
-                        IconButton::new("settings-tab-close", IconName::Close)
-                            .size(ButtonSize::Compact)
-                            .icon_size(IconSize::XSmall)
-                            .tooltip(Tooltip::with_optional_keys(
-                                t!("hub-close-settings"),
-                                is_active.then(|| "⌘W".into()),
-                            ))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.close_settings(cx);
-                            })),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    /// Open sessions in tab order, with their project names.
-    fn tab_chats(&self) -> Vec<(SharedString, Entity<ChatView>)> {
-        let mut chats: Vec<_> = self
-            .workspaces
-            .iter()
-            .flat_map(|entry| {
-                entry
-                    .chats
-                    .iter()
-                    .map(|chat| (entry.name.clone(), chat.view.clone()))
-            })
-            .collect();
-        // Stable: sessions never dragged keep sidebar order at the end.
-        chats.sort_by_key(|(_, view)| {
-            self.tab_order
-                .iter()
-                .position(|id| *id == view.entity_id())
-                .unwrap_or(usize::MAX)
-        });
-        chats
-    }
-
-    /// Moves a tab to `target`'s place (`usize::MAX`: the end).
-    fn move_tab(&mut self, id: gpui::EntityId, target: usize, cx: &mut Context<Self>) {
-        let mut order: Vec<_> = self
-            .tab_chats()
-            .iter()
-            .map(|(_, view)| view.entity_id())
-            .collect();
-        let Some(from) = order.iter().position(|tab| *tab == id) else {
-            return;
-        };
-        let target = target.min(order.len() - 1);
-        if from == target {
-            return;
-        }
-        let tab = order.remove(from);
-        order.insert(target, tab);
-        self.tab_order = order;
-        cx.notify();
-    }
-
-    fn render_tab(
-        &self,
-        number: usize,
-        workspace_name: &SharedString,
-        view: Entity<ChatView>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let colors = cx.theme().colors.clone();
-        let is_active = !self.showing_settings()
-            && !self.search_open
-            && self.active_chat.as_ref() == Some(&view);
-        let chat = view.read(cx);
-        let title = chat.title();
-        let marker = match chat.status() {
-            ChatStatus::Busy => Spinner::new()
-                .size(IconSize::XSmall)
-                .color(Color::Accent)
-                .into_any_element(),
-            ChatStatus::Stopped => Indicator::dot(Color::Error).into_any_element(),
-            ChatStatus::Ready => Icon::new(IconName::Message)
-                .size(IconSize::XSmall)
-                .color(Color::Muted)
-                .into_any_element(),
-        };
-        let id = view.entity_id();
-        let group: SharedString = format!("session-tab:{id}").into();
-        let tooltip = format!("{workspace_name} › {title}");
-        let index = number - 1;
-        let dragged = DraggedTab {
-            id,
-            title: title.clone().into(),
-            index,
-        };
-        let drop_target = colors.text_accent.opacity(0.12);
-        // While ⌘ is held, the shortcut takes the close button's place.
-        let end = if self.command_held && number <= 9 {
-            KeyHint::new(format!("⌘{number}")).into_any_element()
-        } else {
-            div()
-                .flex_none()
-                .when(!is_active, |this| {
-                    this.opacity(0.)
-                        .group_hover(group.clone(), |style| style.opacity(1.))
-                })
-                .child(
-                    IconButton::new(ElementId::from(("session-tab-close", id)), IconName::Close)
-                        .size(ButtonSize::Compact)
-                        .icon_size(IconSize::XSmall)
-                        .tooltip(Tooltip::with_optional_keys(
-                            t!("hub-close-session"),
-                            is_active.then(|| "⌘W".into()),
-                        ))
-                        .on_click(cx.listener({
-                            let view = view.clone();
-                            move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.confirm_close(view.clone(), window, cx);
-                            }
-                        })),
-                )
-                .into_any_element()
-        };
-        h_flex()
-            .id(ElementId::from(("session-tab", id)))
-            .group(group.clone())
-            .flex_none()
-            .max_w(px(220.))
-            .h_full()
-            .pl(px(10.))
-            .pr(px(4.))
-            .gap(px(6.))
-            .border_r_1()
-            .border_color(colors.border_variant)
-            .cursor_pointer()
-            .map(|this| {
-                if is_active {
-                    this.bg(colors.editor_background)
-                } else {
-                    this.border_b_1()
-                        .hover(|style| style.bg(colors.ghost_element_hover))
-                }
-            })
-            .tooltip(Tooltip::text(tooltip))
-            .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
-            .drag_over::<DraggedTab>(move |style, dragged, _, _| {
-                if dragged.index == index {
-                    style
-                } else {
-                    style.bg(drop_target)
-                }
-            })
-            .on_drop(cx.listener(move |this, dragged: &DraggedTab, _, cx| {
-                this.move_tab(dragged.id, index, cx);
-            }))
-            .on_click(cx.listener({
-                let view = view.clone();
-                move |this, _, _, cx| this.activate(view.clone(), cx)
-            }))
-            .on_mouse_down(
-                MouseButton::Middle,
-                cx.listener({
-                    let view = view.clone();
-                    move |this, _, window, cx| this.confirm_close(view.clone(), window, cx)
-                }),
-            )
-            .child(div().flex_none().child(marker))
-            .child(
-                div().min_w(px(0.)).child(
-                    Label::new(title)
-                        .size(LabelSize::Small)
-                        .color(if is_active {
-                            Color::Default
-                        } else {
-                            Color::Muted
-                        })
-                        .truncate(),
-                ),
-            )
-            .child(end)
-            .into_any_element()
-    }
-
-    /// A dock with one panel shows its title; with several, a tab per panel.
-    /// Right-click a tab or the title to move the panel.
-    fn render_dock_header(&self, side: DockSide, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors.clone();
-        let dock = self.docks.dock(side);
-        let active = dock.active;
-        let tabbed = dock.panels.len() > 1;
-        let title =
-            if tabbed {
-                h_flex()
-                    .gap(px(2.))
-                    .children(dock.panels.iter().map(|&kind| {
-                        let selected = active == Some(kind);
-                        h_flex()
-                            .id(ElementId::Name(format!("dock-tab:{kind:?}").into()))
-                            .flex_none()
-                            .h(px(24.))
-                            .px(px(6.))
-                            .gap(px(5.))
-                            .rounded(px(5.))
-                            .cursor_pointer()
-                            .when(selected, |this| this.bg(colors.ghost_element_selected))
-                            .hover(|style| style.bg(colors.ghost_element_hover))
-                            .when(!selected, |this| this.tooltip(Tooltip::text(kind.title())))
-                            .on_click(cx.listener(move |this, _, _, cx| this.show_panel(kind, cx)))
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    this.open_panel_menu(kind, event.position, cx);
-                                }),
-                            )
-                            .child(Icon::new(kind.icon()).size(IconSize::Small).color(
-                                if selected {
-                                    Color::Default
-                                } else {
-                                    Color::Muted
-                                },
-                            ))
-                            .when(selected, |this| {
-                                this.child(
-                                    Label::new(kind.title())
-                                        .size(LabelSize::Small)
-                                        .weight(FontWeight::MEDIUM),
-                                )
-                            })
-                    }))
-                    .into_any_element()
-            } else {
-                Label::new(active.map(PanelKind::title).unwrap_or_default())
-                    .size(LabelSize::Small)
-                    .color(Color::Muted)
-                    .weight(FontWeight::MEDIUM)
-                    .into_any_element()
-            };
-        let actions = (active == Some(PanelKind::Sessions)).then(|| {
-            h_flex()
-                .gap(px(2.))
-                .child(
-                    IconButton::new("search-sessions", IconName::Search)
-                        .tooltip(Tooltip::with_keys(t!("hub-search-sessions"), "⌘⇧F"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_session_search(&SearchSessions, window, cx)
-                        })),
-                )
-                .child(
-                    IconButton::new("add-workspace", IconName::Plus)
-                        .tooltip(Tooltip::with_keys(t!("hub-add-project"), "⌘O"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.prompt_add_workspace(&AddWorkspace, window, cx)
-                        })),
-                )
-        });
-        h_flex()
-            .id(match side {
-                DockSide::Left => "left-dock-header",
-                DockSide::Right => "right-dock-header",
-            })
-            .flex_none()
-            .h(px(40.))
-            .pl(px(if tabbed { 8. } else { 12. }))
-            .pr(px(8.))
-            .gap(px(4.))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    if let Some(kind) = active {
-                        this.open_panel_menu(kind, event.position, cx);
-                    }
-                }),
-            )
-            .child(div().flex_1().min_w(px(0.)).flex().child(title))
-            .children(actions)
-            .into_any_element()
     }
 
     fn open_panel_menu(
@@ -2612,15 +2069,11 @@ impl HubView {
         );
         deferred(
             anchored().position(menu.position).child(
-                v_flex()
+                colors
+                    .popup_block(v_flex())
                     .id("panel-menu")
                     .w(px(180.))
                     .p(px(4.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.elevated_surface_background)
-                    .shadow_lg()
                     .occlude()
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                         this.panel_menu = None;
@@ -2632,6 +2085,23 @@ impl HubView {
         )
         .with_priority(1)
         .into_any_element()
+    }
+
+    fn has_open_menu(&self) -> bool {
+        self.app_menu.is_some()
+            || self.session_menu.is_some()
+            || self.project_menu.is_some()
+            || self.panel_menu.is_some()
+            || self.update_popover.is_some()
+    }
+
+    fn dismiss_menus(&mut self, cx: &mut Context<Self>) {
+        self.app_menu = None;
+        self.session_menu = None;
+        self.project_menu = None;
+        self.panel_menu = None;
+        self.update_popover = None;
+        cx.notify();
     }
 
     /// What the macOS menu bar holds, for platforms without one.
@@ -2653,6 +2123,26 @@ impl HubView {
                 )
                 .children(keys.map(KeyHint::new))
         };
+        let assistant = self.assistant_menu_id(cx).map(|id| {
+            item("app-menu-assistant", t!("cmd-assistant-menu"), None)
+                .child(
+                    Icon::new(IconName::ChevronRight)
+                        .size(IconSize::XSmall)
+                        .color(Color::Muted),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.assistant_menu_id(cx) == Some(id) {
+                        this.app_menu = Some(title_bar::TitleMenu::Assistant(
+                            position,
+                            id,
+                            gpui::Corner::TopRight,
+                        ));
+                    } else {
+                        this.app_menu = None;
+                    }
+                    cx.notify();
+                }))
+        });
         let settings = item("app-menu-settings", t!("hub-settings"), Some("⌘,")).on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, window, cx| {
@@ -2662,14 +2152,40 @@ impl HubView {
                 this.open_settings(&OpenSettings, window, cx);
             }),
         );
+        let wallpaper = item("app-menu-wallpaper", t!("settings-sec-wallpaper"), None)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    this.app_menu = None;
+                    this.open_settings_at(Section::Wallpaper, window, cx);
+                }),
+            );
+        let details = self.active_chat.is_some().then(|| {
+            let expanded = cx.global::<DetailsExpanded>().expanded;
+            let title = if expanded {
+                t!("titlebar-collapse-step-details")
+            } else {
+                t!("titlebar-expand-step-details")
+            };
+            item("app-menu-details", title, Some("⌘⇧E")).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    this.app_menu = None;
+                    this.toggle_details(&ToggleDetails, window, cx);
+                }),
+            )
+        });
         let updates = item("app-menu-updates", t!("hub-check-for-updates"), None).on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, window, cx| {
                 window.prevent_default();
                 cx.stop_propagation();
                 this.app_menu = None;
-                AutoUpdater::global(cx).update(cx, |updater, cx| updater.check(true, cx));
-                cx.notify();
+                this.open_pi_updates(&crate::CheckForUpdates, window, cx);
             }),
         );
         let about = item("app-menu-about", t!("hub-about"), None).on_mouse_down(
@@ -2698,15 +2214,11 @@ impl HubView {
                 .position(position)
                 .anchor(gpui::Corner::TopRight)
                 .child(
-                    v_flex()
+                    colors
+                        .popup_block(v_flex())
                         .id("app-menu")
                         .w(px(220.))
                         .p(px(4.))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(colors.border)
-                        .bg(colors.elevated_surface_background)
-                        .shadow_lg()
                         .occlude()
                         .on_mouse_down(MouseButton::Left, |_, window, cx| {
                             window.prevent_default();
@@ -2714,10 +2226,13 @@ impl HubView {
                         })
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                             this.app_menu = None;
-                            this.app_menu_closed_at = Some(std::time::Instant::now());
+                            this.app_menu_closed_at = Some((std::time::Instant::now(), false));
                             cx.notify();
                         }))
+                        .children(assistant)
                         .child(settings)
+                        .child(wallpaper)
+                        .children(details)
                         .child(updates)
                         .child(about)
                         .child(div().my(px(4.)).h(px(1.)).bg(colors.border_variant))
@@ -2736,14 +2251,11 @@ impl HubView {
     }
 
     fn set_dock_open(&mut self, side: DockSide, open: bool, cx: &mut Context<Self>) {
-        let dock = self.docks.dock_mut(side);
-        if dock.panels.is_empty() || dock.open == open {
+        if !self.docks.set_open(side, open) {
             return;
         }
-        dock.open = open;
-        if open {
-            self.refresh_visible_panels(cx);
-        } else {
+        self.refresh_visible_panels(cx);
+        if !open {
             // The keyboard may have been inside the closed panel.
             self.focus_active_chat = true;
         }
@@ -2752,12 +2264,12 @@ impl HubView {
     }
 
     fn toggle_left_dock(&mut self, _: &ToggleLeftDock, _: &mut Window, cx: &mut Context<Self>) {
-        let open = !self.docks.left.open;
+        let open = self.docks.visible_width(DockSide::Left).is_none();
         self.set_dock_open(DockSide::Left, open, cx);
     }
 
     fn toggle_right_dock(&mut self, _: &ToggleRightDock, _: &mut Window, cx: &mut Context<Self>) {
-        let open = !self.docks.right.open;
+        let open = self.docks.visible_width(DockSide::Right).is_none();
         self.set_dock_open(DockSide::Right, open, cx);
     }
 
@@ -2836,8 +2348,11 @@ impl HubView {
         // project when it is dragged to another place.
         let workspace_id =
             |kind: &str| ElementId::Name(format!("{kind}:{}", entry.path.display()).into());
+        let narrow = self
+            .docks
+            .is_narrow(self.docks.side_of(PanelKind::Sessions));
         let running = entry.has_running_chat(cx);
-        let status: Option<AnyElement> = if entry.refreshing {
+        let status: Option<AnyElement> = if entry.refreshing || self.reloading.contains(&path) {
             Some(Spinner::new().size(IconSize::XSmall).into_any_element())
         } else if running {
             Some(Indicator::dot(Color::Accent).into_any_element())
@@ -2860,52 +2375,37 @@ impl HubView {
                     move |this, _, _, cx| this.start_chat(&path, None, cx)
                 }))
         };
-        // Holding ⌘ (Ctrl on Windows and Linux) shows the new-session button
-        // on every project, for one click without hovering each row first.
-        let status = if self.command_held {
-            Some(new_chat_button("new-chat-held", cx).into_any_element())
+        // 新建按钮始终靠右，悬停时只在它左边出现次要动作。
+        let status = if self.command_held || status.is_none() {
+            Some(new_chat_button("new-chat-shortcut", cx).into_any_element())
         } else {
-            status
+            Some(
+                h_flex()
+                    .gap(px(4.))
+                    .children(status)
+                    .child(new_chat_button("new-chat-shortcut", cx))
+                    .into_any_element(),
+            )
         };
-        let reloading = self.reloading.contains(&path);
         let menu_open = self
             .project_menu
             .as_ref()
             .is_some_and(|menu| menu.project == path);
         let row_actions = h_flex()
             .gap(px(2.))
-            // Reloading is per project: each one has its own pi.
-            .when(!entry.chats.is_empty(), |this| {
-                this.child(
-                    IconButton::new(("reload-sessions", index), IconName::Refresh)
-                        .size(ButtonSize::Compact)
-                        .icon_size(IconSize::XSmall)
-                        .loading(reloading)
-                        .tooltip(Tooltip::with_keys(t!("hub-reload-project"), "⌘⇧R"))
-                        .on_click(cx.listener({
-                            let path = path.clone();
-                            move |this, _, window, cx| {
-                                this.reload_project_sessions(Some(path.clone()), window, cx)
-                            }
-                        })),
-                )
-            })
-            .child(new_chat_button("new-chat", cx))
             .child(
-                IconButton::new(("remove-workspace", index), IconName::Close)
+                IconButton::new(("project-more", index), IconName::Ellipsis)
                     .size(ButtonSize::Compact)
                     .icon_size(IconSize::XSmall)
-                    .disabled(running)
-                    .tooltip(Tooltip::text(if running {
-                        t!("hub-remove-while-running")
-                    } else {
-                        t!("hub-remove-project")
-                    }))
+                    .tooltip(Tooltip::text(t!("hub-more")))
                     .on_click(cx.listener({
                         let path = path.clone();
-                        move |this, _, _, cx| this.remove_workspace(&path, cx)
+                        move |this, _, window, cx| {
+                            this.open_project_menu(path.clone(), window.mouse_position(), cx)
+                        }
                     })),
-            );
+            )
+            .child(new_chat_button("new-chat", cx));
 
         let header = ListItem::new(workspace_id("workspace"))
             .start_slot(
@@ -2916,7 +2416,9 @@ impl HubView {
                             .size(IconSize::XSmall)
                             .color(Color::Muted),
                     )
-                    .child(Icon::new(folder).size(IconSize::Small).color(Color::Muted)),
+                    .when(!narrow, |row| {
+                        row.child(Icon::new(folder).size(IconSize::Small).color(Color::Muted))
+                    }),
             )
             .child(
                 Label::new(entry.name.clone())
@@ -2924,15 +2426,18 @@ impl HubView {
                     .weight(FontWeight::MEDIUM)
                     .truncate(),
             )
-            .children(self.render_setup_tag(&path, cx))
+            .when(!narrow, |row| {
+                row.children(self.render_setup_tag(&path, cx))
+            })
             .when_some(status, |this, status| this.end_slot(status))
-            // While ⌘ is held the row keeps only its new-session button, in
-            // the same place: hovering must not swap it for "remove" under
-            // the pointer.
             .when(!self.command_held, |this| this.end_hover_slot(row_actions))
             // The path would cover the project's menu.
             .when(!menu_open, |this| {
-                this.tooltip(Tooltip::text(path.display().to_string()))
+                let tip = match self.setup_key(&path, cx) {
+                    Some(name) if narrow => format!("{} · {}", path.display(), name),
+                    _ => path.display().to_string(),
+                };
+                this.tooltip(Tooltip::text(tip))
             })
             .on_click(cx.listener({
                 let path = path.clone();
@@ -2948,7 +2453,7 @@ impl HubView {
                 if row.hidden && !show_hidden {
                     continue;
                 }
-                rows.push(self.render_session_row(row, cx));
+                rows.push(self.render_session_row(row, narrow, cx));
             }
             if hidden_count > 0 {
                 let label = if show_hidden {
@@ -3035,14 +2540,26 @@ impl HubView {
             )
             .child(header);
 
-        let drop_target = cx.theme().colors.text_accent.opacity(0.12);
+        let colors = &cx.theme().colors;
+        let drop_target = colors.text_accent.opacity(0.12);
+        let drop_border = colors.is_wallpaper_mode().then_some(colors.border_focused);
         v_flex()
             .id(workspace_id("workspace-block"))
-            .mb(px(2.))
-            .rounded(px(5.))
+            .when(cx.theme().colors.is_wallpaper_mode(), |group| {
+                cx.theme()
+                    .colors
+                    .wallpaper_block(group)
+                    .p(px(4.))
+                    .mb(px(8.))
+            })
+            .when(!cx.theme().colors.is_wallpaper_mode(), |group| {
+                group.mb(px(2.)).rounded(px(5.))
+            })
             .drag_over::<DraggedWorkspace>(move |style, dragged, _, _| {
                 if dragged.index == index {
                     style
+                } else if let Some(border) = drop_border {
+                    style.border_color(border)
                 } else {
                     style.bg(drop_target)
                 }
@@ -3111,7 +2628,12 @@ impl HubView {
         }
     }
 
-    fn render_session_row(&self, row: SessionRow, cx: &mut Context<Self>) -> AnyElement {
+    fn render_session_row(
+        &self,
+        row: SessionRow,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let is_active = row
             .open_chat
             .as_ref()
@@ -3134,7 +2656,12 @@ impl HubView {
                 })
                 .into_any_element()
         } else if row.open_chat.is_some() {
-            Indicator::dot(Color::Muted).into_any_element()
+            Indicator::dot(if is_active {
+                Color::Brand
+            } else {
+                Color::Muted
+            })
+            .into_any_element()
         } else {
             div().into_any_element()
         };
@@ -3195,35 +2722,10 @@ impl HubView {
         .on_click(cx.listener({
             let row = row.clone();
             move |this, _, window, cx| {
-                this.session_menu = Some(SessionMenu {
-                    row: row.clone(),
-                    position: window.mouse_position(),
-                });
-                cx.notify();
+                this.open_session_menu(row.clone(), window.mouse_position(), cx)
             }
         }));
-        let hide_button = row.file.clone().map(|file| {
-            let hidden = self.hidden_sessions.contains(&file);
-            IconButton::new(
-                ElementId::Name(format!("session-hide:{}", row.id).into()),
-                if hidden {
-                    IconName::Eye
-                } else {
-                    IconName::EyeOff
-                },
-            )
-            .size(ButtonSize::Compact)
-            .icon_size(IconSize::XSmall)
-            .tooltip(Tooltip::text(if hidden {
-                t!("hub-show-hidden-toggle")
-            } else {
-                t!("hub-hide-toggle")
-            }))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_hidden(file.clone(), cx);
-            }))
-        });
-        let close_button = row.open_chat.clone().map(|view| {
+        let close_button = row.open_chat.clone().filter(|_| !narrow).map(|view| {
             IconButton::new(
                 ElementId::Name(format!("session-close:{}", row.id).into()),
                 IconName::Close,
@@ -3238,45 +2740,68 @@ impl HubView {
                 this.confirm_close(view.clone(), window, cx);
             }))
         });
-        // ⌘ held: one click moves the session to the Trash, no question asked.
-        let quick_delete = (self.command_held && row.file.is_some() && !is_running).then(|| {
+        // 按住修饰键时也保留确认步骤，避免误删会话。
+        let hover_buttons = if self.command_held && row.file.is_some() && !is_running {
             let row = row.clone();
-            IconButton::new(
-                ElementId::Name(format!("session-delete:{}", row.id).into()),
-                IconName::Trash,
+            h_flex().child(
+                IconButton::new(
+                    ElementId::Name(format!("session-delete:{}", row.id).into()),
+                    IconName::Trash,
+                )
+                .size(ButtonSize::Compact)
+                .icon_size(IconSize::XSmall)
+                .icon_color(Color::Error)
+                .tooltip(Tooltip::text(t!("hub-move-to-trash")))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.confirm_delete(row.clone(), false, window, cx);
+                })),
             )
-            .size(ButtonSize::Compact)
-            .icon_size(IconSize::XSmall)
-            .icon_color(Color::Error)
-            .tooltip(Tooltip::text(t!("hub-move-to-trash")))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.delete_session(row.clone(), cx);
-            }))
-        });
-        let hover_buttons = match quick_delete {
-            Some(delete) => h_flex().child(delete),
-            None => h_flex()
+        } else {
+            h_flex()
                 .gap(px(2.))
-                .children(hide_button)
                 .child(menu_button)
-                .children(close_button),
+                .children(close_button)
         };
 
         let item = ListItem::new(row.id.clone())
-            .indent_level(1)
+            .indent_level(usize::from(!narrow))
             .toggle_state(is_active)
             .start_slot(div().w(px(12.)).flex().justify_center().child(marker))
-            .child(title)
+            .child(div().flex_1().min_w(px(0.)).child(title))
             .on_click(on_click);
-        item.when_some(row.age.clone(), |item, age| {
-            item.end_slot(
-                Label::new(age)
-                    .size(LabelSize::XSmall)
-                    .color(Color::Placeholder),
+        let item = item
+            .when_some(
+                row.age.clone().filter(|_| !narrow || !is_active),
+                |item, age| {
+                    item.end_slot(
+                        Label::new(age)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Placeholder),
+                    )
+                },
             )
-        })
-        .end_hover_slot(hover_buttons)
-        .into_any_element()
+            .end_hover_slot(hover_buttons)
+            .tooltip(Tooltip::text(row.title.clone()));
+        div()
+            .child(item)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_session_menu(row.clone(), event.position, cx);
+                }),
+            )
+            .into_any_element()
+    }
+
+    fn open_session_menu(
+        &mut self,
+        row: SessionRow,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_menu = Some(SessionMenu { row, position });
+        cx.notify();
     }
 
     fn render_session_menu(&self, menu: &SessionMenu, cx: &mut Context<Self>) -> AnyElement {
@@ -3375,27 +2900,26 @@ impl HubView {
         }));
 
         deferred(
-            anchored().position(menu.position).child(
-                v_flex()
-                    .id("session-menu")
-                    .w(px(190.))
-                    .p(px(4.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.elevated_surface_background)
-                    .shadow_lg()
-                    .occlude()
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.session_menu = None;
-                        cx.notify();
-                    }))
-                    .child(rename)
-                    .child(hide)
-                    .children(close)
-                    .child(div().my(px(4.)).h(px(1.)).bg(colors.border_variant))
-                    .child(delete),
-            ),
+            anchored()
+                .position(menu.position)
+                .snap_to_window_with_margin(px(8.))
+                .child(
+                    colors
+                        .popup_block(v_flex())
+                        .id("session-menu")
+                        .w(px(190.))
+                        .p(px(4.))
+                        .occlude()
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            this.session_menu = None;
+                            cx.notify();
+                        }))
+                        .child(rename)
+                        .child(hide)
+                        .children(close)
+                        .child(div().my(px(4.)).h(px(1.)).bg(colors.border_variant))
+                        .child(delete),
+                ),
         )
         .with_priority(1)
         .into_any_element()
@@ -3494,6 +3018,11 @@ impl HubView {
     /// Closes every open session, asking first while pi is working in any.
     fn confirm_close_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let chats = self.open_chats();
+        if chats.iter().any(|chat| chat.read(cx).in_terminal()) {
+            self.notice = Some((t!("terminal-in-use"), Color::Warning));
+            cx.notify();
+            return;
+        }
         let running = chats
             .iter()
             .filter(|chat| chat.read(cx).is_running())
@@ -3509,7 +3038,7 @@ impl HubView {
             gpui::PromptLevel::Warning,
             &question,
             Some(&t!("hub-close-all-about")),
-            &[t!("hub-close-all").as_str(), t!("hub-cancel").as_str()],
+            &crate::ui::prompt::confirm_actions(t!("hub-close-all")),
             cx,
         );
         cx.spawn(async move |this, cx| {
@@ -3533,6 +3062,11 @@ impl HubView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if view.read(cx).in_terminal() {
+            self.notice = Some((t!("terminal-in-use"), Color::Warning));
+            cx.notify();
+            return;
+        }
         if !view.read(cx).is_running() {
             self.close_chat(&view, cx);
             return;
@@ -3544,7 +3078,7 @@ impl HubView {
                 title = sessions::one_line(&view.read(cx).title(), 60)
             ),
             Some(&t!("hub-close-about")),
-            &[t!("hub-close").as_str(), t!("hub-cancel").as_str()],
+            &crate::ui::prompt::confirm_actions(t!("hub-close")),
             cx,
         );
         cx.spawn(async move |this, cx| {
@@ -3559,6 +3093,9 @@ impl HubView {
     /// Stops the session's pi (dropping the chat closes its stdin) and keeps
     /// the session file, so it can be opened again from the sidebar.
     fn close_chat(&mut self, view: &Entity<ChatView>, cx: &mut Context<Self>) {
+        if view.read(cx).in_terminal() {
+            return;
+        }
         let Some(index) = self
             .workspaces
             .iter()
@@ -3602,30 +3139,70 @@ impl HubView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if running || row.file.is_none() {
+        if running || row.file.is_none() || self.confirming_delete {
             return;
         }
+        self.confirming_delete = true;
+        cx.notify();
         let answer = window.prompt(
-            gpui::PromptLevel::Warning,
+            gpui::PromptLevel::Critical,
             &t!(
                 "hub-delete-question",
                 title = sessions::one_line(&row.title, 60)
             ),
             Some(&t!("hub-delete-about")),
-            &[t!("hub-delete-confirm").as_str(), t!("hub-cancel").as_str()],
+            &crate::ui::prompt::confirm_actions(t!("hub-delete-confirm")),
             cx,
         );
         cx.spawn(async move |this, cx| {
-            if answer.await.ok() != Some(0) {
-                return;
-            }
-            this.update(cx, |this, cx| this.delete_session(row, cx))
-                .ok();
+            let confirmed = answer.await.ok() == Some(0);
+            this.update(cx, |this, cx| {
+                this.confirming_delete = false;
+                if confirmed {
+                    this.delete_session(row, cx);
+                }
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
     }
 
+    fn can_delete_session(&self, row: &SessionRow, cx: &App) -> bool {
+        let Some(file) = &row.file else {
+            return false;
+        };
+        if self.opening_session.as_ref() == Some(file) || self.renaming_sessions.contains(file) {
+            return false;
+        }
+        let Some(entry) = self
+            .workspaces
+            .iter()
+            .find(|entry| entry.path == row.workspace)
+        else {
+            return false;
+        };
+        let current = entry
+            .chats
+            .iter()
+            .map(|open| &open.view)
+            .find(|view| view.read(cx).session_file() == Some(file.as_path()));
+        if current != row.open_chat.as_ref() {
+            return false;
+        }
+        match current {
+            Some(view) => view.read(cx).can_reload_after_update(),
+            None => entry.sessions.iter().any(|summary| summary.path == *file),
+        }
+    }
+
     fn delete_session(&mut self, row: SessionRow, cx: &mut Context<Self>) {
+        // 等待用户确认期间，会话可能已重开、切换文件或开始执行。
+        if !self.can_delete_session(&row, cx) {
+            self.notice = Some((t!("hub-delete-changed"), Color::Warning));
+            cx.notify();
+            return;
+        }
         if let Some(file) = &row.file
             && file.exists()
             && let Some(holder) = sessions::foreign_lease_holder(file)
@@ -3670,307 +3247,11 @@ impl HubView {
         cx.notify();
     }
 
-    fn render_installation_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = cx.theme().colors.clone();
-        let footer = v_flex()
-            .flex_none()
-            .gap(px(6.))
-            .px(px(12.))
-            .py(px(8.))
-            .border_t_1()
-            .border_color(colors.border_variant);
-        // Which setup's pi this is, unless it is the default one. A line of
-        // its own: next to the version and the update buttons it gets cut.
-        let footer = footer.children(
-            self.viewed_setup(cx)
-                .map(|name| h_flex().child(setups_page::setup_tag(name, cx))),
-        );
-        match self.installation(cx) {
-            InstallationState::Checking => footer.child(
-                h_flex()
-                    .gap(px(6.))
-                    .child(Spinner::new().size(IconSize::XSmall))
-                    .child(LoadingLabel::new(t!("setup-checking-pi")).size(LabelSize::Small)),
-            ),
-            InstallationState::Ready(installation) => {
-                let untested = installation.is_untested();
-                let buttons = self.render_update_buttons(cx);
-                footer.child(
-                    h_flex()
-                        .gap(px(6.))
-                        .child(self.render_pi_version(installation, untested))
-                        .child(div().flex_1())
-                        .children(buttons),
-                )
-            }
-            InstallationState::Failed(error) => {
-                let (color, label) = match error {
-                    pi::CheckError::NotFound => (Color::Error, t!("setup-chip-not-installed")),
-                    pi::CheckError::VersionUnreadable { .. } => {
-                        (Color::Error, t!("setup-chip-did-not-start"))
-                    }
-                    pi::CheckError::Unsupported { installation }
-                        if installation.version < pi::MIN_PI =>
-                    {
-                        (
-                            Color::Warning,
-                            t!("setup-chip-update-needed", version = installation.version),
-                        )
-                    }
-                    pi::CheckError::Unsupported { installation } => (
-                        Color::Accent,
-                        t!("setup-chip-not-supported", version = installation.version),
-                    ),
-                };
-                footer.child(
-                    h_flex()
-                        .gap(px(6.))
-                        .child(Indicator::dot(color))
-                        .child(Label::new(label).size(LabelSize::Small).color(Color::Muted)),
-                )
-            }
-        }
-    }
-
-    /// Shown instead of the main area while pi cannot be used: what is wrong
-    /// and the exact next step, with commands ready to copy.
-    fn render_pi_setup(&self, error: &pi::CheckError, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors.clone();
-        let (icon, icon_color, title, text): (IconName, Color, String, String) = match error {
-            pi::CheckError::NotFound => (
-                IconName::Terminal,
-                Color::Muted,
-                t!("setup-install-title"),
-                t!("setup-install-about"),
-            ),
-            pi::CheckError::Unsupported { installation } if installation.version < pi::MIN_PI => (
-                IconName::Warning,
-                Color::Warning,
-                t!("setup-update-title"),
-                t!(
-                    "setup-update-about",
-                    version = installation.version,
-                    needed = pi::MIN_PI
-                ),
-            ),
-            pi::CheckError::Unsupported { installation } => (
-                IconName::Refresh,
-                Color::Accent,
-                t!(
-                    "setup-newer-title",
-                    major = installation.version.major,
-                    minor = installation.version.minor
-                ),
-                t!(
-                    "setup-newer-about",
-                    major = pi::MIN_PI.major,
-                    installed = installation.version.major
-                ),
-            ),
-            pi::CheckError::VersionUnreadable { .. } => (
-                IconName::Warning,
-                Color::Error,
-                t!("setup-failed-title"),
-                t!("setup-failed-about"),
-            ),
-        };
-
-        let command = |id: &'static str, label: String, command: String| {
-            let copy = command.clone();
-            v_flex()
-                .gap(px(6.))
-                .child(
-                    Label::new(label)
-                        .size(LabelSize::XSmall)
-                        .color(Color::Placeholder),
-                )
-                .child(
-                    h_flex()
-                        .gap(px(8.))
-                        .pl(px(12.))
-                        .pr(px(6.))
-                        .py(px(6.))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(colors.border_variant)
-                        .bg(colors.code_block_background)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .font_family(
-                                    crate::settings::Settings::get(cx)
-                                        .buffer_font_family
-                                        .clone(),
-                                )
-                                .text_size(px(12.5))
-                                .text_color(colors.text)
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(command),
-                        )
-                        .child(
-                            Button::new(id, t!("setup-copy"))
-                                .style(ButtonStyle::Filled)
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                        copy.clone(),
-                                    ))
-                                }),
-                        ),
-                )
-                .into_any_element()
-        };
-        let hint = |text: String| {
-            Label::new(text)
-                .size(LabelSize::Small)
-                .color(Color::Placeholder)
-                .into_any_element()
-        };
-        let check_again = Button::new("setup-check-again", t!("setup-check-again"))
-            .icon(IconName::Refresh)
-            .style(ButtonStyle::Tinted(TintColor::Accent))
-            .on_click(cx.listener(|this, _, _, cx| this.check_installation(cx)));
-        let auto_check = h_flex()
-            .gap(px(6.))
-            .child(
-                Icon::new(IconName::Refresh)
-                    .size(IconSize::XSmall)
-                    .color(Color::Placeholder),
-            )
-            .child(hint(t!("setup-checks-on-return")));
-
-        let mut body: Vec<AnyElement> = Vec::new();
-        let mut actions = h_flex().gap(px(12.)).mt(px(8.));
-        let details: Option<String>;
-        match error {
-            pi::CheckError::NotFound => {
-                body.push(command(
-                    "copy-installer",
-                    t!("setup-installer"),
-                    "curl -fsSL https://pi.dev/install.sh | sh".to_string(),
-                ));
-                body.push(command(
-                    "copy-npm",
-                    t!("setup-npm"),
-                    "npm install -g --ignore-scripts @earendil-works/pi-coding-agent".to_string(),
-                ));
-                actions = actions.child(check_again).child(
-                    Button::new("setup-docs", t!("setup-pi-documentation"))
-                        .on_click(|_, _, cx| cx.open_url("https://pi.dev")),
-                );
-                details = Some(t!("setup-unusual-place").to_string());
-            }
-            pi::CheckError::Unsupported { installation } if installation.version < pi::MIN_PI => {
-                body.push(command(
-                    "copy-update",
-                    t!("setup-run-in-a-terminal"),
-                    "pi update".to_string(),
-                ));
-                body.push(hint(t!("setup-update-with-npm")));
-                actions = actions.child(check_again);
-                details = Some(t!(
-                    "setup-found",
-                    program = installation.executable.display()
-                ));
-            }
-            pi::CheckError::Unsupported { installation } => {
-                actions = actions
-                    .child(
-                        Button::new("setup-app-update", t!("setup-check-for-updates"))
-                            .icon(IconName::Refresh)
-                            .style(ButtonStyle::Tinted(TintColor::Accent))
-                            .on_click(|_, _, cx| {
-                                AutoUpdater::global(cx)
-                                    .update(cx, |updater, cx| updater.check(true, cx))
-                            }),
-                    )
-                    .child(
-                        Button::new("setup-check-pi", t!("setup-check-pi-again"))
-                            .on_click(cx.listener(|this, _, _, cx| this.check_installation(cx))),
-                    );
-                details = Some(t!(
-                    "setup-found-version",
-                    version = installation.version,
-                    program = installation.executable.display()
-                ));
-            }
-            pi::CheckError::VersionUnreadable {
-                executable,
-                details: error,
-            } => {
-                body.push(command("copy-error", t!("setup-error"), error.clone()));
-                body.push(hint(t!("setup-needs-node")));
-                actions = actions.child(check_again);
-                details = Some(t!("setup-found", program = executable.display()));
-            }
-        }
-        // A setup's pi is set in Settings, not installed anew.
-        if self.viewed_setup(cx).is_some() {
-            actions = actions.child(
-                Button::new("setup-manage-setups", t!("setups-manage"))
-                    .icon(IconName::Settings)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_settings(&OpenSettings, window, cx)
-                    })),
-            );
-        }
-        let shows_auto_check = !matches!(
-            error,
-            pi::CheckError::Unsupported { installation } if installation.version >= pi::MIN_PI
-        );
-
-        div()
-            .flex_1()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                v_flex()
-                    .w(px(520.))
-                    .gap(px(14.))
-                    .child(
-                        div()
-                            .size(px(44.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(12.))
-                            .border_1()
-                            .border_color(colors.border_variant)
-                            .bg(colors.elevated_surface_background)
-                            .child(Icon::new(icon).size(IconSize::Medium).color(icon_color)),
-                    )
-                    .child(
-                        v_flex()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_size(px(20.))
-                                    .line_height(px(28.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(title),
-                            )
-                            .child(Label::new(text).color(Color::Muted)),
-                    )
-                    .children(body)
-                    .child(actions)
-                    .when(shows_auto_check, |this| this.child(auto_check))
-                    .when_some(details, |this, details| {
-                        this.child(
-                            div()
-                                .pt(px(12.))
-                                .border_t_1()
-                                .border_color(colors.border_variant)
-                                .child(hint(details)),
-                        )
-                    }),
-            )
-            .into_any_element()
-    }
-
     fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_at(self.settings_section, window, cx);
+    }
+
+    fn open_settings_at(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
         let settings = Settings::get(cx).clone();
         let text_field =
             |value: SharedString, placeholder: &'static str, cx: &mut Context<Self>| {
@@ -3981,36 +3262,29 @@ impl HubView {
                 })
             };
         self.search_open = false;
-        self.settings_active = true;
+        self.dismiss_menus(cx);
         if self.settings_page.is_none() {
-            let dim_text = crate::wallpaper::WallpaperStore::try_global(cx)
-                .map(|s| s.read(cx).current_dim().to_string())
-                .unwrap_or_else(|| crate::wallpaper::DEFAULT_DIM.to_string());
-            let mut expanded_sections = HashSet::new();
-            expanded_sections.insert("wallpaper");
-            let pi = pi_settings_page::PiSettingsState::new(cx);
+            if let Some(chat) = &self.active_chat {
+                // 延迟绘制的模型与用量浮层会盖住设置弹窗。
+                chat.update(cx, |chat, cx| chat.close_popovers(cx));
+            }
+            let pi = pi_settings_page::PiSettingsState::new(self.current_pi_scope(cx), cx);
             self.settings_page = Some(SettingsPage {
+                more_categories: false,
+                wallpaper_detail: None,
+                engine_advanced: false,
+                pi_details: false,
                 ui_font: text_field(settings.ui_font_family.clone(), ".SystemUIFont", cx),
                 code_font: text_field(settings.buffer_font_family.clone(), "JetBrains Mono NL", cx),
                 plugin_fields: Default::default(),
                 setup_fields: Default::default(),
-                expanded_sections,
-                wallpaper_dim_input: text_field(dim_text.into(), "58", cx),
-                wallpaper_dim_slider: std::rc::Rc::new(std::cell::Cell::new(
-                    gpui::Bounds::default(),
-                )),
-                wallpaper_dim_dragging: false,
+                wallpaper_controls: wallpaper_controls::WallpaperControls::new(cx),
                 pi,
+                focus_handle: cx.focus_handle(),
                 scroll: ScrollHandle::new(),
             });
-            self.ensure_plugin_fields(cx);
-            self.ensure_setup_fields(cx);
-        } else if let Some(page) = &mut self.settings_page {
-            page.pi.reload_from_disk(cx);
         }
-        self.ensure_providers(cx);
-        window.focus(&self.focus_handle);
-        cx.notify();
+        self.select_settings_section(section, window, cx);
     }
 
     /// A text field for every text or number plugin setting on the page.
@@ -4089,15 +3363,11 @@ impl HubView {
         }
     }
 
-    /// Closes the Settings tab; the session behind it is on screen again.
     fn close_settings(&mut self, cx: &mut Context<Self>) {
         if self.settings_page.take().is_some() {
-            let was_on_screen = std::mem::take(&mut self.settings_active);
-            // Closed from its tab while a session is on screen: typing there
-            // goes on undisturbed.
-            if was_on_screen && !self.search_open {
-                self.focus_active_chat = true;
-            }
+            crate::wallpaper::WallpaperStore::global(cx)
+                .update(cx, |store, cx| store.set_gallery_open(false, cx));
+            self.focus_active_chat = !self.search_open;
             cx.notify();
         }
     }
@@ -4120,731 +3390,6 @@ impl HubView {
         if !text.is_empty() && text != current {
             settings::set(cx, key, json!(text));
         }
-    }
-
-    /// Zed-style settings: each row explains a setting and changes it in
-    /// place; the JSON file stays the source of truth and is one click away.
-    fn render_settings_page(&self, page: &SettingsPage, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors.clone();
-        let current = Settings::get(cx).clone();
-        let file = cx.global::<settings::SettingsFile>();
-        let path = file.path.clone();
-        let error = file.error.clone();
-
-        let row = |title: SharedString, description: SharedString, control: AnyElement| {
-            h_flex()
-                .gap(px(20.))
-                .py(px(8.))
-                .px(px(6.))
-                .rounded(px(8.))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        // A wide control (many themes) must not squeeze the
-                        // text into a column of single letters.
-                        .min_w(px(160.))
-                        .gap(px(2.))
-                        .child(Label::new(title))
-                        .child(
-                            Label::new(description)
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                        ),
-                )
-                .child(div().min_w(px(0.)).child(control))
-                .into_any_element()
-        };
-        let group = |title: SharedString| {
-            div().pt(px(12.)).pb(px(2.)).px(px(6.)).child(
-                Label::new(title)
-                    .size(LabelSize::Small)
-                    .color(Color::Placeholder)
-                    .weight(FontWeight::MEDIUM),
-            )
-        };
-
-        // A segmented control, as in Zed's settings.
-        let segmented =
-            |key: &'static str, options: Vec<(Value, String, bool)>, cx: &mut Context<Self>| {
-                h_flex()
-                    .when(options.len() > 3, |this| this.flex_wrap().max_w(px(320.)))
-                    .p(px(2.))
-                    .gap(px(2.))
-                    .rounded(px(7.))
-                    .border_1()
-                    .border_color(colors.border_variant)
-                    .bg(colors.element_background)
-                    .children(options.into_iter().map(|(value, label, selected)| {
-                        div()
-                            .id(ElementId::Name(format!("{key}-{label}").into()))
-                            .h(px(24.))
-                            .px(px(10.))
-                            .flex()
-                            .items_center()
-                            .rounded(px(5.))
-                            .border_1()
-                            .cursor_pointer()
-                            .when(selected, |this| {
-                                this.bg(colors.elevated_surface_background)
-                                    .border_color(colors.border)
-                            })
-                            .when(!selected, |this| {
-                                this.border_color(gpui::transparent_black())
-                                    .hover(|style| style.bg(colors.ghost_element_hover))
-                            })
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                settings::set(cx, key, value.clone());
-                            }))
-                            .child(Label::new(label).size(LabelSize::Small).color(if selected {
-                                Color::Default
-                            } else {
-                                Color::Muted
-                            }))
-                    }))
-                    .into_any_element()
-            };
-        let user_themes = cx.global::<settings::UserThemes>();
-        let (selected_builtin, selected_custom) =
-            match ThemeChoice::from_setting(&current.theme, &user_themes.themes) {
-                ThemeChoice::Builtin(theme) => (Some(theme), None),
-                ThemeChoice::Custom(theme) => (None, Some(theme.name.clone())),
-                ThemeChoice::Missing => (None, None),
-            };
-        let themes_directory = user_themes.directory.clone();
-        let theme_names: Vec<SharedString> = user_themes
-            .themes
-            .iter()
-            .map(|theme| theme.name.clone())
-            .collect();
-        let theme_problems: Vec<String> = user_themes
-            .theme_error
-            .iter()
-            .cloned()
-            .chain(
-                user_themes
-                    .errors
-                    .iter()
-                    .map(|error| t!("settings-theme-not-loaded", error = error)),
-            )
-            .collect();
-        let builtin = selected_builtin.unwrap_or_default();
-        let palette_control = segmented(
-            "theme",
-            {
-                // Ayu, the default, comes first; the rest keep their order.
-                let mut presets: Vec<_> = pi_gui_theme::presets().collect();
-                presets.sort_by_key(|(preset, _)| *preset != "ayu");
-                presets
-                    .into_iter()
-                    .map(|(preset, name)| {
-                        let choice = BuiltinTheme { preset, ..builtin };
-                        let selected = selected_builtin == Some(choice);
-                        (json!(choice.setting()), name.to_string(), selected)
-                    })
-                    .collect()
-            },
-            cx,
-        );
-        let mode_control = segmented(
-            "theme",
-            ThemeMode::OPTIONS
-                .into_iter()
-                .map(|mode| {
-                    let choice = BuiltinTheme { mode, ..builtin };
-                    let selected = selected_builtin == Some(choice);
-                    (json!(choice.setting()), mode.label(), selected)
-                })
-                .collect(),
-            cx,
-        );
-        // A width typed into the file that is none of these selects nothing.
-        let width_control = segmented(
-            "content_max_width",
-            vec![
-                (
-                    json!(settings::DEFAULT_CONTENT_WIDTH),
-                    t!("settings-width-standard"),
-                    current.content_max_width == Some(settings::DEFAULT_CONTENT_WIDTH),
-                ),
-                (
-                    json!(WIDE_CONTENT_WIDTH),
-                    t!("settings-width-wide"),
-                    current.content_max_width == Some(WIDE_CONTENT_WIDTH),
-                ),
-                (
-                    json!(settings::CONTENT_WIDTH_FULL),
-                    t!("settings-width-full"),
-                    current.content_max_width.is_none(),
-                ),
-            ],
-            cx,
-        );
-
-        let custom_chips = (!theme_names.is_empty()).then(|| {
-            h_flex()
-                .flex_wrap()
-                .min_w(px(0.))
-                .max_w(px(320.))
-                .p(px(2.))
-                .gap(px(2.))
-                .rounded(px(7.))
-                .border_1()
-                .border_color(colors.border_variant)
-                .bg(colors.element_background)
-                .children(theme_names.into_iter().map(|name| {
-                    let selected = selected_custom.as_ref() == Some(&name);
-                    div()
-                        .id(ElementId::Name(format!("user-theme-{name}").into()))
-                        .h(px(24.))
-                        .px(px(10.))
-                        .flex()
-                        .items_center()
-                        .rounded(px(5.))
-                        .border_1()
-                        .cursor_pointer()
-                        .when(selected, |this| {
-                            this.bg(colors.elevated_surface_background)
-                                .border_color(colors.border)
-                        })
-                        .when(!selected, |this| {
-                            this.border_color(gpui::transparent_black())
-                                .hover(|style| style.bg(colors.ghost_element_hover))
-                        })
-                        .on_click({
-                            let name = name.clone();
-                            cx.listener(move |_, _, _, cx| {
-                                settings::set(cx, "theme", json!(name.to_string()));
-                            })
-                        })
-                        .child(Label::new(name).size(LabelSize::Small).color(if selected {
-                            Color::Default
-                        } else {
-                            Color::Muted
-                        }))
-                }))
-        });
-        let custom_control = h_flex()
-            .flex_wrap()
-            .justify_end()
-            .gap(px(6.))
-            .children(custom_chips)
-            .child(
-                Button::new("new-theme", t!("settings-new-theme"))
-                    .icon(IconName::Plus)
-                    .on_click(
-                        cx.listener(|this, _, _, cx| match settings::create_theme_file() {
-                            Ok((path, name)) => {
-                                settings::set(cx, "theme", json!(name));
-                                open_in_editor(&path);
-                            }
-                            Err(error) => {
-                                this.notice = Some((
-                                    t!("settings-could-not-create-a-theme", error = error),
-                                    Color::Warning,
-                                ));
-                                cx.notify();
-                            }
-                        }),
-                    ),
-            )
-            .child(
-                IconButton::new("open-themes-folder", IconName::FolderOpen)
-                    .tooltip(Tooltip::text(t!("settings-open-the-themes-folder")))
-                    .on_click(move |_, _, _| {
-                        std::fs::create_dir_all(&themes_directory).ok();
-                        platform::reveal_in_file_manager(&themes_directory);
-                    }),
-            )
-            .into_any_element();
-        // The language of the interface: what the system has, or one of the
-        // catalogs.
-        let languages = cx.global::<crate::i18n::UserLanguages>();
-        let language_setting = current.language.clone();
-        let follows_system = language_setting.eq_ignore_ascii_case(crate::i18n::SYSTEM);
-        let language_options: Vec<(Value, String, bool)> = std::iter::once((
-            json!(crate::i18n::SYSTEM),
-            t!("settings-language-system"),
-            follows_system,
-        ))
-        .chain(languages.available.iter().map(|language| {
-            (
-                json!(language.code),
-                language.name.clone(),
-                !follows_system && language.code.eq_ignore_ascii_case(&language_setting),
-            )
-        }))
-        .collect();
-        let language_problems = languages.problems.clone();
-        let languages_directory = languages.directory.clone().unwrap_or_default();
-        let languages_label = sessions::display_path(&languages_directory);
-        let language_control = segmented("language", language_options, cx);
-        let own_languages_control = h_flex()
-            .gap(px(6.))
-            .child(
-                Button::new("new-language", t!("settings-new-language"))
-                    .icon(IconName::Plus)
-                    .on_click(cx.listener({
-                        let directory = languages_directory.clone();
-                        move |this, _, _, cx| match crate::i18n::create_language_file(&directory) {
-                            Ok((path, code)) => {
-                                settings::set(cx, "language", json!(code));
-                                open_in_editor(&path);
-                            }
-                            Err(error) => {
-                                this.notice = Some((
-                                    t!("settings-could-not-create-a-language", error = error),
-                                    Color::Warning,
-                                ));
-                                cx.notify();
-                            }
-                        }
-                    })),
-            )
-            .child(
-                IconButton::new("open-languages-folder", IconName::FolderOpen)
-                    .tooltip(Tooltip::text(t!("settings-open-the-languages-folder")))
-                    .on_click(move |_, _, _| {
-                        std::fs::create_dir_all(&languages_directory).ok();
-                        platform::reveal_in_file_manager(&languages_directory);
-                    }),
-            )
-            .into_any_element();
-        let language_banner = (!language_problems.is_empty()).then(|| {
-            v_flex()
-                .mt(px(8.))
-                .gap(px(4.))
-                .px(px(12.))
-                .py(px(8.))
-                .rounded(px(6.))
-                .bg(colors.warning_background)
-                .children(language_problems.into_iter().map(|problem| {
-                    h_flex()
-                        .gap(px(8.))
-                        .child(
-                            Icon::new(IconName::Warning)
-                                .size(IconSize::XSmall)
-                                .color(Color::Warning),
-                        )
-                        .child(Label::new(problem).size(LabelSize::Small))
-                }))
-        });
-
-        let themes_label = sessions::display_path(&settings::themes_directory());
-        let theme_banner = (!theme_problems.is_empty()).then(|| {
-            v_flex()
-                .mt(px(8.))
-                .gap(px(4.))
-                .px(px(12.))
-                .py(px(8.))
-                .rounded(px(6.))
-                .bg(colors.warning_background)
-                .children(theme_problems.into_iter().map(|problem| {
-                    h_flex()
-                        .gap(px(8.))
-                        .child(
-                            Icon::new(IconName::Warning)
-                                .size(IconSize::XSmall)
-                                .color(Color::Warning),
-                        )
-                        .child(Label::new(problem).size(LabelSize::Small))
-                }))
-        });
-
-        let stepper = |key: &'static str, value: f32, cx: &mut Context<Self>| {
-            let step = |delta: f32| {
-                move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
-                    let next = (value + delta).clamp(8., 32.);
-                    settings::set(cx, key, json!(next as u64));
-                }
-            };
-            let _ = cx;
-            h_flex()
-                .gap(px(4.))
-                .child(
-                    IconButton::new(
-                        ElementId::Name(format!("{key}-down").into()),
-                        IconName::Dash,
-                    )
-                    .tooltip(Tooltip::text(t!("settings-smaller")))
-                    .on_click(step(-1.)),
-                )
-                .child(
-                    div()
-                        .w(px(44.))
-                        .flex()
-                        .justify_center()
-                        .child(Label::new(format!("{} px", value as u64))),
-                )
-                .child(
-                    IconButton::new(ElementId::Name(format!("{key}-up").into()), IconName::Plus)
-                        .tooltip(Tooltip::text(t!("settings-larger")))
-                        .on_click(step(1.)),
-                )
-                .into_any_element()
-        };
-
-        let field = |key: &'static str, input: &Entity<TextInput>, cx: &mut Context<Self>| {
-            div()
-                .w(px(220.))
-                .rounded(px(6.))
-                .border_1()
-                .border_color(colors.border)
-                .bg(colors.editor_background)
-                .key_context(SETTINGS_FIELD_CONTEXT)
-                .on_action(cx.listener(move |this, _: &crate::chat::Submit, _, cx| {
-                    this.commit_font_field(key, cx)
-                }))
-                .on_mouse_down_out(
-                    cx.listener(move |this, _, _, cx| this.commit_font_field(key, cx)),
-                )
-                .child(input.clone())
-                .into_any_element()
-        };
-
-        // Each plugin with settings gets its own group after the app's own.
-        let mut plugin_rows: Vec<AnyElement> = Vec::new();
-        for (name, settings) in self.plugins.read(cx).settings_sections() {
-            plugin_rows.push(group(name).into_any_element());
-            for setting in settings {
-                let control = self.render_plugin_setting(page, &setting, &current, cx);
-                plugin_rows.push(row(
-                    setting.title.clone(),
-                    setting.description.clone().unwrap_or_default(),
-                    control,
-                ));
-            }
-        }
-
-        let path_label = sessions::display_path(&path);
-        let header = h_flex()
-            .gap(px(12.))
-            .when(colors.is_wallpaper_mode(), |this| {
-                this.px(px(16.))
-                    .py(px(14.))
-                    .rounded(px(12.))
-                    .bg(colors.section_surface())
-            })
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .text_size(px(20.))
-                            .line_height(px(28.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(t!("settings-title")),
-                    )
-                    .child(
-                        Label::new(t!("settings-about", file = path_label))
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    ),
-            )
-            .child(
-                Button::new("open-settings-file", t!("settings-open-settings-json"))
-                    .icon(IconName::File)
-                    .style(ButtonStyle::Filled)
-                    .on_click({
-                        let path = path.clone();
-                        move |_, _, _| open_in_editor(&path)
-                    }),
-            );
-
-        let error_banner = error.map(|error| {
-            h_flex()
-                .mt(px(16.))
-                .gap(px(8.))
-                .px(px(12.))
-                .py(px(8.))
-                .rounded(px(6.))
-                .bg(colors.error_background)
-                .child(
-                    Icon::new(IconName::Warning)
-                        .size(IconSize::XSmall)
-                        .color(Color::Error),
-                )
-                .child(
-                    Label::new(t!("settings-file-unreadable", error = error))
-                        .size(LabelSize::Small),
-                )
-        });
-
-        // Collapsible frameless section card with soft translucent backdrop.
-        let section_bg = colors.section_surface();
-        let section_card = |id: &'static str,
-                            title: String,
-                            summary: String,
-                            body: Vec<AnyElement>,
-                            cx: &mut Context<Self>| {
-            let expanded = page.expanded_sections.contains(id);
-            v_flex()
-                .w_full()
-                .rounded(px(12.))
-                .bg(section_bg)
-                .child(
-                    h_flex()
-                        .id(ElementId::Name(format!("settings-section-{id}").into()))
-                        .w_full()
-                        .px(px(16.))
-                        .py(px(13.))
-                        .gap(px(12.))
-                        .justify_between()
-                        .rounded(px(12.))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(colors.ghost_element_hover))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let mut trigger_registry = false;
-                            if let Some(p) = &mut this.settings_page {
-                                if !p.expanded_sections.remove(id) {
-                                    p.expanded_sections.insert(id);
-                                    if id == "pi-plugins" && !p.pi.registry_loaded_once {
-                                        trigger_registry = true;
-                                    }
-                                }
-                            }
-                            if trigger_registry {
-                                this.search_pi_registry(Some(String::new()), cx);
-                            } else {
-                                cx.notify();
-                            }
-                        }))
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(title),
-                        )
-                        .child(
-                            h_flex()
-                                .gap(px(8.))
-                                .when(!summary.is_empty(), |row| {
-                                    row.child(
-                                        Label::new(summary)
-                                            .size(LabelSize::XSmall)
-                                            .color(Color::Muted),
-                                    )
-                                })
-                                .child(
-                                    Icon::new(if expanded {
-                                        IconName::ChevronDown
-                                    } else {
-                                        IconName::ChevronRight
-                                    })
-                                    .size(IconSize::Small)
-                                    .color(Color::Muted),
-                                ),
-                        ),
-                )
-                .when(expanded, |card| {
-                    card.child(
-                        v_flex()
-                            .w_full()
-                            .px(px(14.))
-                            .pb(px(14.))
-                            .gap(px(6.))
-                            .children(body),
-                    )
-                })
-        };
-
-        // Live concise summaries for collapsed cards.
-        let wp_summary = crate::wallpaper::WallpaperStore::try_global(cx)
-            .map(|store| {
-                let wp = store.read(cx);
-                let mode_str = match wp.mode() {
-                    crate::wallpaper::DisplayMode::Normal => t!("wallpaper-mode-normal"),
-                    crate::wallpaper::DisplayMode::Wallpaper => t!("wallpaper-mode-wallpaper"),
-                    crate::wallpaper::DisplayMode::SolidBlack => t!("wallpaper-mode-black"),
-                };
-                format!("{} · {}%", mode_str, wp.current_dim())
-            })
-            .unwrap_or_default();
-
-        let pi_scope_label = match page.pi.scope {
-            crate::pi_config::PiScope::IqpiAgent => t!("pi-scope-iqpi"),
-            crate::pi_config::PiScope::TerminalGlobal => t!("pi-scope-terminal"),
-        };
-        let pi_thinking = crate::pi_config::get_nested(&page.pi.json, &["defaultThinkingLevel"])
-            .and_then(Value::as_str)
-            .unwrap_or("medium");
-        let pi_engine_summary = format!("{pi_scope_label} · {pi_thinking}");
-        let pi_pkg_count = crate::pi_config::installed_packages(&page.pi.json).len();
-        let pi_plugins_summary = format!(
-            "{pi_scope_label} · {}",
-            t!("pi-pkg-installed-count", count = pi_pkg_count)
-        );
-
-        let wallpaper_body = if page.expanded_sections.contains("wallpaper") {
-            self.render_wallpaper_section(page, cx)
-        } else {
-            Vec::new()
-        };
-        let pi_engine_body = if page.expanded_sections.contains("pi-engine") {
-            self.render_pi_engine_section(page, cx)
-        } else {
-            Vec::new()
-        };
-        let pi_plugins_body = if page.expanded_sections.contains("pi-plugins") {
-            self.render_pi_plugins_section(page, cx)
-        } else {
-            Vec::new()
-        };
-        let mut models_body: Vec<AnyElement> = Vec::new();
-        if page.expanded_sections.contains("models") {
-            models_body.push(group(t!("setups-title").into()).into_any_element());
-            models_body.extend(self.render_setups(cx));
-            models_body.push(group(t!("settings-model-providers").into()).into_any_element());
-            models_body.extend(self.render_providers_setup(cx));
-            models_body.extend(self.render_providers(cx));
-        }
-        let mut appearance_body: Vec<AnyElement> = Vec::new();
-        if page.expanded_sections.contains("appearance") {
-            appearance_body.push(row(
-                t!("settings-theme-palette").into(),
-                t!("settings-theme-palette-about").into(),
-                palette_control,
-            ));
-            appearance_body.push(row(
-                t!("settings-theme-mode").into(),
-                t!("settings-theme-mode-about").into(),
-                mode_control,
-            ));
-            appearance_body.push(row(
-                t!("settings-your-themes").into(),
-                t!("settings-your-themes-about", folder = themes_label).into(),
-                custom_control,
-            ));
-            if let Some(banner) = theme_banner {
-                appearance_body.push(banner.into_any_element());
-            }
-            appearance_body.push(row(
-                t!("settings-chat-width").into(),
-                match current.content_max_width {
-                    Some(width) => t!("settings-chat-width-about", width = width),
-                    None => t!("settings-chat-width-full-about"),
-                }
-                .into(),
-                width_control,
-            ));
-            appearance_body.push(group(t!("settings-fonts").into()).into_any_element());
-            appearance_body.push(row(
-                t!("settings-interface-font").into(),
-                t!("settings-interface-font-about").into(),
-                field("ui_font_family", &page.ui_font, cx),
-            ));
-            appearance_body.push(row(
-                t!("settings-message-size").into(),
-                t!("settings-message-size-about").into(),
-                stepper("agent_font_size", current.agent_font_size, cx),
-            ));
-            appearance_body.push(row(
-                t!("settings-code-font").into(),
-                t!("settings-code-font-about").into(),
-                field("buffer_font_family", &page.code_font, cx),
-            ));
-            appearance_body.push(row(
-                t!("settings-code-size").into(),
-                t!("settings-code-size-about").into(),
-                stepper("buffer_font_size", current.buffer_font_size, cx),
-            ));
-        }
-        let mut language_body: Vec<AnyElement> = Vec::new();
-        if page.expanded_sections.contains("language") {
-            language_body.push(row(
-                t!("settings-language").into(),
-                t!("settings-language-about").into(),
-                language_control,
-            ));
-            language_body.push(row(
-                t!("settings-your-languages").into(),
-                t!("settings-your-languages-about", folder = languages_label).into(),
-                own_languages_control,
-            ));
-            if let Some(banner) = language_banner {
-                language_body.push(banner.into_any_element());
-            }
-            language_body.extend(plugin_rows);
-        }
-
-        // The column itself scrolls: it has the page height, so its rows are
-        // laid out at full size and the scroll range covers all of them. A
-        // full-width parent that scrolls would measure the column ahead of
-        // layout and come out short of the last rows.
-        let scroll = page.scroll.clone();
-        div()
-            .flex_1()
-            .min_h(px(0.))
-            .flex()
-            .justify_center()
-            // Scrolling over the empty sides moves the column too.
-            .on_scroll_wheel(move |event, window, _| {
-                if scroll.bounds().contains(&event.position) {
-                    return;
-                }
-                let delta = event.delta.pixel_delta(window.line_height()).y;
-                let mut offset = scroll.offset();
-                offset.y = (offset.y + delta).clamp(-scroll.max_offset().height, px(0.));
-                scroll.set_offset(offset);
-                window.refresh();
-            })
-            .child(
-                v_flex()
-                    .id("settings-page")
-                    .track_scroll(&page.scroll)
-                    .overflow_y_scroll()
-                    .w_full()
-                    .max_w(px(760.))
-                    .px(px(28.))
-                    .py(px(24.))
-                    .gap(px(12.))
-                    .child(header)
-                    .children(error_banner)
-                    .child(section_card(
-                        "wallpaper",
-                        t!("settings-sec-wallpaper"),
-                        wp_summary,
-                        wallpaper_body,
-                        cx,
-                    ))
-                    .child(section_card(
-                        "pi-engine",
-                        t!("settings-sec-pi-engine"),
-                        pi_engine_summary,
-                        pi_engine_body,
-                        cx,
-                    ))
-                    .child(section_card(
-                        "pi-plugins",
-                        t!("settings-sec-pi-plugins"),
-                        pi_plugins_summary,
-                        pi_plugins_body,
-                        cx,
-                    ))
-                    .child(section_card(
-                        "models",
-                        t!("settings-sec-models"),
-                        String::new(),
-                        models_body,
-                        cx,
-                    ))
-                    .child(section_card(
-                        "appearance",
-                        t!("settings-sec-appearance"),
-                        current.theme.to_string(),
-                        appearance_body,
-                        cx,
-                    ))
-                    .child(section_card(
-                        "language",
-                        t!("settings-sec-language"),
-                        String::new(),
-                        language_body,
-                        cx,
-                    )),
-            )
-            .into_any_element()
     }
 
     /// The control of one plugin setting: a switch, choices, or a field.
@@ -4960,810 +3505,6 @@ impl HubView {
             }
         }
     }
-
-    /// Looks for updates of a setup's pi and packages in the background.
-    fn check_pi_updates(&mut self, key: &SetupKey, cx: &mut Context<Self>) {
-        let InstallationState::Ready(installation) = self.installation_of(key) else {
-            return;
-        };
-        let installation = installation.clone();
-        let check = cx.background_spawn(async move { pi_updates::check(&installation) });
-        let task = cx.spawn({
-            let key = key.clone();
-            async move |this, cx| {
-                let updates = check.await;
-                this.update(cx, |this, cx| {
-                    if let Some(setup) = this.setups.get_mut(&key) {
-                        setup.updates = updates;
-                    }
-                    cx.notify();
-                })
-                .ok();
-            }
-        });
-        if let Some(setup) = self.setups.get_mut(key) {
-            setup._updates_task = task;
-        }
-    }
-
-    fn toggle_update_popover(&mut self, popover: UpdatePopover, cx: &mut Context<Self>) {
-        if self.update_popover == Some(popover) {
-            self.update_popover = None;
-        } else if self
-            .update_popover_closed_at
-            .is_none_or(|closed| closed.elapsed() > std::time::Duration::from_millis(250))
-        {
-            self.update_popover = Some(popover);
-        }
-        cx.notify();
-    }
-
-    fn close_update_popover(&mut self, cx: &mut Context<Self>) {
-        if self.update_popover.take().is_some() {
-            self.update_popover_closed_at = Some(std::time::Instant::now());
-            cx.notify();
-        }
-    }
-
-    /// Runs `pi update <args>` for the setup in view and reports back. The
-    /// idle open sessions of its projects restart on the update; those where
-    /// pi is working keep what they started with until they are reloaded.
-    fn run_pi_update(&mut self, label: String, args: Vec<String>, cx: &mut Context<Self>) {
-        let key = self.viewed_setup(cx);
-        let InstallationState::Ready(installation) = self.installation_of(&key) else {
-            return;
-        };
-        let installation = installation.clone();
-        if self.pi_updating.is_some() {
-            return;
-        }
-        self.update_popover = None;
-        self.pi_updating = Some(label.clone());
-        let updates_pi = args.is_empty();
-        let target = args.clone();
-        let job = cx.background_spawn(async move {
-            let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            pi_updates::run(&installation, &args)
-        });
-        cx.spawn(async move |this, cx| {
-            let result = job.await;
-            this.update(cx, |this, cx| {
-                this.pi_updating = None;
-                // Only the sessions of this setup run the pi that was updated.
-                // Idle ones restart on it; where pi is working it is left be.
-                let (mut idle, mut busy) = (Vec::new(), false);
-                for entry in &this.workspaces {
-                    if entry.chats.is_empty() || this.setup_key(&entry.path, cx) != key {
-                        continue;
-                    }
-                    if entry.has_running_chat(cx) {
-                        busy = true;
-                    } else {
-                        idle.push(entry.path.clone());
-                    }
-                }
-                if result.is_err() {
-                    idle.clear();
-                }
-                if let Some(updates) = this
-                    .setups
-                    .get_mut(&key)
-                    .map(|setup| &mut setup.updates)
-                    .filter(|_| result.is_ok())
-                {
-                    // Drop what was just updated right away; the re-check
-                    // below takes a few seconds (npm, `pi list`).
-                    match target.as_slice() {
-                        [] => updates.pi = None,
-                        [flag] if flag == "--extensions" => updates.packages.clear(),
-                        sources => updates
-                            .packages
-                            .retain(|package| !sources.contains(&package.source)),
-                    }
-                }
-                this.notice = Some(match result {
-                    Ok(_) if busy => (t!("piup-done-reload", label = label), Color::Default),
-                    Ok(_) if !idle.is_empty() => {
-                        (t!("piup-done-reloaded", label = label), Color::Default)
-                    }
-                    Ok(_) => (t!("piup-done", label = label), Color::Default),
-                    Err(error) => (
-                        t!("piup-failed", label = label, error = error),
-                        Color::Warning,
-                    ),
-                });
-                if !idle.is_empty() {
-                    // Checks this pi again and then looks for updates.
-                    this.restart_projects(idle, false, cx);
-                } else if updates_pi {
-                    // The version gate runs again and then looks for updates.
-                    this.check_setup(key, cx);
-                } else {
-                    this.check_pi_updates(&key, cx);
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn render_pi_version(&self, installation: &Installation, untested: bool) -> AnyElement {
-        h_flex()
-            .id("pi-version")
-            .gap(px(6.))
-            .child(Indicator::dot(if untested {
-                Color::Warning
-            } else {
-                Color::Success
-            }))
-            .child(
-                Label::new(if untested {
-                    t!("piup-not-tested-chip", version = installation.version)
-                } else {
-                    format!("pi {}", installation.version)
-                })
-                .size(LabelSize::Small)
-                .color(Color::Muted),
-            )
-            .when(untested, |this| {
-                this.tooltip(Tooltip::text(t!(
-                    "piup-not-tested-tooltip",
-                    major = pi::TESTED_PI.major,
-                    minor = pi::TESTED_PI.minor
-                )))
-            })
-            .into_any_element()
-    }
-
-    /// Buttons next to the pi version: a pi update and package updates.
-    fn render_update_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut buttons = Vec::new();
-        if let Some(label) = &self.pi_updating {
-            buttons.push(
-                h_flex()
-                    .gap(px(4.))
-                    .child(Spinner::new().size(IconSize::XSmall))
-                    .child(LoadingLabel::new(label.clone()).size(LabelSize::XSmall))
-                    .into_any_element(),
-            );
-            return buttons;
-        }
-        let colors = cx.theme().colors.clone();
-        let chip = |id: &'static str,
-                    text: String,
-                    accent: bool,
-                    popover: UpdatePopover,
-                    cx: &mut Context<Self>| {
-            let open = self.update_popover == Some(popover);
-            h_flex()
-                .id(id)
-                .h(px(20.))
-                .px(px(6.))
-                .gap(px(3.))
-                .rounded(px(5.))
-                .border_1()
-                .border_color(if accent {
-                    colors.text_accent.opacity(0.35)
-                } else {
-                    colors.border_variant
-                })
-                .when(open, |this| this.bg(colors.ghost_element_selected))
-                .hover(|style| style.bg(colors.ghost_element_hover))
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                .on_click(
-                    cx.listener(move |this, _, _, cx| this.toggle_update_popover(popover, cx)),
-                )
-                .child(
-                    Icon::new(IconName::ArrowUp)
-                        .size(IconSize::XSmall)
-                        .color(if accent { Color::Accent } else { Color::Muted }),
-                )
-                .child(Label::new(text).size(LabelSize::XSmall).color(if accent {
-                    Color::Accent
-                } else {
-                    Color::Muted
-                }))
-        };
-        if let Some(version) = self.pi_updates(cx).pi {
-            let accent =
-                pi_updates::compatibility(version) != pi_updates::PiCompatibility::NeedsAppUpdate;
-            let element = chip(
-                "pi-update",
-                format!("pi {version}"),
-                accent,
-                UpdatePopover::Pi,
-                cx,
-            );
-            buttons.push(self.with_update_popover(element, UpdatePopover::Pi, cx));
-        }
-        let count = self.pi_updates(cx).packages.len();
-        if count > 0 {
-            let text = t!("piup-extensions", count = count);
-            let element = chip(
-                "extension-updates",
-                text,
-                true,
-                UpdatePopover::Extensions,
-                cx,
-            );
-            buttons.push(self.with_update_popover(element, UpdatePopover::Extensions, cx));
-        }
-        buttons
-    }
-
-    fn with_update_popover(
-        &self,
-        button: gpui::Stateful<gpui::Div>,
-        popover: UpdatePopover,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let content = (self.update_popover == Some(popover)).then(|| match popover {
-            UpdatePopover::Pi => self.render_pi_update_popover(cx),
-            UpdatePopover::Extensions => self.render_extension_popover(cx),
-        });
-        div()
-            .relative()
-            .flex_none()
-            .child(button)
-            .when_some(content, |this, content| {
-                this.child(
-                    div().absolute().top_0().left_0().child(
-                        deferred(
-                            anchored()
-                                .anchor(gpui::Corner::BottomLeft)
-                                .snap_to_window_with_margin(px(8.))
-                                .child(div().pb(px(6.)).child(content)),
-                        )
-                        .with_priority(1),
-                    ),
-                )
-            })
-            .into_any_element()
-    }
-
-    fn update_popover_frame(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let colors = cx.theme().colors.clone();
-        v_flex()
-            .id("update-popover")
-            .w(px(320.))
-            .p(px(12.))
-            .gap(px(10.))
-            .rounded(px(10.))
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.elevated_surface_background)
-            .shadow_lg()
-            .occlude()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_update_popover(cx)))
-    }
-
-    fn render_pi_update_popover(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(latest) = self.pi_updates(cx).pi else {
-            return div().into_any_element();
-        };
-        let current = match self.installation(cx) {
-            InstallationState::Ready(installation) => installation.version.to_string(),
-            _ => "?".to_string(),
-        };
-        let (note, color, allowed) = match pi_updates::compatibility(latest) {
-            pi_updates::PiCompatibility::Supported => (t!("piup-works"), Color::Success, true),
-            pi_updates::PiCompatibility::Untested => (
-                t!(
-                    "piup-not-tested",
-                    major = pi::TESTED_PI.major,
-                    minor = pi::TESTED_PI.minor
-                ),
-                Color::Warning,
-                true,
-            ),
-            pi_updates::PiCompatibility::NeedsAppUpdate => (
-                t!(
-                    "piup-too-new",
-                    major = pi::MIN_PI.major,
-                    latest = latest.major
-                ),
-                Color::Error,
-                false,
-            ),
-        };
-        self.update_popover_frame(cx)
-            .child(
-                Label::new(t!("piup-title"))
-                    .size(LabelSize::Small)
-                    .color(Color::Placeholder),
-            )
-            .child(Label::new(format!("{current} → {latest}")).weight(FontWeight::MEDIUM))
-            .child(Label::new(note).size(LabelSize::Small).color(color))
-            .child(
-                h_flex()
-                    .gap(px(8.))
-                    .child(
-                        Button::new("run-pi-update", t!("piup-update-pi"))
-                            .style(ButtonStyle::Tinted(TintColor::Accent))
-                            .disabled(!allowed)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.run_pi_update(
-                                    t!("piup-updating-pi-to", latest = latest),
-                                    Vec::new(),
-                                    cx,
-                                )
-                            })),
-                    )
-                    .when(!allowed, |this| {
-                        this.child(
-                            Button::new("pi-update-app", t!("piup-check-for-app-updates"))
-                                .on_click(|_, _, cx| {
-                                    AutoUpdater::global(cx)
-                                        .update(cx, |updater, cx| updater.check(true, cx))
-                                }),
-                        )
-                    }),
-            )
-            .into_any_element()
-    }
-
-    fn render_extension_popover(&self, cx: &mut Context<Self>) -> AnyElement {
-        let packages = self.pi_updates(cx).packages.clone();
-        let rows: Vec<AnyElement> = packages
-            .iter()
-            .enumerate()
-            .map(|(index, package)| {
-                let source = package.source.clone();
-                let label = t!("piup-updating-package", package = package.name);
-                h_flex()
-                    .gap(px(8.))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .child(Label::new(package.name.clone()).size(LabelSize::Small))
-                            .child(
-                                Label::new(format!("{} → {}", package.current, package.latest))
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Muted),
-                            ),
-                    )
-                    .child(
-                        Button::new(
-                            ElementId::Name(format!("update-extension-{index}").into()),
-                            t!("piup-update"),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.run_pi_update(label.clone(), vec![source.clone()], cx)
-                        })),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-        let count = packages.len();
-        self.update_popover_frame(cx)
-            .child(
-                Label::new(t!("piup-extension-updates"))
-                    .size(LabelSize::Small)
-                    .color(Color::Placeholder),
-            )
-            .children(rows)
-            .when(count > 1, |this| {
-                this.child(
-                    h_flex().child(
-                        Button::new(
-                            "update-all-extensions",
-                            t!("piup-update-all", count = count),
-                        )
-                        .style(ButtonStyle::Tinted(TintColor::Accent))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.run_pi_update(
-                                t!("piup-updating-extensions", count = count),
-                                vec!["--extensions".to_string()],
-                                cx,
-                            )
-                        })),
-                    ),
-                )
-            })
-            .into_any_element()
-    }
-
-    fn render_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = cx.theme().colors.clone();
-        let is_active = window.is_window_active();
-        let text_color = if is_active {
-            Color::Default
-        } else {
-            Color::Muted
-        };
-
-        let (breadcrumb, status) = match &self.active_chat {
-            Some(chat) => {
-                let chat = chat.read(cx);
-                let workspace = chat.workspace();
-                let workspace_name = workspace
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| workspace.display().to_string());
-                let breadcrumb = h_flex()
-                    .id("title-breadcrumb")
-                    .gap(px(6.))
-                    .min_w(px(0.))
-                    .tooltip(Tooltip::text(sessions::display_path(workspace)))
-                    .child(
-                        Icon::new(IconName::Folder)
-                            .size(IconSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                    .child(
-                        div().flex_none().child(
-                            Label::new(workspace_name)
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                        ),
-                    )
-                    .child(
-                        Icon::new(IconName::ChevronRight)
-                            .size(IconSize::XSmall)
-                            .color(Color::Placeholder),
-                    )
-                    .child(
-                        div().min_w(px(0.)).child(
-                            Label::new(chat.title())
-                                .size(LabelSize::Small)
-                                .weight(FontWeight::MEDIUM)
-                                .color(text_color)
-                                .truncate(),
-                        ),
-                    )
-                    .into_any_element();
-                let status = match chat.status() {
-                    ChatStatus::Busy => h_flex()
-                        .gap(px(6.))
-                        .child(Spinner::new().size(IconSize::XSmall).color(Color::Accent))
-                        .child(LoadingLabel::new(t!("titlebar-working")).size(LabelSize::Small)),
-                    ChatStatus::Ready => h_flex()
-                        .gap(px(6.))
-                        .child(Indicator::dot(Color::Success))
-                        .child(
-                            Label::new(t!("titlebar-ready"))
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                        ),
-                    ChatStatus::Stopped => h_flex()
-                        .gap(px(6.))
-                        .child(Indicator::dot(Color::Error))
-                        .child(
-                            Label::new(t!("titlebar-stopped"))
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                        ),
-                };
-                (breadcrumb, Some(status))
-            }
-            None => (
-                Label::new("iqpi")
-                    .size(LabelSize::Small)
-                    .color(Color::Placeholder)
-                    .into_any_element(),
-                None,
-            ),
-        };
-        let page_title = if self.showing_settings() {
-            Some(t!("titlebar-settings"))
-        } else if self.search_open {
-            Some(t!("titlebar-search"))
-        } else {
-            None
-        };
-        let (breadcrumb, status) = if let Some(title) = page_title {
-            (
-                Label::new(title)
-                    .size(LabelSize::Small)
-                    .weight(FontWeight::MEDIUM)
-                    .color(text_color)
-                    .into_any_element(),
-                None,
-            )
-        } else {
-            (breadcrumb, status)
-        };
-
-        let plugin_statuses: Vec<AnyElement> = self
-            .plugins
-            .read(cx)
-            .statuses()
-            .iter()
-            .map(|status| {
-                let indicator = if status.busy {
-                    Spinner::new()
-                        .size(IconSize::XSmall)
-                        .color(status.color)
-                        .into_any_element()
-                } else {
-                    Indicator::dot(status.color).into_any_element()
-                };
-                let label = if status.busy {
-                    LoadingLabel::new(status.text.clone())
-                        .size(LabelSize::Small)
-                        .color(status.color)
-                        .into_any_element()
-                } else {
-                    Label::new(status.text.clone())
-                        .size(LabelSize::Small)
-                        .color(Color::Muted)
-                        .into_any_element()
-                };
-                h_flex()
-                    .flex_none()
-                    .gap(px(6.))
-                    .child(indicator)
-                    .child(label)
-                    .into_any_element()
-            })
-            .collect();
-
-        let corners = crate::window_frame::content_corners(window);
-        h_flex()
-            .id("title-bar")
-            .relative()
-            .flex_none()
-            .w_full()
-            .h(px(TITLE_BAR_HEIGHT))
-            .rounded_tl(corners.top_left)
-            .rounded_tr(corners.top_right)
-            .bg(if is_active {
-                colors.title_bar_background
-            } else {
-                colors.title_bar_inactive_background
-            })
-            .border_b_1()
-            .border_color(colors.border_variant)
-            // Windows moves the window from this hit-test area, as for a
-            // native title bar; the buttons inside keep their clicks because
-            // they take the mouse press before the system sees it.
-            .window_control_area(WindowControlArea::Drag)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _, _| {
-                    this.title_bar_drag_pending = event.click_count == 1;
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| this.title_bar_drag_pending = false),
-            )
-            .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, window, _| {
-                if std::mem::take(&mut this.title_bar_drag_pending) {
-                    platform::start_window_drag(window);
-                }
-            }))
-            // Double-click follows the user's macOS setting (zoom or minimize);
-            // on Linux it maximizes, and a right click opens the window menu.
-            // Windows does both itself on its drag area.
-            .on_click(|event, window, _| {
-                if event.click_count() >= 2 {
-                    if cfg!(target_os = "macos") {
-                        window.titlebar_double_click();
-                    } else if !cfg!(target_os = "windows") {
-                        window.zoom_window();
-                    }
-                }
-            })
-            .when(!cfg!(any(target_os = "macos", target_os = "windows")), |this| {
-                this.on_mouse_down(MouseButton::Right, |event, window, _| {
-                    window.show_window_menu(event.position)
-                })
-            })
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .h_full()
-                    // The breadcrumb starts right after the traffic lights,
-                    // which are hidden in full screen (and absent on Linux).
-                    .pl(px(
-                        if window.is_fullscreen() || !cfg!(target_os = "macos") {
-                            12.
-                        } else {
-                            TRAFFIC_LIGHT_PADDING
-                        },
-                    ))
-                    // The Windows caption buttons reach the window's corner.
-                    .pr(px(if cfg!(target_os = "windows") { 0. } else { 10. }))
-                    .gap(px(12.))
-                    .children(self.render_dock_toggle(DockSide::Left, cx))
-                    .child(div().flex_1().min_w(px(0.)).flex().child(breadcrumb))
-                    .children(plugin_statuses)
-                    .children(status)
-                    .children(self.render_update_chip(cx))
-                    .child(titlebar_control({
-                        let expanded = cx.global::<DetailsExpanded>().expanded;
-                        IconButton::new(
-                            "toggle-details",
-                            if expanded {
-                                IconName::Eye
-                            } else {
-                                IconName::EyeOff
-                            },
-                        )
-                        .tooltip(Tooltip::with_keys(
-                            if expanded {
-                                t!("titlebar-collapse-step-details")
-                            } else {
-                                t!("titlebar-expand-step-details")
-                            },
-                            "⌘⇧E",
-                        ))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_details(&ToggleDetails, window, cx)
-                        }))
-                    }))
-                    .children(self.render_dock_toggle(DockSide::Right, cx))
-                    .child(titlebar_control(
-                        IconButton::new("titlebar-settings", IconName::Settings)
-                            .toggle_state(self.showing_settings())
-                            .tooltip(Tooltip::with_keys(t!("hub-settings"), "⌘,"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.app_menu = None;
-                                this.open_settings(&OpenSettings, window, cx);
-                            })),
-                    ))
-                    .when(!cfg!(target_os = "macos"), |this| {
-                        this.child(titlebar_control(
-                            IconButton::new("app-menu", IconName::Ellipsis)
-                                .toggle_state(self.app_menu.is_some())
-                                .tooltip(Tooltip::text(t!("titlebar-settings-and-more")))
-                                .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
-                                    if this.app_menu_closed_at.is_some_and(|at| {
-                                        at.elapsed() < std::time::Duration::from_millis(250)
-                                    }) {
-                                        return;
-                                    }
-                                    if this.app_menu.is_some() {
-                                        this.app_menu = None;
-                                    } else {
-                                        // Strictly below the title bar, right-aligned to the button.
-                                        let click = event.position();
-                                        this.app_menu = Some(point(
-                                            click.x + px(14.),
-                                            px(TITLE_BAR_HEIGHT + 4.),
-                                        ));
-                                    }
-                                    cx.notify();
-                                })),
-                        ))
-                    })
-                    .children(render_window_controls(window, cx)),
-            )
-            // Keep the top few pixels clear of WindowControlArea::Drag so GPUI's
-            // Windows hit-test falls through to HTTOP for top-edge resizing,
-            // while leaving the right-hand caption buttons unobstructed.
-            .when(
-                cfg!(target_os = "windows") && !window.is_maximized() && !window.is_fullscreen(),
-                |this| {
-                    this.child(
-                        div()
-                            .id("window-top-resize")
-                            .occlude()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .right(px(124.))
-                            .h(px(4.)),
-                    )
-                },
-            )
-    }
-
-    /// Title bar button for a dock, hidden while the dock holds no panels.
-    fn render_dock_toggle(&self, side: DockSide, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let dock = self.docks.dock(side);
-        if dock.panels.is_empty() {
-            return None;
-        }
-        let (id, icon, title, keys) = match side {
-            DockSide::Left => (
-                "toggle-left-dock",
-                IconName::PanelLeft,
-                t!("titlebar-left-panel"),
-                "⌘B",
-            ),
-            DockSide::Right => (
-                "toggle-right-dock",
-                IconName::PanelRight,
-                t!("titlebar-right-panel"),
-                "⌘R",
-            ),
-        };
-        Some(
-            titlebar_control(
-                IconButton::new(id, icon)
-                    .toggle_state(dock.open)
-                    .tooltip(Tooltip::with_keys(title, keys))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let open = !this.docks.dock(side).open;
-                        this.set_dock_open(side, open, cx);
-                    })),
-            )
-            .into_any_element(),
-        )
-    }
-
-    /// Zed-style: quiet while downloading, a button once the update is ready.
-    fn render_update_chip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        match AutoUpdater::global(cx).read(cx).status().clone() {
-            UpdateStatus::Downloading(version) => Some(
-                h_flex()
-                    .flex_none()
-                    .gap(px(6.))
-                    .child(Spinner::new().size(IconSize::XSmall).color(Color::Muted))
-                    .child(
-                        Label::new(t!("titlebar-downloading", version = version))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                    .into_any_element(),
-            ),
-            UpdateStatus::Ready(version) => Some(
-                Button::new("restart-to-update", t!("titlebar-restart-to-update"))
-                    .icon(IconName::Refresh)
-                    .style(ButtonStyle::Tinted(TintColor::Accent))
-                    .tooltip(Tooltip::text(t!("titlebar-downloaded", version = version)))
-                    .on_click(cx.listener(|this, _, window, cx| this.restart_to_update(window, cx)))
-                    .into_any_element(),
-            ),
-            _ => None,
-        }
-    }
-
-    fn render_placeholder(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let no_workspaces = self.workspaces.is_empty();
-        v_flex()
-            .flex_1()
-            .items_center()
-            .justify_center()
-            .gap(px(10.))
-            .child(
-                Icon::new(if no_workspaces {
-                    IconName::Folder
-                } else {
-                    IconName::Message
-                })
-                .size(IconSize::Large)
-                .color(Color::Placeholder),
-            )
-            .child(
-                Label::new(if no_workspaces {
-                    t!("hub-empty-no-projects")
-                } else {
-                    t!("hub-empty-no-session")
-                })
-                .color(Color::Muted),
-            )
-            .child(if no_workspaces {
-                h_flex()
-                    .gap(px(8.))
-                    .child(
-                        Button::new("placeholder-add-workspace", t!("hub-add-project"))
-                            .icon(IconName::Plus)
-                            .style(ButtonStyle::Filled)
-                            .size(ButtonSize::Medium)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.prompt_add_workspace(&AddWorkspace, window, cx)
-                            })),
-                    )
-                    .child(KeyHint::new("⌘O"))
-            } else {
-                h_flex()
-                    .gap(px(6.))
-                    .child(
-                        Label::new(t!("hub-new-session"))
-                            .size(LabelSize::Small)
-                            .color(Color::Placeholder),
-                    )
-                    .child(KeyHint::new("⌘N"))
-            })
-    }
 }
 
 impl Focusable for HubView {
@@ -5778,7 +3519,10 @@ impl Render for HubView {
         if let Some(provider) = self.pending_login.take() {
             self.show_providers(provider, window, cx);
         }
-        if std::mem::take(&mut self.focus_active_chat) {
+        if std::mem::take(&mut self.focus_active_chat)
+            && !self.showing_settings()
+            && !self.search_open
+        {
             match &self.active_chat {
                 Some(chat) => window.focus(&chat.read(cx).composer_focus_handle(cx)),
                 // Keep hub shortcuts (⌘N, ⌘1…) working without a chat.
@@ -5788,65 +3532,67 @@ impl Render for HubView {
 
         // Panels follow the active session, wherever it was switched.
         let active_id = self.active_chat.as_ref().map(|chat| chat.entity_id());
-        if self.panels_follow != active_id {
+        let panels_changed = self
+            .docks
+            .set_viewport(f32::from(window.viewport_size().width));
+        if let Some(chat) = &self.active_chat {
+            ChatView::fit_composer(chat, self.docks.chat_width(), cx);
+        }
+        if self.panels_follow != active_id || panels_changed {
             self.panels_follow = active_id;
             cx.defer_in(window, |this, _, cx| this.refresh_visible_panels(cx));
         }
-        let gallery_open = self.showing_settings()
-            && self
-                .settings_page
-                .as_ref()
-                .is_some_and(|p| p.expanded_sections.contains("wallpaper"));
-        cx.defer_in(window, move |_, _, cx| {
-            if let Some(store) = crate::wallpaper::WallpaperStore::try_global(cx) {
-                store.update(cx, |wp, cx| wp.set_gallery_open(gallery_open, cx));
-            }
-        });
         let colors = cx.theme().colors.clone();
         self.animation.set_active(self.sidebar_is_animating(cx), cx);
 
-        let notice = self.notice.clone().map(|(message, color)| {
-            let (icon, background, border) = match color {
-                Color::Error => (IconName::Warning, colors.error_background, colors.error),
-                Color::Warning => (IconName::Warning, colors.warning_background, colors.warning),
-                _ => (IconName::Info, colors.info_background, colors.info),
-            };
-            h_flex()
-                .flex_none()
-                .gap(px(8.))
-                .px(px(12.))
-                .py(px(6.))
-                .bg(background)
-                .border_b_1()
-                .border_color(border.opacity(0.3))
-                .child(Icon::new(icon).size(IconSize::XSmall).color(color))
-                .child(
-                    div()
-                        .flex_1()
-                        .child(Label::new(message).size(LabelSize::Small)),
-                )
-                .child(
-                    IconButton::new("dismiss-notice", IconName::Close)
-                        .icon_size(IconSize::XSmall)
-                        .tooltip(Tooltip::text(t!("titlebar-dismiss")))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.notice = None;
-                            cx.notify();
-                        })),
-                )
-        });
+        let mut notice =
+            self.notice
+                .clone()
+                .or_else(|| self.version_notice(cx))
+                .map(|(message, color)| {
+                    let (icon, background, border) = match color {
+                        Color::Error => (IconName::Warning, colors.error_background, colors.error),
+                        Color::Warning => {
+                            (IconName::Warning, colors.warning_background, colors.warning)
+                        }
+                        _ => (IconName::Info, colors.info_background, colors.info),
+                    };
+                    h_flex()
+                        .flex_none()
+                        .gap(px(8.))
+                        .px(px(12.))
+                        .py(px(6.))
+                        .bg(background)
+                        .when(colors.is_wallpaper_mode(), |banner| {
+                            banner.mx(px(10.)).my(px(6.)).rounded(px(10.)).border_1()
+                        })
+                        .when(!colors.is_wallpaper_mode(), |banner| banner.border_b_1())
+                        .border_color(border.opacity(0.3))
+                        .child(Icon::new(icon).size(IconSize::XSmall).color(color))
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Label::new(message).size(LabelSize::Small)),
+                        )
+                        .child(
+                            IconButton::new("dismiss-notice", IconName::Close)
+                                .icon_size(IconSize::XSmall)
+                                .tooltip(Tooltip::text(t!("titlebar-dismiss")))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dismiss_notice(cx);
+                                    cx.notify();
+                                })),
+                        )
+                });
 
         // Cached: sidebar ticks and hub updates reuse the chat's last frame
         // unless the chat itself was notified.
-        let search_page = if !self.showing_settings() && self.search_open {
+        let search_page = if self.search_open {
             self.render_search_page(cx)
         } else {
             None
         };
-        let main = if let Some(page) = self.settings_page.as_ref().filter(|_| self.settings_active)
-        {
-            self.render_settings_page(page, cx)
-        } else if let Some(search_page) = search_page {
+        let main = if let Some(search_page) = search_page {
             search_page
         } else {
             match &self.active_chat {
@@ -5857,12 +3603,21 @@ impl Render for HubView {
                         AnyView::from(chat.clone()).cached(StyleRefinement::default().size_full()),
                     )
                     .into_any_element(),
+                None if self.confirming_delete => div().flex_1().into_any_element(),
                 None => match self.installation(cx) {
                     InstallationState::Failed(error) => self.render_pi_setup(&error.clone(), cx),
                     _ => self.render_placeholder(cx).into_any_element(),
                 },
             }
         };
+        let settings_modal = self.settings_page.as_ref().map(|page| {
+            self.render_settings_page(
+                page,
+                notice.take().map(IntoElement::into_any_element),
+                window,
+                cx,
+            )
+        });
 
         let wallpaper_layer = crate::wallpaper::WallpaperStore::try_global(cx).and_then(|store| {
             let wp = store.read(cx);
@@ -5875,7 +3630,7 @@ impl Render for HubView {
                     .inset_0()
                     .overflow_hidden()
                     .bg(gpui::black())
-                    .child(gpui::img(image).size_full().object_fit(fit))
+                    .child(crate::ui::glass::wallpaper(image, fit))
                     .child(div().absolute().inset_0().bg(gpui::black().opacity(dim))),
             )
         });
@@ -5885,10 +3640,21 @@ impl Render for HubView {
             colors.editor_background
         };
 
+        let wallpaper_settings = wallpaper_layer.is_some() && settings_modal.is_some();
         let content = v_flex()
             .relative()
             .overflow_hidden()
             .key_context(KEY_CONTEXT)
+            .when(self.app_menu.is_some(), |view| {
+                view.capture_key_down(cx.listener(|this, key: &gpui::KeyDownEvent, window, cx| {
+                    if key.keystroke.key != "escape"
+                        && !crate::ui::prompt::is_active(&window.context_stack())
+                    {
+                        this.app_menu = None;
+                        cx.notify();
+                    }
+                }))
+            })
             .on_action(cx.listener(Self::prompt_add_workspace))
             .on_action(cx.listener(Self::new_chat))
             .on_action(cx.listener(Self::close_active_chat))
@@ -5896,6 +3662,11 @@ impl Render for HubView {
             .on_action(cx.listener(Self::toggle_details))
             .on_action(cx.listener(Self::select_session))
             .on_action(cx.listener(Self::open_settings))
+            .on_action(cx.listener(|this, _: &OpenPiSettings, window, cx| {
+                this.open_settings_at(Section::Engine, window, cx);
+            }))
+            .on_action(cx.listener(Self::open_pi_updates))
+            .on_action(cx.listener(|this, _: &CloseSettings, _, cx| this.close_settings(cx)))
             .on_action(cx.listener(Self::open_session_search))
             .on_action(cx.listener(Self::toggle_left_dock))
             .on_action(cx.listener(Self::toggle_right_dock))
@@ -5904,12 +3675,13 @@ impl Render for HubView {
             .on_action(cx.listener(Self::reload_sessions))
             .on_action(cx.listener(Self::reload_all_sessions))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-                let Some(side) = this.resizing_dock else {
+                let Some((side, offset)) = this.resizing_dock else {
                     return;
                 };
                 if event.pressed_button != Some(MouseButton::Left) {
                     this.resizing_dock = None;
                     this.save(cx);
+                    cx.notify();
                     return;
                 }
                 let x = f32::from(event.position.x);
@@ -5917,14 +3689,16 @@ impl Render for HubView {
                     DockSide::Left => x,
                     DockSide::Right => f32::from(window.viewport_size().width) - x,
                 };
-                this.docks.dock_mut(side).width = width.clamp(side.min_width(), side.max_width());
-                cx.notify();
+                if this.docks.resize(side, width + offset) {
+                    cx.notify();
+                }
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     if this.resizing_dock.take().is_some() {
                         this.save(cx);
+                        cx.notify();
                     }
                 }),
             )
@@ -5957,24 +3731,27 @@ impl Render for HubView {
             .line_height(px(21.))
             .children(wallpaper_layer)
             .child(self.render_title_bar(window, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .track_focus(&self.focus_handle)
-                    .children(self.render_dock(DockSide::Left, corners, cx))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .h_full()
-                            .children(self.render_tab_bar(cx))
-                            .children(notice)
-                            .child(main),
-                    )
-                    .children(self.render_dock(DockSide::Right, corners, cx)),
-            )
+            .when(!wallpaper_settings, |root| {
+                root.child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .track_focus(&self.focus_handle)
+                        .children(self.render_dock(DockSide::Left, corners, cx))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .h_full()
+                                .children(self.render_tab_bar(cx))
+                                .children(notice)
+                                .child(main),
+                        )
+                        .children(self.render_dock(DockSide::Right, corners, cx)),
+                )
+            })
+            .children(settings_modal)
             .children(
                 self.session_menu
                     .as_ref()
@@ -5992,130 +3769,10 @@ impl Render for HubView {
             )
             .children(
                 self.app_menu
-                    .map(|position| self.render_app_menu(position, cx)),
+                    .and_then(|menu| self.render_title_menu(menu, cx)),
             );
         crate::window_frame::decorate(content, window, cx)
     }
-}
-
-/// Wraps an interactive button inside the custom title bar so Windows hit-tests
-/// it as `HTCLIENT` (via `occlude`) instead of `HTCAPTION` and mouse-down never
-/// bubbles into the title bar's manual drag fallback.
-fn titlebar_control(child: impl IntoElement) -> impl IntoElement {
-    div()
-        .flex_none()
-        .occlude()
-        .on_mouse_down(MouseButton::Left, |_, window, cx| {
-            window.prevent_default();
-            cx.stop_propagation();
-        })
-        .child(child)
-}
-
-/// Minimize, maximize and close, when the app draws its own frame (Linux
-/// without server-side decorations, and Windows, where gpui always hides the
-/// native title bar). The window manager draws them otherwise.
-fn render_window_controls(window: &Window, cx: &App) -> Option<AnyElement> {
-    if cfg!(target_os = "windows") {
-        return Some(render_caption_buttons(window, cx));
-    }
-    if !matches!(
-        window.window_decorations(),
-        gpui::Decorations::Client { .. }
-    ) {
-        return None;
-    }
-    let controls = window.window_controls();
-    let maximized = window.is_maximized();
-    Some(
-        h_flex()
-            .flex_none()
-            .gap(px(4.))
-            .ml(px(4.))
-            .when(controls.minimize, |this| {
-                this.child(
-                    IconButton::new("window-minimize", IconName::Dash)
-                        .tooltip(Tooltip::text(t!("titlebar-minimize")))
-                        .on_click(|_, window, _| window.minimize_window()),
-                )
-            })
-            .when(controls.maximize, |this| {
-                this.child(
-                    IconButton::new(
-                        "window-maximize",
-                        if maximized {
-                            IconName::Restore
-                        } else {
-                            IconName::Maximize
-                        },
-                    )
-                    .tooltip(Tooltip::text(if maximized {
-                        t!("titlebar-restore")
-                    } else {
-                        t!("titlebar-maximize")
-                    }))
-                    .on_click(|_, window, _| window.zoom_window()),
-                )
-            })
-            .child(
-                IconButton::new("window-close", IconName::Close)
-                    .tooltip(Tooltip::text(t!("titlebar-close")))
-                    .on_click(|_, window, _| window.remove_window()),
-            )
-            .into_any_element(),
-    )
-}
-
-/// The Windows caption buttons, done as in Zed: each one is a hit-test area
-/// and has no click handler. The system then treats them as the buttons of a
-/// native title bar: gpui minimizes, maximizes or restores and closes on the
-/// press, and Windows 11 shows its snap layouts over the maximize button.
-fn render_caption_buttons(window: &Window, cx: &App) -> AnyElement {
-    let hover = cx.theme().colors.ghost_element_hover;
-    // The red of the system's own close button.
-    let close_hover: gpui::Hsla = gpui::rgb(0xe81123).into();
-    let button = |id: &'static str, icon: IconName, area: WindowControlArea| {
-        h_flex()
-            .id(id)
-            // Not part of the title bar's drag area underneath.
-            .occlude()
-            .w(px(40.))
-            .h_full()
-            .justify_center()
-            .hover(move |style| {
-                style.bg(if area == WindowControlArea::Close {
-                    close_hover
-                } else {
-                    hover
-                })
-            })
-            .window_control_area(area)
-            .child(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
-    };
-    h_flex()
-        .flex_none()
-        .h_full()
-        .ml(px(4.))
-        .child(button(
-            "window-minimize",
-            IconName::Dash,
-            WindowControlArea::Min,
-        ))
-        .child(button(
-            "window-maximize",
-            if window.is_maximized() {
-                IconName::Restore
-            } else {
-                IconName::Maximize
-            },
-            WindowControlArea::Max,
-        ))
-        .child(button(
-            "window-close",
-            IconName::Close,
-            WindowControlArea::Close,
-        ))
-        .into_any_element()
 }
 
 struct PanelMenu {
@@ -6193,15 +3850,6 @@ fn load_tree_preview_height(path: &Path) -> Option<f32> {
         .and_then(|state| state["treePreviewHeight"].as_f64())
         .filter(|height| height.is_finite() && *height > 0.)
         .map(|height| height as f32)
-}
-
-fn write_atomically(path: &Path, value: &Value) -> Result<(), String> {
-    let directory = path.parent().ok_or("no parent folder")?;
-    fs::create_dir_all(directory).map_err(|error| error.to_string())?;
-    let temporary = path.with_extension("json.tmp");
-    let contents = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
-    fs::write(&temporary, contents).map_err(|error| error.to_string())?;
-    fs::rename(&temporary, path).map_err(|error| error.to_string())
 }
 
 pub(crate) use crate::platform::open_in_editor;

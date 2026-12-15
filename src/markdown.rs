@@ -1,3 +1,8 @@
+//! [INPUT]: Pi 回复文本、字体、语法色和选区。
+//! [OUTPUT]: 解析 Markdown。段落随容器换行，宽代码和表格在块内横滚。
+//! [POS]: 消息框限定外层宽度。代码和表格各自保留滚动位置。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+//!
 //! Markdown for assistant answers, styled after Zed's agent panel
 //! (`MarkdownStyle::themed(MarkdownFont::Agent)` and the default renderer in
 //! Zed's `markdown` crate). The source is parsed once per change into a small
@@ -352,6 +357,7 @@ pub fn render(
     let last = nodes.len().saturating_sub(1);
     v_flex()
         .w_full()
+        .min_w(px(0.))
         .text_size(px(renderer.body))
         .line_height(px(renderer.body_line))
         .children(nodes.iter().enumerate().map(|(index, node)| {
@@ -490,24 +496,21 @@ impl Renderer<'_> {
                 .unwrap_or_default();
         let code = text.to_string();
         let group = SharedString::from(format!("{key}:code"));
-        let mut scroller = div()
-            .id(ElementId::Name(format!("{key}:scroll").into()))
-            .flex()
-            .overflow_x_scroll()
-            .child(
-                SelectableText::new(key.to_string(), text.to_string(), self.selection)
-                    .spans(spans)
-                    .text_size(px(self.code), px(self.code_line))
-                    .font_family(self.code_font.clone())
-                    .no_wrap(),
-            );
-        // Vertical wheel scrolling must keep moving the transcript.
-        scroller.style().restrict_scroll_to_axis = Some(true);
+        let scroller = HorizontalScroll::new(
+            ElementId::Name(format!("{key}:scroll").into()),
+            SelectableText::new(key.to_string(), text.to_string(), self.selection)
+                .spans(spans)
+                .text_size(px(self.code), px(self.code_line))
+                .font_family(self.code_font.clone())
+                .no_wrap(),
+            colors.text.opacity(0.3),
+        );
 
         div()
             .group(group.clone())
             .relative()
             .w_full()
+            .min_w(px(0.))
             .mt(if edges.first { px(0.) } else { px(8.) })
             .mb(if edges.last { px(0.) } else { px(12.) })
             .p(px(8.))
@@ -753,6 +756,8 @@ impl Element for HorizontalScroll {
         };
         let mut scroller = div()
             .id("scroller")
+            .w_full()
+            .min_w(px(0.))
             .flex()
             .overflow_x_scroll()
             .track_scroll(&handle)
@@ -793,7 +798,9 @@ impl Element for HorizontalScroll {
         }
         // In the gap under the box, which every caller leaves.
         let visible = bounds.size.width;
-        let thumb = (visible * (visible / (visible + hidden))).max(px(24.));
+        let thumb = (visible * (visible / (visible + hidden)))
+            .max(px(24.))
+            .min(visible);
         let progress = (-handle.offset().x / hidden).clamp(0., 1.);
         window.paint_quad(
             gpui::fill(

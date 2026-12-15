@@ -5,6 +5,11 @@ edition = "2024"
 license = "MIT"
 publish = false
 
+[[example]]
+name = "brand-icons"
+path = "script/brand-icons.rs"
+test = true
+
 [dependencies]
 # runtime_shaders: compile Metal shaders at startup instead of requiring the
 # separately downloaded Metal Toolchain (`xcrun metal`) at build time.
@@ -54,6 +59,10 @@ windows = { version = "0.61", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[build-dependencies]
+# 与运行时共用 image。构建时将两张原图编译为头像和金箔小贴图。
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 # Puts the app icon and name into the .exe (build.rs).

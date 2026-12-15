@@ -1,3 +1,8 @@
+//! [INPUT]: 保存的侧栏布局和当前窗口宽度。
+//! [OUTPUT]: 计算实际可见面板、拖动范围、双击复位和切换顺序。
+//! [POS]: 布局缩放不覆盖用户保存的偏好宽度。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 //! Side panels: two docks, left and right, around the main area. Each dock
 //! holds some panels and shows one at a time. Panels can move between docks;
 //! the layout is saved with the rest of the app state.
@@ -66,9 +71,16 @@ impl DockSide {
         }
     }
 
+    pub fn default_width(self) -> f32 {
+        match self {
+            DockSide::Left => 212.,
+            DockSide::Right => 360.,
+        }
+    }
+
     pub fn min_width(self) -> f32 {
         match self {
-            DockSide::Left => 200.,
+            DockSide::Left => 168.,
             DockSide::Right => 260.,
         }
     }
@@ -104,30 +116,101 @@ impl Dock {
 pub struct Docks {
     pub left: Dock,
     pub right: Dock,
+    viewport: f32,
+    preferred: DockSide,
 }
+
+const MIN_CHAT_WIDTH: f32 = 360.;
 
 impl Default for Docks {
     /// Projects on the left as before; files and changes on the right,
     /// closed until asked for.
     fn default() -> Self {
         Self {
+            viewport: f32::INFINITY,
+            preferred: DockSide::Left,
             left: Dock {
                 panels: vec![PanelKind::Sessions],
                 active: Some(PanelKind::Sessions),
                 open: true,
-                width: 272.,
+                width: DockSide::Left.default_width(),
             },
             right: Dock {
                 panels: vec![PanelKind::Files, PanelKind::Diff],
                 active: Some(PanelKind::Files),
                 open: false,
-                width: 360.,
+                width: DockSide::Right.default_width(),
             },
         }
     }
 }
 
 impl Docks {
+    /// 只在可见面板改变时重新读取文件或差异。
+    pub fn set_viewport(&mut self, width: f32) -> bool {
+        if self.viewport == width {
+            return false;
+        }
+        let shown = |docks: &Self| {
+            [DockSide::Left, DockSide::Right].map(|side| docks.visible_width(side).is_some())
+        };
+        let previous = shown(self);
+        self.viewport = width;
+        previous != shown(self)
+    }
+
+    pub fn visible_width(&self, side: DockSide) -> Option<f32> {
+        let dock = self.dock(side);
+        if !dock.is_shown() {
+            return None;
+        }
+        let room = (self.viewport - MIN_CHAT_WIDTH).max(0.);
+        let other = self.dock(side.other());
+        if !other.is_shown() {
+            return Some(dock.width.min(room));
+        }
+        let minimum = side.min_width() + side.other().min_width();
+        if room < minimum {
+            return (side == self.preferred).then_some(dock.width.min(room));
+        }
+        if dock.width + other.width <= room {
+            return Some(dock.width);
+        }
+        let share = (dock.width - side.min_width()) / (dock.width + other.width - minimum);
+        Some(side.min_width() + (room - minimum) * share)
+    }
+
+    pub fn is_narrow(&self, side: DockSide) -> bool {
+        self.visible_width(side).is_some_and(|width| width < 238.)
+    }
+
+    pub fn chat_width(&self) -> f32 {
+        self.viewport
+            - self.visible_width(DockSide::Left).unwrap_or_default()
+            - self.visible_width(DockSide::Right).unwrap_or_default()
+    }
+
+    pub fn resize(&mut self, side: DockSide, width: f32) -> bool {
+        let dock = self.dock_mut(side);
+        let width = width.clamp(side.min_width(), side.max_width());
+        if dock.width == width {
+            return false;
+        }
+        dock.width = width;
+        true
+    }
+
+    pub fn set_open(&mut self, side: DockSide, open: bool) -> bool {
+        if self.dock(side).panels.is_empty() || self.visible_width(side).is_some() == open {
+            return false;
+        }
+        if open {
+            self.preferred = side;
+        }
+        self.dock_mut(side).open = open;
+        true
+    }
+
     pub fn dock(&self, side: DockSide) -> &Dock {
         match side {
             DockSide::Left => &self.left,
@@ -151,18 +234,20 @@ impl Docks {
     }
 
     pub fn is_visible(&self, kind: PanelKind) -> bool {
-        let dock = self.dock(self.side_of(kind));
-        dock.open && dock.active == Some(kind)
+        let side = self.side_of(kind);
+        self.visible_width(side).is_some() && self.dock(side).active == Some(kind)
     }
 
     /// Opens the panel's dock with the panel in front.
     pub fn show(&mut self, kind: PanelKind) {
+        self.preferred = self.side_of(kind);
         let dock = self.dock_mut(self.side_of(kind));
         dock.open = true;
         dock.active = Some(kind);
     }
 
     pub fn move_panel(&mut self, kind: PanelKind, to: DockSide) {
+        self.preferred = to;
         let from = self.side_of(kind);
         if from == to {
             return;
@@ -184,7 +269,7 @@ impl Docks {
                 "width": dock.width,
             })
         };
-        json!({ "left": dock(&self.left), "right": dock(&self.right) })
+        json!({ "version": 2, "left": dock(&self.left), "right": dock(&self.right) })
     }
 
     /// Reads a saved layout. Unknown panels are dropped and panels missing
@@ -211,7 +296,12 @@ impl Docks {
                 dock.open = open;
             }
             if let Some(width) = saved["width"].as_f64() {
-                dock.width = (width as f32).clamp(side.min_width(), side.max_width());
+                // 旧格式把默认宽度也写入布局。只迁移旧默认值，保留自选宽度。
+                let old_default =
+                    value.get("version").is_none() && side == DockSide::Left && width == 272.;
+                if !old_default {
+                    dock.width = (width as f32).clamp(side.min_width(), side.max_width());
+                }
             }
         }
         let defaults = Docks::default();
@@ -229,6 +319,49 @@ impl Docks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_window_keeps_chat_usable_and_restores_both_preferences() {
+        let mut docks = Docks::default();
+        docks.show(PanelKind::Files);
+        let saved = docks.to_json();
+        assert!(docks.set_viewport(640.));
+        assert!(docks.is_visible(PanelKind::Files));
+        assert!(!docks.is_visible(PanelKind::Sessions));
+        assert!(docks.set_open(DockSide::Left, true));
+        assert!(docks.is_visible(PanelKind::Sessions));
+        assert!(!docks.is_visible(PanelKind::Files));
+        for width in [640., 800., 820., 900., 1080., 1500.] {
+            docks.set_viewport(width);
+            let total = [DockSide::Left, DockSide::Right]
+                .into_iter()
+                .filter_map(|side| docks.visible_width(side))
+                .sum::<f32>();
+            assert!(width - total >= MIN_CHAT_WIDTH - 0.01);
+            assert!((docks.chat_width() - (width - total)).abs() < 0.01);
+        }
+        assert_eq!(docks.visible_width(DockSide::Left), Some(212.));
+        assert_eq!(docks.visible_width(DockSide::Right), Some(360.));
+        assert_eq!(docks.to_json(), saved);
+    }
+
+    #[test]
+    fn narrower_project_default_only_migrates_the_legacy_default() {
+        let old = |width| json!({"left":{"panels":["sessions"],"width":width}});
+        assert_eq!(Docks::from_json(&old(272.)).left.width, 212.);
+        assert_eq!(Docks::from_json(&old(251.)).left.width, 251.);
+        let mut docks = Docks::default();
+        let side = DockSide::Left;
+        assert!(docks.resize(side, 1.));
+        assert_eq!(docks.left.width, 168.);
+        assert!(!docks.resize(side, 120.));
+        assert!(docks.resize(side, 272.));
+        let mut restored = Docks::from_json(&docks.to_json());
+        assert_eq!(restored.left.width, 272.);
+        assert!(restored.resize(side, side.default_width()));
+        assert_eq!(restored.left.width, 212.);
+        assert_eq!(restored.right.width, 360.);
+    }
 
     #[test]
     fn layout_round_trips() {

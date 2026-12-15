@@ -1,9 +1,14 @@
+//! [INPUT]: syntect 语法集、代码文本与主题语法色。
+//! [OUTPUT]: 返回带范围和颜色的高亮结果。
+//! [POS]: 聊天和差异视图共用有容量限制的缓存。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 //! Syntax highlighting for code blocks in answers: syntect with bat's syntax
 //! set (two-face), pure Rust regexes. Colors come from the theme's
 //! `SyntaxColors`, mapped from TextMate scopes the way editor themes do.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
@@ -23,6 +28,7 @@ use crate::ui::SyntaxColors;
 /// Larger blocks are shown plain; highlighting them would cost frames.
 const MAX_HIGHLIGHTED_BYTES: usize = 100_000;
 const CACHE_LIMIT: usize = 256;
+const MAX_CACHED_BYTES: usize = 8 * 1024 * 1024;
 
 pub type Highlights = Rc<Vec<(Range<usize>, Hsla)>>;
 
@@ -34,13 +40,43 @@ fn syntaxes() -> &'static SyntaxSet {
 /// Loads the syntax set on a background thread, so the first code block
 /// does not wait for it.
 pub fn preload() {
-    std::thread::spawn(|| {
-        syntaxes();
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        std::thread::spawn(syntaxes);
     });
 }
 
 thread_local! {
-    static CACHE: RefCell<HashMap<u64, Highlights>> = RefCell::new(HashMap::new());
+    static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
+}
+
+#[derive(Default)]
+struct Cache {
+    entries: HashMap<u64, Highlights>,
+    order: VecDeque<u64>,
+    bytes: usize,
+    palette: Option<(SyntaxColors, Theme)>,
+}
+
+impl Cache {
+    fn insert(&mut self, key: u64, spans: Highlights) {
+        let size = |v: &Highlights| v.capacity() * std::mem::size_of::<(Range<usize>, Hsla)>();
+        let bytes = size(&spans);
+        if bytes > MAX_CACHED_BYTES {
+            return;
+        }
+        while self.entries.len() >= CACHE_LIMIT || self.bytes + bytes > MAX_CACHED_BYTES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&oldest) {
+                self.bytes -= size(&old);
+            }
+        }
+        self.bytes += bytes;
+        self.order.push_back(key);
+        self.entries.insert(key, spans);
+    }
 }
 
 /// Colored ranges for `code`, or `None` for unknown languages. Results are
@@ -52,29 +88,36 @@ pub fn highlight(code: &str, language: Option<&str>, colors: &SyntaxColors) -> O
         return None;
     }
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (code, language, colors.keyword.to_string()).hash(&mut hasher);
+    (code, language).hash(&mut hasher);
     let key = hasher.finish();
-    if let Some(cached) = CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
-        return Some(cached);
-    }
-    let highlights = Rc::new(compute(code, language, colors)?);
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if cache.len() >= CACHE_LIMIT {
-            cache.clear();
+        // 自定义主题可只改变注释等单一颜色，不能只按关键字颜色命中缓存。
+        if cache
+            .palette
+            .as_ref()
+            .is_none_or(|(previous, _)| previous != colors)
+        {
+            *cache = Cache {
+                palette: Some((*colors, theme(colors))),
+                ..Cache::default()
+            };
         }
+        if let Some(cached) = cache.entries.get(&key) {
+            return Some(cached.clone());
+        }
+        let highlights = Rc::new(compute(code, language, &cache.palette.as_ref()?.1)?);
         cache.insert(key, highlights.clone());
-    });
-    Some(highlights)
+        Some(highlights)
+    })
 }
 
-fn compute(code: &str, language: &str, colors: &SyntaxColors) -> Option<Vec<(Range<usize>, Hsla)>> {
+fn compute(code: &str, language: &str, theme: &Theme) -> Option<Vec<(Range<usize>, Hsla)>> {
     let set = syntaxes();
     let syntax = set
         .find_syntax_by_token(language)
         .or_else(|| set.find_syntax_by_extension(language))?;
-    let theme = theme(colors);
-    let mut highlighter = HighlightLines::new(syntax, &theme);
+    let mut highlighter = HighlightLines::new(syntax, theme);
     let mut highlights = Vec::new();
     let mut offset = 0;
     for line in LinesWithEndings::from(code) {
@@ -187,6 +230,29 @@ fn to_hsla(color: SyntectColor) -> Hsla {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_only_the_comment_color_invalidates_the_cache() {
+        let mut colors = SyntaxColors::github_dark();
+        let render = |colors: &SyntaxColors| highlight("// note\n", Some("rust"), colors).unwrap();
+        let old = render(&colors);
+        assert!(Rc::ptr_eq(&old, &render(&colors)));
+        colors.comment = colors.keyword;
+        let new = render(&colors);
+        assert_ne!(old, new);
+        assert_eq!(new[0].1, colors.comment);
+    }
+
+    #[test]
+    fn large_streaming_blocks_evict_oldest_without_clearing_recent_results() {
+        let mut cache = Cache::default();
+        for key in 0..12 {
+            cache.insert(key, Rc::new(Vec::with_capacity(32768)));
+        }
+        assert!(cache.bytes <= MAX_CACHED_BYTES);
+        assert!(!cache.entries.contains_key(&0));
+        assert!(cache.entries.contains_key(&11));
+    }
 
     #[test]
     fn rust_keywords_strings_and_comments_get_colors() {

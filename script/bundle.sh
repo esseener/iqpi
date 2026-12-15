@@ -1,4 +1,8 @@
 #!/bin/sh
+# [INPUT]: Cargo 生成的 iqpi、Info.plist 和 AppIcon.icns。
+# [OUTPUT]: 生成含定稿图标的 macOS 应用包。
+# [POS]: 保留既有签名标识和包内程序路径。
+# [PROTOCOL]: Update this header on change, then check AGENTS.md
 # Builds the app bundle in target/release. Run it with `open` so macOS treats
 # the app as responsible for its plugins: permission prompts (microphone,
 # speech recognition) then name the app and use the descriptions in its
@@ -27,7 +31,7 @@ fi
 app="target/release/$name.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/pi-gpui "$app/Contents/MacOS/pi-gpui"
+cp target/release/iqpi "$app/Contents/MacOS/pi-gpui"
 # Built-in plugins travel inside the bundle, so the app never reads the
 # source tree (which may live in a folder macOS guards, like ~/Documents).
 if [ -d plugins ]; then
@@ -45,7 +49,7 @@ cp resources/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 # The bundled JetBrains Mono font is distributed under this license.
 cp assets/fonts/OFL.txt "$app/Contents/Resources/JetBrainsMono-OFL.txt"
 cp LICENSE "$app/Contents/Resources/LICENSE"
-script/third-party-licenses.sh target/release/pi-gpui \
+script/third-party-licenses.sh target/release/iqpi \
     "$app/Contents/Resources/THIRD_PARTY_LICENSES.txt"
 # The release is signed for distribution: hardened runtime and a secure
 # timestamp, as notarization requires. For the local build an ad-hoc

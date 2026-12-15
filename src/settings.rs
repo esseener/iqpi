@@ -1,3 +1,8 @@
+//! [INPUT]: JSONC 文件、Pi 更新提醒偏好、主题、语言和壁纸覆盖状态。
+//! [OUTPUT]: 更新全局设置。回复口吻在下一次启动会话时生效。
+//! [POS]: 转换配置文件与 GPUI 应用状态。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 //! App settings, as in Zed: a JSON file (comments and trailing commas
 //! allowed) is the source of truth. The app watches it and applies changes
 //! as soon as it is saved, so a person, the Settings page or a pi agent can
@@ -48,6 +53,10 @@ const DEFAULT_FILE: &str = r#"// iqpi settings.
   // languages folder.
   "language": "system",
 
+  // 只对本应用中新建或重载的会话追加个人助理口吻。已有自定义提示参数优先。
+  "assistant_voice": true,
+  "pi_update_reminders": true,
+
   // pi setups: a pi of its own for some projects, for example one agent
   // folder (accounts, settings, extensions) per Claude subscription. A
   // project that is in no setup runs on the default pi. Settings edits the
@@ -87,6 +96,8 @@ pub struct Settings {
     pub theme: String,
     /// `"system"` or a language code such as `"uk"` (see `i18n`).
     pub language: String,
+    pub assistant_voice: bool,
+    pub pi_update_reminders: bool,
     pub ui_font_family: SharedString,
     pub agent_font_size: f32,
     /// Widest the transcript column gets; `None` is the whole window.
@@ -107,6 +118,8 @@ impl Default for Settings {
         Self {
             theme: THEME_SYSTEM.to_string(),
             language: crate::i18n::SYSTEM.to_string(),
+            assistant_voice: true,
+            pi_update_reminders: true,
             ui_font_family: ".SystemUIFont".into(),
             agent_font_size: 14.,
             content_max_width: Some(DEFAULT_CONTENT_WIDTH),
@@ -153,6 +166,12 @@ impl Settings {
                 .map_or(defaults.theme, str::to_string),
             // Any code: the languages are looked up when it is applied.
             language: text("language", defaults.language.into()).to_string(),
+            assistant_voice: value["assistant_voice"]
+                .as_bool()
+                .unwrap_or(defaults.assistant_voice),
+            pi_update_reminders: value["pi_update_reminders"]
+                .as_bool()
+                .unwrap_or(defaults.pi_update_reminders),
             ui_font_family: text("ui_font_family", defaults.ui_font_family),
             agent_font_size: size("agent_font_size", defaults.agent_font_size),
             content_max_width: match &value["content_max_width"] {
@@ -586,14 +605,28 @@ pub fn apply_theme_for(appearance: gpui::WindowAppearance, cx: &mut App) {
 /// applies it right away.
 pub fn set(cx: &mut App, key: &str, value: Value) {
     let path = cx.global::<SettingsFile>().path.clone();
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|_| DEFAULT_FILE.to_string());
-    let updated = set_top_level_value(&text, key, &value);
-    if let Err(error) = std::fs::write(&path, updated) {
+    if let Err(error) = write_setting(&path, key, &value) {
         cx.global_mut::<SettingsFile>().error = Some(t!("settings-could-not-save", error = error));
         cx.refresh_windows();
         return;
     }
+    cx.global_mut::<SettingsFile>().modified = None;
     reload_if_changed(cx);
+}
+
+fn write_setting(path: &Path, key: &str, value: &Value) -> Result<(), String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => DEFAULT_FILE.to_string(),
+        Err(e) => return Err(e.to_string()),
+    };
+    parse(&text)?;
+    let updated = set_top_level_value(&text, key, value);
+    parse(&updated)?;
+    if updated != text {
+        crate::storage::write(path, updated.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn parse(text: &str) -> Result<Settings, String> {
@@ -814,6 +847,36 @@ fn value_end(bytes: &[u8], start: usize) -> Option<usize> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn assistant_voice_can_be_disabled_without_changing_launch_args() {
+        let original = r#"{"pi_setups":[],"custom":"keep"}"#;
+        assert!(parse(original).unwrap().assistant_voice);
+        let off = set_top_level_value(original, "assistant_voice", &json!(false));
+        assert!(!parse(&off).unwrap().assistant_voice);
+        assert_eq!(
+            serde_json::from_str::<Value>(&off).unwrap()["custom"],
+            "keep"
+        );
+    }
+
+    #[test]
+    fn update_reminders_default_on_and_can_be_disabled() {
+        assert!(parse("{}").unwrap().pi_update_reminders);
+        let off = set_top_level_value(DEFAULT_FILE, "pi_update_reminders", &json!(false));
+        assert!(!parse(&off).unwrap().pi_update_reminders);
+    }
+
+    #[test]
+    fn invalid_settings_are_not_replaced_by_defaults() {
+        let path = std::env::temp_dir().join(format!("iqpi-jsonc-{}.json", std::process::id()));
+        for bytes in [b"{ broken".as_slice(), b"[]", &[0xff, 0xff]] {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(write_setting(&path, "language", &json!("en")).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn default_file_parses_to_defaults() {

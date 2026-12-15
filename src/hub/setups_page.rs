@@ -1,3 +1,8 @@
+//! [INPUT]: 项目路径、启动配置和提供方状态。
+//! [OUTPUT]: 提供项目菜单中的重载和移除操作。切换、编辑启动配置。
+//! [POS]: 项目菜单与模型设置共用同一配置源。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 //! pi setups in the interface: the menu of a project that picks its setup,
 //! and the list of setups on the Settings page. See `crate::setups`.
 
@@ -7,7 +12,7 @@ use gpui::{
     AnyElement, App, Context, ElementId, Pixels, Point, SharedString, anchored, deferred, div, px,
 };
 
-use super::{HubView, InstallationState, OpenSettings, SETTINGS_FIELD_CONTEXT};
+use super::{HubView, InstallationState, SETTINGS_FIELD_CONTEXT, Section};
 use crate::settings::{self, Settings};
 use crate::setups::{self, PiSetup, SetupKey};
 use crate::text_input::TextInput;
@@ -103,7 +108,7 @@ impl HubView {
         self.write_setups(&setups::assign(&current, project, &key), cx);
     }
 
-    /// Right-click on a project: which pi it runs on.
+    /// 侧栏的更多按钮与右键共用此菜单。移除前再次核对项目是否在运行。
     pub(super) fn render_project_menu(
         &self,
         menu: &ProjectMenu,
@@ -146,48 +151,113 @@ impl HubView {
                     cx.notify();
                 }))
         });
+        let entry = self
+            .workspaces
+            .iter()
+            .find(|item| item.path == menu.project);
+        let running = entry.is_some_and(|item| item.has_running_chat(cx));
+        let can_reload = entry.is_some_and(|item| !item.chats.is_empty())
+            && !self.reloading.contains(&menu.project)
+            && self.pi_updating.is_none();
+        let action = |id: &'static str, icon: IconName, title: String, enabled: bool| {
+            h_flex()
+                .id(id)
+                .h(px(28.))
+                .px(px(8.))
+                .gap(px(8.))
+                .rounded(px(5.))
+                .when(enabled, |this| {
+                    this.cursor_pointer()
+                        .hover(|style| style.bg(colors.element_hover))
+                })
+                .when(!enabled, |this| this.opacity(0.5))
+                .child(Icon::new(icon).size(IconSize::XSmall))
+                .child(Label::new(title).size(LabelSize::Small).truncate())
+        };
+        let reload = action(
+            "project-reload",
+            IconName::Refresh,
+            t!("hub-reload-project"),
+            can_reload,
+        )
+        .when(can_reload, |item| {
+            item.on_click(cx.listener({
+                let project = menu.project.clone();
+                move |this, _, window, cx| {
+                    this.project_menu = None;
+                    this.reload_project_sessions(Some(project.clone()), window, cx);
+                    cx.notify();
+                }
+            }))
+        });
+        let remove = action(
+            "project-remove",
+            IconName::Close,
+            t!("hub-remove-project"),
+            !running,
+        )
+        .when(running, |item| {
+            item.tooltip(Tooltip::text(t!("hub-remove-while-running")))
+        })
+        .when(!running, |item| {
+            item.on_click(cx.listener({
+                let project = menu.project.clone();
+                move |this, _, _, cx| {
+                    this.project_menu = None;
+                    this.remove_workspace(&project, cx);
+                    cx.notify();
+                }
+            }))
+        });
+        let divider = || div().my(px(4.)).h(px(1.)).bg(colors.border);
         deferred(
-            anchored().position(menu.position).child(
-                v_flex()
-                    .id("project-menu")
-                    .w(px(220.))
-                    .p(px(4.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.elevated_surface_background)
-                    .shadow_lg()
-                    .occlude()
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.project_menu = None;
-                        cx.notify();
-                    }))
-                    .child(
-                        div().px(px(8.)).py(px(4.)).child(
-                            Label::new(t!("setups-menu-title"))
-                                .size(LabelSize::XSmall)
-                                .color(Color::Placeholder),
-                        ),
-                    )
-                    .children(items)
-                    .child(div().my(px(4.)).h(px(1.)).bg(colors.border_variant))
-                    .child(
-                        h_flex()
-                            .id("project-setups-manage")
-                            .h(px(28.))
-                            .px(px(8.))
-                            .gap(px(8.))
-                            .rounded(px(5.))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(colors.element_hover))
-                            .child(Icon::new(IconName::Settings).size(IconSize::XSmall))
-                            .child(Label::new(t!("setups-manage")).size(LabelSize::Small))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.project_menu = None;
-                                this.open_settings(&OpenSettings, window, cx);
-                            })),
-                    ),
-            ),
+            anchored()
+                .position(menu.position)
+                .snap_to_window_with_margin(px(8.))
+                .child(
+                    colors
+                        .popup_block(v_flex())
+                        .id("project-menu")
+                        .w(px(236.))
+                        .p(px(4.))
+                        .occlude()
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            this.project_menu = None;
+                            cx.notify();
+                        }))
+                        .child(reload)
+                        .child(divider())
+                        .child(
+                            div().px(px(8.)).py(px(4.)).child(
+                                Label::new(t!("setups-menu-title"))
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Placeholder),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .id("project-setup-list")
+                                .max_h(px(168.))
+                                .overflow_y_scroll()
+                                .children(items),
+                        )
+                        .child(
+                            action(
+                                "project-setups-manage",
+                                IconName::Settings,
+                                t!("setups-manage"),
+                                true,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.project_menu = None;
+                                    this.open_settings_at(Section::Setups, window, cx);
+                                },
+                            )),
+                        )
+                        .child(divider())
+                        .child(remove),
+                ),
         )
         .with_priority(1)
         .into_any_element()

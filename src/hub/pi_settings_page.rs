@@ -1,20 +1,16 @@
-//! Full Pi Engine Settings + Pi Package/Plugin Manager inside iqpi Settings.
-//!
-//! Lets the user configure every Pi CLI setting (for either iqpi's isolated
-//! `D:\iqpi\agent` or the terminal's global `~/.pi/agent`) and install/remove
-//! official or community Pi packages without ever opening a terminal.
+//! [INPUT]: PiScope、pi_config 与设置弹窗状态。
+//! [OUTPUT]: 按项目校验并保存字段，把本轮最后的即时选项发给同目录会话。
+//! [POS]: 内核页和包页共用配置。只同步可移植偏好。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
-use gpui::{AnyElement, Context, Entity, FontWeight, SharedString, Task, div, px};
+use gpui::{AnyElement, Context, Entity, SharedString, Task, px};
 use serde_json::{Value, json};
 
-use super::wallpaper_page::borderless_row;
-use super::{HubView, InstallationState, ReloadAllSessions, SETTINGS_FIELD_CONTEXT, SettingsPage};
-use crate::pi_config::{
-    self, BUILTIN_EXTENSIONS, BUILTIN_TOOLS, InstalledPackage, PiScope, RegistryPackage,
-};
+use super::{HubView, ReloadAllSessions, SettingsPage};
+use crate::pi_config::{self, PiScope, RegistryPackage};
 use crate::sessions;
 use crate::text_input::TextInput;
 use crate::ui::prelude::*;
@@ -28,6 +24,72 @@ struct FieldSpec {
 }
 
 const PI_TEXT_FIELDS: &[FieldSpec] = &[
+    FieldSpec {
+        id: "thinkingBudgets.minimal",
+        path: &["thinkingBudgets", "minimal"],
+        integer: true,
+        placeholder: "auto",
+    },
+    FieldSpec {
+        id: "thinkingBudgets.low",
+        path: &["thinkingBudgets", "low"],
+        integer: true,
+        placeholder: "auto",
+    },
+    FieldSpec {
+        id: "thinkingBudgets.medium",
+        path: &["thinkingBudgets", "medium"],
+        integer: true,
+        placeholder: "auto",
+    },
+    FieldSpec {
+        id: "thinkingBudgets.high",
+        path: &["thinkingBudgets", "high"],
+        integer: true,
+        placeholder: "auto",
+    },
+    FieldSpec {
+        id: "enabledModels",
+        path: &["enabledModels"],
+        integer: false,
+        placeholder: "provider/*, provider/model",
+    },
+    FieldSpec {
+        id: "theme",
+        path: &["theme"],
+        integer: false,
+        placeholder: "system",
+    },
+    FieldSpec {
+        id: "terminal.imageWidthCells",
+        path: &["terminal", "imageWidthCells"],
+        integer: true,
+        placeholder: "60",
+    },
+    FieldSpec {
+        id: "fullscreenWheelScrollLines",
+        path: &["fullscreenWheelScrollLines"],
+        integer: true,
+        placeholder: "auto",
+    },
+    FieldSpec {
+        id: "retry.provider.timeoutMs",
+        path: &["retry", "provider", "timeoutMs"],
+        integer: true,
+        placeholder: "auto",
+    },
+    FieldSpec {
+        id: "retry.provider.maxRetries",
+        path: &["retry", "provider", "maxRetries"],
+        integer: true,
+        placeholder: "0",
+    },
+    FieldSpec {
+        id: "retry.provider.maxRetryDelayMs",
+        path: &["retry", "provider", "maxRetryDelayMs"],
+        integer: true,
+        placeholder: "60000",
+    },
     FieldSpec {
         id: "defaultProvider",
         path: &["defaultProvider"],
@@ -140,29 +202,31 @@ const PI_TEXT_FIELDS: &[FieldSpec] = &[
 
 pub(super) struct PiSettingsState {
     pub scope: PiScope,
+    pub(super) project_scope: PiScope,
     pub path: Option<PathBuf>,
     pub json: Value,
     pub load_error: Option<String>,
-    pub open_subgroups: HashSet<&'static str>,
+    pub active_subgroup: &'static str,
     pub fields: HashMap<&'static str, Entity<TextInput>>,
     pub install_input: Entity<TextInput>,
     pub search_input: Entity<TextInput>,
     pub registry_results: Vec<RegistryPackage>,
     pub registry_loading: bool,
     pub registry_error: Option<String>,
-    pub registry_loaded_once: bool,
-    pub pkg_busy: Option<String>,
+    distinct_scopes: bool,
     pub pkg_message: Option<(String, bool)>,
-    pub _pkg_task: Task<()>,
     pub _search_task: Task<()>,
 }
 
 impl PiSettingsState {
-    pub fn new(cx: &mut Context<HubView>) -> Self {
-        let scope = PiScope::IqpiAgent;
-        let (path, json, load_error) = match pi_config::load_settings(scope) {
+    pub fn new(scope: PiScope, cx: &mut Context<HubView>) -> Self {
+        let (path, json, load_error) = match pi_config::load_settings(&scope) {
             Ok((p, v)) => (Some(p), v, None),
-            Err(e) => (scope.settings_path(), Value::Object(Default::default()), Some(e)),
+            Err(e) => (
+                scope.settings_path(),
+                Value::Object(Default::default()),
+                Some(e),
+            ),
         };
 
         let mut fields = HashMap::new();
@@ -172,43 +236,39 @@ impl PiSettingsState {
             let input = cx.new(|cx| {
                 let mut ti = TextInput::single_line(placeholder, cx);
                 ti.set_text(current, cx);
+                if spec.id == "httpProxy" {
+                    ti.set_masked(true, cx);
+                }
                 ti
             });
             fields.insert(spec.id, input);
         }
 
-        let install_input = cx.new(|cx| {
-            TextInput::single_line(t!("pi-pkg-install-placeholder"), cx)
-        });
-        let search_input = cx.new(|cx| {
-            TextInput::single_line(t!("pi-pkg-search-placeholder"), cx)
-        });
-
-        let mut open_subgroups = HashSet::new();
-        open_subgroups.insert("model");
+        let install_input =
+            cx.new(|cx| TextInput::single_line(t!("pi-pkg-install-placeholder"), cx));
+        let search_input = cx.new(|cx| TextInput::single_line(t!("pi-pkg-search-placeholder"), cx));
 
         Self {
+            project_scope: scope.clone(),
+            distinct_scopes: scope.has_distinct_scopes(),
             scope,
             path,
             json,
             load_error,
-            open_subgroups,
+            active_subgroup: "model",
             fields,
             install_input,
             search_input,
             registry_results: Vec::new(),
             registry_loading: false,
             registry_error: None,
-            registry_loaded_once: false,
-            pkg_busy: None,
             pkg_message: None,
-            _pkg_task: Task::ready(()),
             _search_task: Task::ready(()),
         }
     }
 
     pub fn reload_from_disk(&mut self, cx: &mut Context<HubView>) {
-        match pi_config::load_settings(self.scope) {
+        match pi_config::load_settings(&self.scope) {
             Ok((p, v)) => {
                 self.path = Some(p);
                 self.json = v;
@@ -216,6 +276,7 @@ impl PiSettingsState {
             }
             Err(e) => {
                 self.path = self.scope.settings_path();
+                self.json = json!({});
                 self.load_error = Some(e);
             }
         }
@@ -243,8 +304,91 @@ impl PiSettingsState {
     }
 }
 
+/// 只把 Pi 明确提供的四个运行中设置送到 RPC。其它设置保留在磁盘等待重载。
+fn live_setting(path: &[&str], value: Option<Value>) -> Option<Value> {
+    let value = value?;
+    match path {
+        ["steeringMode"] | ["followUpMode"]
+            if matches!(value.as_str(), Some("all" | "one-at-a-time")) =>
+        {
+            Some(
+                json!({"type":if path[0]=="steeringMode" {"set_steering_mode"}else{"set_follow_up_mode"},"mode":value}),
+            )
+        }
+        ["compaction", "enabled"] | ["retry", "enabled"] if value.is_boolean() => Some(
+            json!({"type":if path[0]=="retry" {"set_auto_retry"}else{"set_auto_compaction"},"enabled":value}),
+        ),
+        _ => None,
+    }
+}
+
+#[test]
+fn live_options_use_the_documented_rpc_types_only() {
+    for (key, cmd) in [
+        ("steeringMode", "set_steering_mode"),
+        ("followUpMode", "set_follow_up_mode"),
+    ] {
+        assert_eq!(
+            live_setting(&[key], Some(json!("all"))),
+            Some(json!({"type":cmd,"mode":"all"}))
+        );
+        assert!(live_setting(&[key], Some(json!("bad"))).is_none());
+    }
+    for (key, cmd) in [
+        ("compaction", "set_auto_compaction"),
+        ("retry", "set_auto_retry"),
+    ] {
+        assert_eq!(
+            live_setting(&[key, "enabled"], Some(json!(false))),
+            Some(json!({"type":cmd,"enabled":false}))
+        );
+        assert!(live_setting(&[key, "enabled"], Some(json!("true"))).is_none());
+    }
+    assert!(live_setting(&["defaultProjectTrust"], Some(json!("always"))).is_none());
+    assert!(live_setting(&["shellPath"], Some(json!("path"))).is_none());
+}
+
+fn parse_integer(id: &str, text: &str) -> Option<u64> {
+    let number = text.parse::<u64>().ok()?;
+    let range = match id {
+        "editorPaddingX" => 0..=3,
+        "autocompleteMaxVisible" => 3..=20,
+        "fullscreenWheelScrollLines" => 1..=100,
+        "terminal.imageWidthCells" => 1..=u32::MAX as u64,
+        _ => 0..=u32::MAX as u64,
+    };
+    range.contains(&number).then_some(number)
+}
+
+#[test]
+fn numeric_limits_match_the_pi_editor() {
+    for level in ["minimal", "low", "medium", "high"] {
+        let spec = PI_TEXT_FIELDS
+            .iter()
+            .find(|f| f.path == ["thinkingBudgets", level])
+            .unwrap();
+        assert!(spec.integer);
+        assert_eq!(parse_integer(spec.id, "4096"), Some(4096));
+        assert_eq!(parse_integer(spec.id, "-1"), None);
+    }
+    assert_eq!(parse_integer("editorPaddingX", "3"), Some(3));
+    assert_eq!(parse_integer("editorPaddingX", "4"), None);
+    assert_eq!(parse_integer("autocompleteMaxVisible", "2"), None);
+    assert_eq!(parse_integer("autocompleteMaxVisible", "20"), Some(20));
+    assert_eq!(parse_integer("autocompleteMaxVisible", "21"), None);
+    assert_eq!(parse_integer("retry.baseDelayMs", "-1"), None);
+    assert_eq!(parse_integer("fullscreenWheelScrollLines", "101"), None);
+    assert_eq!(parse_integer("fullscreenWheelScrollLines", "1"), Some(1));
+    assert_eq!(parse_integer("terminal.imageWidthCells", "0"), None);
+}
+
 fn value_to_field_text(val: Option<&Value>) -> String {
     match val {
+        Some(Value::Array(entries)) => entries
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", "),
         Some(Value::String(s)) => s.clone(),
         Some(Value::Number(n)) => n.to_string(),
         Some(Value::Bool(b)) => b.to_string(),
@@ -253,21 +397,79 @@ fn value_to_field_text(val: Option<&Value>) -> String {
 }
 
 impl HubView {
+    pub(super) fn current_pi_scope(&self, cx: &gpui::App) -> PiScope {
+        let key = self.viewed_setup(cx);
+        let launch = crate::settings::Settings::get(cx).launch(&key);
+        PiScope::for_project(
+            key.as_ref().map(|s| s.as_ref()),
+            &launch,
+            self.viewed_project(cx).as_deref(),
+        )
+    }
+
+    pub(super) fn follow_pi_scope(&mut self, cx: &mut Context<Self>) {
+        let selected = self.current_pi_scope(cx);
+        if let Some(page) = &mut self.settings_page
+            && page.pi.project_scope != selected
+        {
+            page.pi.project_scope = selected.clone();
+            page.pi.distinct_scopes = selected.has_distinct_scopes();
+            page.pi.switch_scope(selected, cx);
+        }
+    }
+
     pub(super) fn set_pi_setting(
         &mut self,
-        path: &'static [&'static str],
+        path: &[&str],
         value: Option<Value>,
         cx: &mut Context<Self>,
     ) {
         let Some(page) = &mut self.settings_page else {
             return;
         };
-        let scope = page.pi.scope;
-        match pi_config::update_setting(scope, path, value) {
+        let scope = page.pi.scope.clone();
+        if pi_config::get_nested(&page.pi.json, path) == value.as_ref() {
+            return;
+        }
+        match pi_config::update_setting(&scope, path, value.clone()) {
             Ok(updated) => {
                 page.pi.json = updated;
                 page.pi.load_error = None;
                 page.pi.sync_field_inputs(cx);
+                if path == ["hideThinkingBlock"]
+                    && let Some(directory) = scope.agent_dir()
+                {
+                    let hidden = value == Some(Value::Bool(true));
+                    for chat in self.open_chats() {
+                        chat.update(cx, |view, cx| {
+                            view.set_hidden_thoughts(&directory, hidden, cx)
+                        });
+                    }
+                } else if let Some(command) = live_setting(path, value.clone())
+                    && let Some(directory) = scope.agent_dir()
+                {
+                    // Pi 收到指令还会写盘。跳过同一轮已被撤销或替换的值。
+                    let key = path.join(".");
+                    let hub = cx.weak_entity();
+                    cx.defer(move |app| {
+                        let _ = hub.update(app, |this, cx| {
+                            if let Some(page) = &this.settings_page
+                                && page.pi.scope == scope
+                                && pi_config::get_nested(
+                                    &page.pi.json,
+                                    &key.split('.').collect::<Vec<_>>(),
+                                ) != value.as_ref()
+                            {
+                                return;
+                            }
+                            for chat in this.open_chats() {
+                                chat.update(cx, |view, cx| {
+                                    view.apply_live_setting(&directory, &command, cx)
+                                });
+                            }
+                        });
+                    });
+                }
             }
             Err(err) => {
                 page.pi.load_error = Some(err);
@@ -286,65 +488,64 @@ impl HubView {
         let Some(input) = page.pi.fields.get(id) else {
             return;
         };
-        let raw = input.read(cx).text().trim().to_string();
-        if raw.is_empty() {
+        // GPUI 会向每个框分发外部按下事件。只提交真正发生变化的字段。
+        let raw = input.read(cx).text();
+        let stored = value_to_field_text(pi_config::get_nested(&page.pi.json, spec.path));
+        if raw.as_ref() == stored {
+            return;
+        }
+        let raw = raw.trim();
+        if raw.is_empty() || (id == "fullscreenWheelScrollLines" && raw == "auto") {
             self.set_pi_setting(spec.path, None, cx);
             return;
         }
-        if spec.integer {
-            match raw.parse::<u64>() {
-                Ok(n) => self.set_pi_setting(spec.path, Some(json!(n)), cx),
-                Err(_) => {
-                    // Revert invalid integer input to stored value.
-                    if let Some(page) = &self.settings_page {
-                        let stored =
-                            value_to_field_text(pi_config::get_nested(&page.pi.json, spec.path));
-                        if let Some(input) = page.pi.fields.get(id) {
-                            input.update(cx, |ti, cx| ti.set_text(stored, cx));
-                        }
-                    }
+        if id == "enabledModels" {
+            let entries = raw
+                .split([',', '，'])
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .collect::<Vec<_>>();
+            self.set_pi_setting(spec.path, (!entries.is_empty()).then(|| json!(entries)), cx);
+        } else if spec.integer {
+            match parse_integer(id, raw) {
+                Some(n) => self.set_pi_setting(spec.path, Some(json!(n)), cx),
+                None => {
+                    input.update(cx, |ti, cx| ti.set_text(stored, cx));
+                    self.notice = Some((t!("pi-cfg-invalid-number", field = id), Color::Warning));
                     cx.notify();
                 }
             }
         } else {
-            self.set_pi_setting(spec.path, Some(Value::String(raw)), cx);
+            self.set_pi_setting(spec.path, Some(Value::String(raw.to_owned())), cx);
         }
     }
 
     pub(super) fn toggle_pi_tool(&mut self, tool: &'static str, cx: &mut Context<Self>) {
-        let Some(page) = &mut self.settings_page else {
-            return;
-        };
-        let scope = page.pi.scope;
-        match pi_config::load_settings(scope) {
-            Ok((path, mut root)) => {
-                pi_config::toggle_tool(&mut root, tool);
-                if let Err(err) = pi_config::save_settings(&path, &root) {
-                    page.pi.load_error = Some(err);
-                } else {
-                    page.pi.json = root;
-                    page.pi.load_error = None;
-                }
-            }
-            Err(err) => page.pi.load_error = Some(err),
-        }
-        cx.notify();
+        self.edit_pi_selection(|root| pi_config::toggle_tool(root, tool), cx);
     }
 
     pub(super) fn toggle_pi_builtin_ext(&mut self, builtin: &'static str, cx: &mut Context<Self>) {
+        self.edit_pi_selection(
+            |root| pi_config::toggle_builtin_extension(root, builtin),
+            cx,
+        );
+    }
+
+    fn edit_pi_selection(
+        &mut self,
+        change: impl FnOnce(&mut Value) -> Result<(), String>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(page) = &mut self.settings_page else {
             return;
         };
-        let scope = page.pi.scope;
-        match pi_config::load_settings(scope) {
-            Ok((path, mut root)) => {
-                pi_config::toggle_builtin_extension(&mut root, builtin);
-                if let Err(err) = pi_config::save_settings(&path, &root) {
-                    page.pi.load_error = Some(err);
-                } else {
-                    page.pi.json = root;
-                    page.pi.load_error = None;
-                }
+        match pi_config::edit_settings(&page.pi.scope, |root| {
+            change(root)?;
+            Ok(true)
+        }) {
+            Ok(updated) => {
+                page.pi.json = updated;
+                page.pi.load_error = None;
             }
             Err(err) => page.pi.load_error = Some(err),
         }
@@ -355,21 +556,15 @@ impl HubView {
         let Some(page) = &mut self.settings_page else {
             return;
         };
-        let from = page.pi.scope;
+        let from = &page.pi.scope;
         let to = match from {
-            PiScope::IqpiAgent => PiScope::TerminalGlobal,
-            PiScope::TerminalGlobal => PiScope::IqpiAgent,
+            PiScope::IqpiAgent | PiScope::Setup { .. } => &PiScope::TerminalGlobal,
+            PiScope::TerminalGlobal => &page.pi.project_scope,
         };
         match pi_config::sync_preferences(from, to) {
             Ok(()) => {
-                let target_label = match to {
-                    PiScope::IqpiAgent => t!("pi-scope-iqpi"),
-                    PiScope::TerminalGlobal => t!("pi-scope-terminal"),
-                };
-                self.notice = Some((
-                    t!("pi-cfg-synced", target = target_label),
-                    Color::Success,
-                ));
+                let target_label = to.label();
+                self.notice = Some((t!("pi-cfg-synced", target = target_label), Color::Success));
             }
             Err(err) => {
                 self.notice = Some((err, Color::Error));
@@ -378,203 +573,7 @@ impl HubView {
         cx.notify();
     }
 
-    fn default_pi_installation(&self) -> Option<crate::pi::Installation> {
-        match self.setups.get(&None).map(|s| &s.installation) {
-            Some(InstallationState::Ready(install)) => Some(install.clone()),
-            _ => None,
-        }
-    }
-
-    pub(super) fn run_pi_package_install(&mut self, source: String, cx: &mut Context<Self>) {
-        let source = source.trim().to_string();
-        if source.is_empty() {
-            return;
-        }
-        let Some(install) = self.default_pi_installation() else {
-            if let Some(page) = &mut self.settings_page {
-                page.pi.pkg_message = Some((t!("pi-not-found"), true));
-            }
-            cx.notify();
-            return;
-        };
-        let Some(page) = &mut self.settings_page else {
-            return;
-        };
-        let scope = page.pi.scope;
-        page.pi.pkg_busy = Some(t!("pi-pkg-installing", source = source.clone()));
-        page.pi.pkg_message = None;
-        let src_clone = source.clone();
-        let work = cx.background_spawn(async move {
-            pi_config::run_install_package(&install, scope, &src_clone)
-        });
-        page.pi._pkg_task = cx.spawn(async move |this, cx| {
-            let result = work.await;
-            this.update(cx, |this, cx| {
-                if let Some(page) = &mut this.settings_page {
-                    page.pi.pkg_busy = None;
-                    page.pi.reload_from_disk(cx);
-                    match result {
-                        Ok(out) => {
-                            page.pi.install_input.update(cx, |ti, cx| ti.set_text("", cx));
-                            let summary = if out.is_empty() {
-                                t!("pi-pkg-installed", source = source)
-                            } else {
-                                format!("{} — {}", t!("pi-pkg-installed", source = source), sessions::one_line(&out, 110))
-                            };
-                            page.pi.pkg_message = Some((summary, false));
-                        }
-                        Err(err) => {
-                            page.pi.pkg_message = Some((sessions::one_line(&err, 160), true));
-                        }
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        });
-        cx.notify();
-    }
-
-    pub(super) fn run_pi_package_remove(&mut self, source: String, cx: &mut Context<Self>) {
-        let Some(install) = self.default_pi_installation() else {
-            if let Some(page) = &mut self.settings_page {
-                page.pi.pkg_message = Some((t!("pi-not-found"), true));
-            }
-            cx.notify();
-            return;
-        };
-        let Some(page) = &mut self.settings_page else {
-            return;
-        };
-        let scope = page.pi.scope;
-        page.pi.pkg_busy = Some(t!("pi-pkg-removing", source = source.clone()));
-        page.pi.pkg_message = None;
-        let src_clone = source.clone();
-        let work = cx.background_spawn(async move {
-            pi_config::run_remove_package(&install, scope, &src_clone)
-        });
-        page.pi._pkg_task = cx.spawn(async move |this, cx| {
-            let result = work.await;
-            this.update(cx, |this, cx| {
-                if let Some(page) = &mut this.settings_page {
-                    page.pi.pkg_busy = None;
-                    page.pi.reload_from_disk(cx);
-                    match result {
-                        Ok(_) => {
-                            page.pi.pkg_message =
-                                Some((t!("pi-pkg-removed", source = source), false));
-                        }
-                        Err(err) => {
-                            page.pi.pkg_message = Some((sessions::one_line(&err, 160), true));
-                        }
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        });
-        cx.notify();
-    }
-
-    pub(super) fn run_pi_packages_update(&mut self, cx: &mut Context<Self>) {
-        let Some(install) = self.default_pi_installation() else {
-            return;
-        };
-        let Some(page) = &mut self.settings_page else {
-            return;
-        };
-        let scope = page.pi.scope;
-        page.pi.pkg_busy = Some(t!("pi-pkg-updating"));
-        page.pi.pkg_message = None;
-        let work = cx.background_spawn(async move {
-            pi_config::run_update_packages(&install, scope)
-        });
-        page.pi._pkg_task = cx.spawn(async move |this, cx| {
-            let result = work.await;
-            this.update(cx, |this, cx| {
-                if let Some(page) = &mut this.settings_page {
-                    page.pi.pkg_busy = None;
-                    page.pi.reload_from_disk(cx);
-                    match result {
-                        Ok(out) => {
-                            let msg = if out.is_empty() {
-                                t!("pi-pkg-updated")
-                            } else {
-                                sessions::one_line(&out, 140)
-                            };
-                            page.pi.pkg_message = Some((msg, false));
-                        }
-                        Err(err) => {
-                            page.pi.pkg_message = Some((sessions::one_line(&err, 160), true));
-                        }
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        });
-        cx.notify();
-    }
-
-    pub(super) fn prompt_local_pi_package(&mut self, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(t!("pi-pkg-pick-local").into()),
-        });
-        self._prompt_task = cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = paths.await
-                && let Some(dir) = paths.into_iter().next()
-            {
-                this.update(cx, |this, cx| {
-                    this.run_pi_package_install(dir.display().to_string(), cx);
-                })
-                .ok();
-            }
-        });
-    }
-
-    pub(super) fn search_pi_registry(&mut self, query: Option<String>, cx: &mut Context<Self>) {
-        let Some(page) = &mut self.settings_page else {
-            return;
-        };
-        let q = match query {
-            Some(q) => {
-                page.pi
-                    .search_input
-                    .update(cx, |ti, cx| ti.set_text(q.clone(), cx));
-                q
-            }
-            None => page.pi.search_input.read(cx).text().trim().to_string(),
-        };
-        page.pi.registry_loading = true;
-        page.pi.registry_error = None;
-        page.pi.registry_loaded_once = true;
-        let work = cx.background_spawn(async move { pi_config::search_official_packages(&q) });
-        page.pi._search_task = cx.spawn(async move |this, cx| {
-            let result = work.await;
-            this.update(cx, |this, cx| {
-                if let Some(page) = &mut this.settings_page {
-                    page.pi.registry_loading = false;
-                    match result {
-                        Ok(list) => {
-                            page.pi.registry_results = list;
-                            page.pi.registry_error = None;
-                        }
-                        Err(err) => {
-                            page.pi.registry_error = Some(err);
-                        }
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        });
-        cx.notify();
-    }
-
-    fn render_scope_bar(
+    pub(super) fn render_scope_bar(
         &self,
         page: &SettingsPage,
         id_prefix: &'static str,
@@ -582,17 +581,17 @@ impl HubView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = cx.theme().colors.clone();
-        let scope = page.pi.scope;
+        let scope = &page.pi.scope;
         let path_text = page
             .pi
             .path
             .as_deref()
             .map(sessions::display_path)
             .unwrap_or_default();
-        let distinct = PiScope::has_distinct_scopes();
+        let distinct = page.pi.distinct_scopes;
 
         let scope_btn = |suffix: &'static str, label: String, target: PiScope| {
-            let active = scope == target;
+            let active = scope == &target;
             Button::new(
                 gpui::ElementId::Name(format!("{id_prefix}-scope-{suffix}").into()),
                 label,
@@ -604,16 +603,20 @@ impl HubView {
                 ButtonStyle::Subtle
             })
             .toggle_state(active)
+            .disabled(self.package_job.is_some())
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(page) = &mut this.settings_page {
-                    page.pi.switch_scope(target, cx);
+                    page.pi.switch_scope(target.clone(), cx);
                     cx.notify();
                 }
             }))
         };
 
         let other_label = match scope {
-            PiScope::IqpiAgent => t!("pi-cfg-sync-to-terminal"),
+            PiScope::IqpiAgent | PiScope::Setup { .. } => t!("pi-cfg-sync-to-terminal"),
+            PiScope::TerminalGlobal if matches!(page.pi.project_scope, PiScope::Setup { .. }) => {
+                t!("pi-cfg-sync-profile", name = page.pi.project_scope.label())
+            }
             PiScope::TerminalGlobal => t!("pi-cfg-sync-to-iqpi"),
         };
 
@@ -635,7 +638,11 @@ impl HubView {
                     .child(
                         h_flex()
                             .gap(px(4.))
-                            .child(scope_btn("iqpi", t!("pi-scope-iqpi"), PiScope::IqpiAgent))
+                            .child(scope_btn(
+                                "iqpi",
+                                page.pi.project_scope.label(),
+                                page.pi.project_scope.clone(),
+                            ))
                             .when(distinct, |this| {
                                 this.child(scope_btn(
                                     "term",
@@ -664,16 +671,16 @@ impl HubView {
                             .when(show_sync && distinct, |this| {
                                 this.child(
                                     Button::new(
-                                        gpui::ElementId::Name(
-                                            format!("{id_prefix}-sync").into(),
-                                        ),
+                                        gpui::ElementId::Name(format!("{id_prefix}-sync").into()),
                                         other_label,
                                     )
                                     .size(ButtonSize::Compact)
                                     .style(ButtonStyle::Subtle)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.sync_pi_settings_to_other_scope(cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.sync_pi_settings_to_other_scope(cx);
+                                        },
+                                    )),
                                 )
                             })
                             .child(
@@ -684,12 +691,14 @@ impl HubView {
                                 .icon(IconName::Refresh)
                                 .size(ButtonSize::Compact)
                                 .style(ButtonStyle::Subtle)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    if let Some(page) = &mut this.settings_page {
-                                        page.pi.reload_from_disk(cx);
-                                    }
-                                    this.reload_all_sessions(&ReloadAllSessions, window, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        if let Some(page) = &mut this.settings_page {
+                                            page.pi.reload_from_disk(cx);
+                                        }
+                                        this.reload_all_sessions(&ReloadAllSessions, window, cx);
+                                    },
+                                )),
                             ),
                     ),
             )
@@ -699,1193 +708,5 @@ impl HubView {
                     .color(Color::Muted),
             )
             .into_any_element()
-    }
-
-    pub(super) fn render_pi_engine_section(
-        &self,
-        page: &SettingsPage,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let colors = cx.theme().colors.clone();
-        let json = &page.pi.json;
-        let sub_bg = if colors.is_wallpaper_mode() {
-            gpui::rgba(0xffffff09).into()
-        } else {
-            colors.element_background
-        };
-
-        let mut elements: Vec<AnyElement> = Vec::new();
-        elements.push(self.render_scope_bar(page, "pi-cfg", true, cx));
-
-        if let Some(err) = &page.pi.load_error {
-            elements.push(
-                h_flex()
-                    .gap(px(8.))
-                    .px(px(10.))
-                    .py(px(6.))
-                    .rounded(px(6.))
-                    .bg(colors.error_background)
-                    .child(
-                        Icon::new(IconName::Warning)
-                            .size(IconSize::XSmall)
-                            .color(Color::Error),
-                    )
-                    .child(Label::new(err.clone()).size(LabelSize::Small))
-                    .into_any_element(),
-            );
-        }
-
-        // Helpers for clean borderless controls.
-        let toggle = |id: &'static str,
-                      path: &'static [&'static str],
-                      default_val: bool,
-                      cx: &mut Context<Self>| {
-            let current = pi_config::get_nested(json, path)
-                .and_then(Value::as_bool)
-                .unwrap_or(default_val);
-            h_flex()
-                .gap(px(4.))
-                .child(
-                    Button::new(
-                        gpui::ElementId::Name(format!("pi-t-{id}-on").into()),
-                        t!("wallpaper-on"),
-                    )
-                    .size(ButtonSize::Compact)
-                    .style(if current {
-                        ButtonStyle::Filled
-                    } else {
-                        ButtonStyle::Subtle
-                    })
-                    .toggle_state(current)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_pi_setting(path, Some(Value::Bool(true)), cx);
-                    })),
-                )
-                .child(
-                    Button::new(
-                        gpui::ElementId::Name(format!("pi-t-{id}-off").into()),
-                        t!("wallpaper-off"),
-                    )
-                    .size(ButtonSize::Compact)
-                    .style(if !current {
-                        ButtonStyle::Filled
-                    } else {
-                        ButtonStyle::Subtle
-                    })
-                    .toggle_state(!current)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_pi_setting(path, Some(Value::Bool(false)), cx);
-                    })),
-                )
-                .into_any_element()
-        };
-
-        let choices = |id: &'static str,
-                       path: &'static [&'static str],
-                       default_key: &'static str,
-                       options: &[(&'static str, String)],
-                       cx: &mut Context<Self>| {
-            let current = pi_config::get_nested(json, path)
-                .and_then(Value::as_str)
-                .unwrap_or(default_key);
-            h_flex()
-                .gap(px(4.))
-                .flex_wrap()
-                .children(options.iter().map(|(key, label)| {
-                    let key = *key;
-                    let active = current == key;
-                    Button::new(
-                        gpui::ElementId::Name(format!("pi-c-{id}-{key}").into()),
-                        label.clone(),
-                    )
-                    .size(ButtonSize::Compact)
-                    .style(if active {
-                        ButtonStyle::Filled
-                    } else {
-                        ButtonStyle::Subtle
-                    })
-                    .toggle_state(active)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_pi_setting(path, Some(Value::String(key.to_string())), cx);
-                    }))
-                }))
-                .into_any_element()
-        };
-
-        let text_box = |id: &'static str, width: f32, cx: &mut Context<Self>| {
-            let input = page.pi.fields.get(id).cloned();
-            div()
-                .w(px(width))
-                .rounded(px(6.))
-                .bg(sub_bg)
-                .key_context(SETTINGS_FIELD_CONTEXT)
-                .on_action(cx.listener(move |this, _: &crate::chat::Submit, _, cx| {
-                    this.commit_pi_text_field(id, cx);
-                }))
-                .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
-                    this.commit_pi_text_field(id, cx);
-                }))
-                .children(input)
-                .into_any_element()
-        };
-
-        // Helper for nested collapsible Pi sub-groups.
-        let subgroup = |key: &'static str,
-                        title: String,
-                        body: Vec<AnyElement>,
-                        cx: &mut Context<Self>| {
-            let open = page.pi.open_subgroups.contains(key);
-            v_flex()
-                .w_full()
-                .rounded(px(8.))
-                .bg(sub_bg)
-                .child(
-                    h_flex()
-                        .id(gpui::ElementId::Name(format!("pi-sub-{key}").into()))
-                        .w_full()
-                        .px(px(10.))
-                        .py(px(8.))
-                        .justify_between()
-                        .cursor_pointer()
-                        .rounded(px(8.))
-                        .hover(|style| style.bg(colors.ghost_element_hover))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(p) = &mut this.settings_page {
-                                if !p.pi.open_subgroups.remove(key) {
-                                    p.pi.open_subgroups.insert(key);
-                                }
-                                cx.notify();
-                            }
-                        }))
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(title),
-                        )
-                        .child(
-                            Icon::new(if open {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            })
-                            .size(IconSize::XSmall)
-                            .color(Color::Muted),
-                        ),
-                )
-                .when(open, |this| {
-                    this.child(v_flex().px(px(8.)).pb(px(8.)).gap(px(2.)).children(body))
-                })
-                .into_any_element()
-        };
-
-        // 1. Model & Thinking
-        let model_rows = vec![
-            borderless_row(
-                t!("pi-s-default-provider"),
-                t!("pi-s-default-provider-desc"),
-                text_box("defaultProvider", 220., cx),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-default-model"),
-                t!("pi-s-default-model-desc"),
-                text_box("defaultModel", 220., cx),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-thinking-level"),
-                t!("pi-s-thinking-level-desc"),
-                choices(
-                    "thinking",
-                    &["defaultThinkingLevel"],
-                    "medium",
-                    &[
-                        ("off", "off".into()),
-                        ("minimal", "minimal".into()),
-                        ("low", "low".into()),
-                        ("medium", "medium".into()),
-                        ("high", "high".into()),
-                        ("xhigh", "xhigh".into()),
-                        ("max", "max".into()),
-                    ],
-                    cx,
-                ),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-hide-thinking"),
-                t!("pi-s-hide-thinking-desc"),
-                toggle("hide-thinking", &["hideThinkingBlock"], false, cx),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-cache-warming"),
-                t!("pi-s-cache-warming-desc"),
-                choices(
-                    "cache-warming",
-                    &["cacheWarming"],
-                    "idle",
-                    &[
-                        ("off", t!("wallpaper-off")),
-                        ("streaming", t!("pi-opt-streaming")),
-                        ("idle", t!("pi-opt-idle")),
-                    ],
-                    cx,
-                ),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-notice-cache-misses"),
-                t!("pi-s-notice-cache-misses-desc"),
-                toggle("notice-cache-misses", &["notices", "cacheMisses"], false, cx),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-notice-compaction"),
-                t!("pi-s-notice-compaction-desc"),
-                toggle("notice-compaction", &["notices", "compactionCosts"], false, cx),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-notice-reasoning-drops"),
-                t!("pi-s-notice-reasoning-drops-desc"),
-                toggle("notice-reasoning", &["notices", "reasoningDrops"], false, cx),
-            )
-            .into_any_element(),
-        ];
-        elements.push(subgroup("model", t!("pi-sub-model"), model_rows, cx));
-
-        // 2. Tools & Interaction
-        let active_tools = pi_config::resolved_tools(json);
-        let tools_grid = h_flex()
-            .gap(px(4.))
-            .flex_wrap()
-            .max_w(px(340.))
-            .justify_end()
-            .children(BUILTIN_TOOLS.iter().map(|&tool| {
-                let active = active_tools.iter().any(|t| t == tool);
-                Button::new(gpui::ElementId::Name(format!("pi-tool-{tool}").into()), tool)
-                    .size(ButtonSize::Compact)
-                    .style(if active {
-                        ButtonStyle::Filled
-                    } else {
-                        ButtonStyle::Subtle
-                    })
-                    .toggle_state(active)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_pi_tool(tool, cx);
-                    }))
-            }))
-            .into_any_element();
-
-        let tools_rows = vec![
-            borderless_row(
-                t!("pi-s-default-tools"),
-                t!("pi-s-default-tools-desc"),
-                tools_grid,
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-steering-mode"),
-                t!("pi-s-steering-mode-desc"),
-                choices(
-                    "steering",
-                    &["steeringMode"],
-                    "one-at-a-time",
-                    &[
-                        ("one-at-a-time", t!("pi-opt-one-at-a-time")),
-                        ("all", t!("pi-opt-all")),
-                    ],
-                    cx,
-                ),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-followup-mode"),
-                t!("pi-s-followup-mode-desc"),
-                choices(
-                    "followup",
-                    &["followUpMode"],
-                    "one-at-a-time",
-                    &[
-                        ("one-at-a-time", t!("pi-opt-one-at-a-time")),
-                        ("all", t!("pi-opt-all")),
-                    ],
-                    cx,
-                ),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-project-trust"),
-                t!("pi-s-project-trust-desc"),
-                choices(
-                    "trust",
-                    &["defaultProjectTrust"],
-                    "ask",
-                    &[
-                        ("ask", t!("pi-opt-ask")),
-                        ("always", t!("pi-opt-always")),
-                        ("never", t!("pi-opt-never")),
-                    ],
-                    cx,
-                ),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-double-esc"),
-                t!("pi-s-double-esc-desc"),
-                choices(
-                    "double-esc",
-                    &["doubleEscapeAction"],
-                    "tree",
-                    &[
-                        ("tree", "tree".into()),
-                        ("fork", "fork".into()),
-                        ("none", "none".into()),
-                    ],
-                    cx,
-                ),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-codemode-mode"),
-                t!("pi-s-codemode-mode-desc"),
-                choices(
-                    "codemode",
-                    &["codemode", "mode"],
-                    "on",
-                    &[("on", "on".into()), ("only", "only".into())],
-                    cx,
-                ),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-codemode-budget"),
-                t!("pi-s-codemode-budget-desc"),
-                text_box("codemode.inlineBudget", 110., cx),
-            )
-            .into_any_element(),
-        ];
-        elements.push(subgroup("tools", t!("pi-sub-tools"), tools_rows, cx));
-
-        // 3. Sessions & Compaction
-        let compaction_rows = vec![
-            borderless_row(
-                t!("pi-s-compaction-enabled"),
-                t!("pi-s-compaction-enabled-desc"),
-                toggle("compaction-on", &["compaction", "enabled"], true, cx),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-compaction-reserve"),
-                t!("pi-s-compaction-reserve-desc"),
-                text_box("compaction.reserveTokens", 120., cx),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-compaction-keep"),
-                t!("pi-s-compaction-keep-desc"),
-                text_box("compaction.keepRecentTokens", 120., cx),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-branch-reserve"),
-                t!("pi-s-branch-reserve-desc"),
-                text_box("branchSummary.reserveTokens", 120., cx),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-branch-skip"),
-                t!("pi-s-branch-skip-desc"),
-                toggle("branch-skip", &["branchSummary", "skipPrompt"], false, cx),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-share-dest"),
-                t!("pi-s-share-dest-desc"),
-                choices(
-                    "share-dest",
-                    &["sessionShareDestination"],
-                    "auto",
-                    &[
-                        ("auto", "auto".into()),
-                        ("gist", "gist".into()),
-                        ("radius", "radius".into()),
-                    ],
-                    cx,
-                ),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-session-dir"),
-                t!("pi-s-session-dir-desc"),
-                text_box("sessionDir", 220., cx),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-external-editor"),
-                t!("pi-s-external-editor-desc"),
-                text_box("externalEditor", 180., cx),
-            )
-            .into_any_element(),
-        ];
-        elements.push(subgroup("sessions", t!("pi-sub-sessions"), compaction_rows, cx));
-
-        // 4. Terminal & Display (direct control of terminal Pi!)
-        let quiet_current = match pi_config::get_nested(json, &["quietStartup"]) {
-            Some(Value::Bool(true)) => "true",
-            Some(Value::String(s)) if s == "header" => "header",
-            _ => "false",
-        };
-        let quiet_control = h_flex()
-            .gap(px(4.))
-            .children([
-                ("false", t!("wallpaper-off"), json!(false)),
-                ("header", t!("pi-opt-header-only"), json!("header")),
-                ("true", t!("wallpaper-on"), json!(true)),
-            ].into_iter().map(|(key, label, val)| {
-                let active = quiet_current == key;
-                Button::new(gpui::ElementId::Name(format!("pi-quiet-{key}").into()), label)
-                    .size(ButtonSize::Compact)
-                    .style(if active {
-                        ButtonStyle::Filled
-                    } else {
-                        ButtonStyle::Subtle
-                    })
-                    .toggle_state(active)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_pi_setting(&["quietStartup"], Some(val.clone()), cx);
-                    }))
-            }))
-            .into_any_element();
-
-        let output_pad = pi_config::get_nested(json, &["outputPad"])
-            .and_then(Value::as_u64)
-            .unwrap_or(1);
-        let output_pad_control = h_flex()
-            .gap(px(4.))
-            .children([0u64, 1u64].into_iter().map(|n| {
-                let active = output_pad == n;
-                Button::new(gpui::ElementId::Name(format!("pi-outpad-{n}").into()), n.to_string())
-                    .size(ButtonSize::Compact)
-                    .style(if active {
-                        ButtonStyle::Filled
-                    } else {
-                        ButtonStyle::Subtle
-                    })
-                    .toggle_state(active)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_pi_setting(&["outputPad"], Some(json!(n)), cx);
-                    }))
-            }))
-            .into_any_element();
-
-        let terminal_rows = vec![
-            borderless_row(
-                t!("pi-s-tui-mode"),
-                t!("pi-s-tui-mode-desc"),
-                choices(
-                    "tui-mode",
-                    &["tuiMode"],
-                    "fullscreen",
-                    &[
-                        ("fullscreen", "fullscreen".into()),
-                        ("regular", "regular".into()),
-                    ],
-                    cx,
-                ),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-quiet-startup"),
-                t!("pi-s-quiet-startup-desc"),
-                quiet_control,
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-hw-cursor"),
-                t!("pi-s-hw-cursor-desc"),
-                toggle("hw-cursor", &["showHardwareCursor"], false, cx),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-fs-copy"),
-                t!("pi-s-fs-copy-desc"),
-                toggle("fs-copy", &["fullscreenCopyOnSelect"], true, cx),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-fs-scrollbar"),
-                t!("pi-s-fs-scrollbar-desc"),
-                choices(
-                    "fs-scroll",
-                    &["fullscreenScrollbar"],
-                    "auto",
-                    &[
-                        ("auto", "auto".into()),
-                        ("always", "always".into()),
-                        ("hidden", "hidden".into()),
-                    ],
-                    cx,
-                ),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-fs-exit"),
-                t!("pi-s-fs-exit-desc"),
-                choices(
-                    "fs-exit",
-                    &["fullscreenExitOutput"],
-                    "transcript",
-                    &[
-                        ("transcript", "transcript".into()),
-                        ("resume-hint", "resume-hint".into()),
-                    ],
-                    cx,
-                ),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-autocomplete-max"),
-                t!("pi-s-autocomplete-max-desc"),
-                text_box("autocompleteMaxVisible", 90., cx),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-editor-pad-x"),
-                t!("pi-s-editor-pad-x-desc"),
-                text_box("editorPaddingX", 90., cx),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-output-pad"),
-                t!("pi-s-output-pad-desc"),
-                output_pad_control,
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-term-images"),
-                t!("pi-s-term-images-desc"),
-                toggle("term-images", &["terminal", "showImages"], true, cx),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-term-progress"),
-                t!("pi-s-term-progress-desc"),
-                toggle("term-progress", &["terminal", "showTerminalProgress"], false, cx),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-img-autoresize"),
-                t!("pi-s-img-autoresize-desc"),
-                toggle("img-resize", &["images", "autoResize"], true, cx),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-img-block"),
-                t!("pi-s-img-block-desc"),
-                toggle("img-block", &["images", "blockImages"], false, cx),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-mermaid"),
-                t!("pi-s-mermaid-desc"),
-                choices(
-                    "mermaid",
-                    &["markdown", "mermaid"],
-                    "streaming",
-                    &[
-                        ("off", t!("wallpaper-off")),
-                        ("final", "final".into()),
-                        ("streaming", t!("pi-opt-streaming")),
-                    ],
-                    cx,
-                ),
-            )
-            .into_any_element(),
-        ];
-        elements.push(subgroup("terminal", t!("pi-sub-terminal"), terminal_rows, cx));
-
-        // 5. Network & Retries
-        let network_rows = vec![
-            borderless_row(
-                t!("pi-s-transport"),
-                t!("pi-s-transport-desc"),
-                choices(
-                    "transport",
-                    &["transport"],
-                    "auto",
-                    &[
-                        ("auto", "auto".into()),
-                        ("sse", "sse".into()),
-                        ("websocket", "ws".into()),
-                        ("websocket-cached", "ws-cached".into()),
-                    ],
-                    cx,
-                ),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-http-proxy"),
-                t!("pi-s-http-proxy-desc"),
-                text_box("httpProxy", 230., cx),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-http-timeout"),
-                t!("pi-s-http-timeout-desc"),
-                text_box("httpIdleTimeoutMs", 120., cx),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-ws-timeout"),
-                t!("pi-s-ws-timeout-desc"),
-                text_box("websocketConnectTimeoutMs", 120., cx),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-retry-enabled"),
-                t!("pi-s-retry-enabled-desc"),
-                toggle("retry-on", &["retry", "enabled"], true, cx),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-retry-max"),
-                t!("pi-s-retry-max-desc"),
-                text_box("retry.maxRetries", 90., cx),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-retry-base"),
-                t!("pi-s-retry-base-desc"),
-                text_box("retry.baseDelayMs", 110., cx),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-retry-cap"),
-                t!("pi-s-retry-cap-desc"),
-                text_box("retry.maxAgentDelayMs", 110., cx),
-            )
-            .into_any_element(),
-        ];
-        elements.push(subgroup("network", t!("pi-sub-network"), network_rows, cx));
-
-        // 6. Shell & Updates
-        let shell_rows = vec![
-            borderless_row(
-                t!("pi-s-shell-path"),
-                t!("pi-s-shell-path-desc"),
-                text_box("shellPath", 220., cx),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-shell-prefix"),
-                t!("pi-s-shell-prefix-desc"),
-                text_box("shellCommandPrefix", 220., cx),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-skill-commands"),
-                t!("pi-s-skill-commands-desc"),
-                toggle("skill-cmds", &["enableSkillCommands"], true, cx),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-collapse-changelog"),
-                t!("pi-s-collapse-changelog-desc"),
-                toggle("collapse-cl", &["collapseChangelog"], false, cx),
-            )
-            .into_any_element(),
-            borderless_row(
-                t!("pi-s-warn-anthropic"),
-                t!("pi-s-warn-anthropic-desc"),
-                toggle("warn-anth", &["warnings", "anthropicExtraUsage"], true, cx),
-            )
-            .into_any_element(),
-        ];
-        elements.push(subgroup("shell", t!("pi-sub-shell"), shell_rows, cx));
-
-        elements
-    }
-
-    pub(super) fn render_pi_plugins_section(
-        &self,
-        page: &SettingsPage,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let colors = cx.theme().colors.clone();
-        let sub_bg = if colors.is_wallpaper_mode() {
-            gpui::rgba(0xffffff0b).into()
-        } else {
-            colors.element_background
-        };
-        let busy = page.pi.pkg_busy.is_some();
-        let installed: Vec<InstalledPackage> = pi_config::installed_packages(&page.pi.json);
-
-        let mut elements: Vec<AnyElement> = Vec::new();
-        elements.push(self.render_scope_bar(page, "pi-pkg", false, cx));
-
-        // Status / busy feedback banner.
-        if let Some(status) = &page.pi.pkg_busy {
-            elements.push(
-                h_flex()
-                    .gap(px(8.))
-                    .px(px(10.))
-                    .py(px(7.))
-                    .rounded(px(8.))
-                    .bg(colors.info_background)
-                    .child(Spinner::new().size(IconSize::XSmall).color(Color::Accent))
-                    .child(Label::new(status.clone()).size(LabelSize::Small))
-                    .into_any_element(),
-            );
-        } else if let Some((msg, is_err)) = &page.pi.pkg_message {
-            elements.push(
-                h_flex()
-                    .gap(px(8.))
-                    .px(px(10.))
-                    .py(px(7.))
-                    .rounded(px(8.))
-                    .bg(if *is_err {
-                        colors.error_background
-                    } else {
-                        colors.success_background
-                    })
-                    .child(
-                        Icon::new(if *is_err {
-                            IconName::Warning
-                        } else {
-                            IconName::Check
-                        })
-                        .size(IconSize::XSmall)
-                        .color(if *is_err {
-                            Color::Error
-                        } else {
-                            Color::Success
-                        }),
-                    )
-                    .child(Label::new(msg.clone()).size(LabelSize::Small))
-                    .into_any_element(),
-            );
-        }
-
-        // Part A: 4 Official Pi built-in extensions.
-        let builtin_block = v_flex()
-            .gap(px(4.))
-            .child(
-                div()
-                    .px(px(4.))
-                    .pt(px(4.))
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(colors.text_muted)
-                    .child(t!("pi-ext-builtins-title")),
-            )
-            .children(BUILTIN_EXTENSIONS.iter().map(|&(name, desc_key)| {
-                let enabled = pi_config::is_builtin_extension_enabled(&page.pi.json, name);
-                let desc = match desc_key {
-                    "pi-ext-mcp-desc" => t!("pi-ext-mcp-desc"),
-                    "pi-ext-codemode-desc" => t!("pi-ext-codemode-desc"),
-                    "pi-ext-tool-search-desc" => t!("pi-ext-tool-search-desc"),
-                    _ => t!("pi-ext-llama-desc"),
-                };
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .gap(px(12.))
-                    .px(px(10.))
-                    .py(px(7.))
-                    .rounded(px(8.))
-                    .bg(sub_bg)
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .gap(px(1.))
-                            .child(Label::new(name).size(LabelSize::Small))
-                            .child(Label::new(desc).size(LabelSize::XSmall).color(Color::Muted)),
-                    )
-                    .child(
-                        Button::new(
-                            gpui::ElementId::Name(format!("pi-builtin-{name}").into()),
-                            if enabled {
-                                t!("wallpaper-on")
-                            } else {
-                                t!("wallpaper-off")
-                            },
-                        )
-                        .size(ButtonSize::Compact)
-                        .style(if enabled {
-                            ButtonStyle::Filled
-                        } else {
-                            ButtonStyle::Subtle
-                        })
-                        .toggle_state(enabled)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_pi_builtin_ext(name, cx);
-                        })),
-                    )
-            }));
-        elements.push(builtin_block.into_any_element());
-
-        // Part B: Installed packages + clean uninstall + update all.
-        let installed_header = h_flex()
-            .w_full()
-            .justify_between()
-            .px(px(4.))
-            .pt(px(6.))
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(colors.text_muted)
-                    .child(t!("pi-pkg-installed-title", count = installed.len())),
-            )
-            .when(!installed.is_empty(), |this| {
-                this.child(
-                    Button::new("pi-pkg-update-all", t!("pi-pkg-update-all"))
-                        .icon(IconName::Refresh)
-                        .size(ButtonSize::Compact)
-                        .style(ButtonStyle::Subtle)
-                        .disabled(busy)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.run_pi_packages_update(cx);
-                        })),
-                )
-            });
-
-        let installed_list = if installed.is_empty() {
-            div()
-                .px(px(10.))
-                .py(px(10.))
-                .rounded(px(8.))
-                .bg(sub_bg)
-                .child(
-                    Label::new(t!("pi-pkg-none-installed"))
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
-                )
-                .into_any_element()
-        } else {
-            v_flex()
-                .gap(px(5.))
-                .children(installed.iter().enumerate().map(|(idx, pkg)| {
-                    let source = pkg.source.clone();
-                    h_flex()
-                        .id(("pi-installed-pkg", idx))
-                        .w_full()
-                        .justify_between()
-                        .gap(px(8.))
-                        .px(px(10.))
-                        .py(px(7.))
-                        .rounded(px(8.))
-                        .bg(sub_bg)
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .w_full()
-                                .min_w(px(0.))
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .text_size(px(12.))
-                                        .truncate()
-                                        .child(pkg.source.clone()),
-                                )
-                                .when(pkg.filtered, |row| {
-                                    row.child(
-                                        Label::new(t!("pi-pkg-filtered-note"))
-                                            .size(LabelSize::XSmall)
-                                            .color(Color::Muted),
-                                    )
-                                }),
-                        )
-                        .child(
-                            Button::new(("pi-pkg-remove", idx), t!("pi-pkg-uninstall"))
-                                .icon(IconName::Trash)
-                                .size(ButtonSize::Compact)
-                                .style(ButtonStyle::Tinted(TintColor::Error))
-                                .disabled(busy)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.run_pi_package_remove(source.clone(), cx);
-                                })),
-                        )
-                }))
-                .into_any_element()
-        };
-        elements.push(installed_header.into_any_element());
-        elements.push(installed_list);
-
-        // Part C: Direct install from npm / git / URL / local folder.
-        let manual_install = h_flex()
-            .w_full()
-            .gap(px(6.))
-            .pt(px(4.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .rounded(px(6.))
-                    .bg(sub_bg)
-                    .key_context(SETTINGS_FIELD_CONTEXT)
-                    .on_action(cx.listener(|this, _: &crate::chat::Submit, _, cx| {
-                        let text = this
-                            .settings_page
-                            .as_ref()
-                            .map(|p| p.pi.install_input.read(cx).text().to_string())
-                            .unwrap_or_default();
-                        this.run_pi_package_install(text, cx);
-                    }))
-                    .child(page.pi.install_input.clone()),
-            )
-            .child(
-                Button::new("pi-pkg-install-btn", t!("pi-pkg-install"))
-                    .icon(IconName::Plus)
-                    .size(ButtonSize::Compact)
-                    .style(ButtonStyle::Filled)
-                    .disabled(busy)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let text = this
-                            .settings_page
-                            .as_ref()
-                            .map(|p| p.pi.install_input.read(cx).text().to_string())
-                            .unwrap_or_default();
-                        this.run_pi_package_install(text, cx);
-                    })),
-            )
-            .child(
-                Button::new("pi-pkg-local-btn", t!("pi-pkg-pick-local"))
-                    .icon(IconName::FolderOpen)
-                    .size(ButtonSize::Compact)
-                    .style(ButtonStyle::Subtle)
-                    .disabled(busy)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.prompt_local_pi_package(cx);
-                    })),
-            );
-        elements.push(manual_install.into_any_element());
-
-        // Part D: Official Pi Package Gallery (npm keywords:pi-package).
-        let presets: [(&str, String); 5] = [
-            ("", t!("pi-pkg-tag-popular")),
-            ("web", t!("pi-pkg-tag-web")),
-            ("mcp", "MCP".into()),
-            ("subagent", t!("pi-pkg-tag-subagent")),
-            ("memory", t!("pi-pkg-tag-memory")),
-        ];
-        let gallery_header = v_flex()
-            .gap(px(6.))
-            .pt(px(8.))
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .px(px(4.))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(colors.text_muted)
-                            .child(t!("pi-pkg-gallery-title")),
-                    )
-                    .child(
-                        Button::new("pi-pkg-open-gallery", "pi.dev/packages")
-                            .size(ButtonSize::Compact)
-                            .style(ButtonStyle::Subtle)
-                            .on_click(|_, _, cx| cx.open_url("https://pi.dev/packages")),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .rounded(px(6.))
-                            .bg(sub_bg)
-                            .key_context(SETTINGS_FIELD_CONTEXT)
-                            .on_action(cx.listener(|this, _: &crate::chat::Submit, _, cx| {
-                                this.search_pi_registry(None, cx);
-                            }))
-                            .child(page.pi.search_input.clone()),
-                    )
-                    .child(
-                        Button::new("pi-pkg-search-btn", t!("pi-pkg-search"))
-                            .icon(IconName::Search)
-                            .size(ButtonSize::Compact)
-                            .style(ButtonStyle::Filled)
-                            .loading(page.pi.registry_loading)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.search_pi_registry(None, cx);
-                            })),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap(px(4.))
-                    .flex_wrap()
-                    .children(presets.into_iter().enumerate().map(|(idx, (kw, label))| {
-                        let kw = kw.to_string();
-                        Button::new(("pi-pkg-preset", idx), label)
-                            .size(ButtonSize::Compact)
-                            .style(ButtonStyle::Subtle)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.search_pi_registry(Some(kw.clone()), cx);
-                            }))
-                    })),
-            );
-        elements.push(gallery_header.into_any_element());
-
-        if let Some(err) = &page.pi.registry_error {
-            elements.push(
-                Label::new(err.clone())
-                    .size(LabelSize::Small)
-                    .color(Color::Error)
-                    .into_any_element(),
-            );
-        } else if page.pi.registry_loading {
-            elements.push(
-                h_flex()
-                    .gap(px(8.))
-                    .px(px(10.))
-                    .py(px(10.))
-                    .child(Spinner::new().size(IconSize::XSmall).color(Color::Accent))
-                    .child(
-                        Label::new(t!("pi-pkg-searching"))
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    )
-                    .into_any_element(),
-            );
-        } else if !page.pi.registry_results.is_empty() {
-            let cards = v_flex().gap(px(5.)).children(
-                page.pi
-                    .registry_results
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, pkg)| {
-                        let already = pi_config::is_npm_package_installed(&installed, &pkg.name);
-                        let source_for_btn = if already {
-                            installed
-                                .iter()
-                                .find(|i| {
-                                    i.source
-                                        .strip_prefix("npm:")
-                                        .is_some_and(|s| s == pkg.name || s.starts_with(&format!("{}@", pkg.name)))
-                                })
-                                .map(|i| i.source.clone())
-                                .unwrap_or_else(|| pkg.npm_source.clone())
-                        } else {
-                            pkg.npm_source.clone()
-                        };
-                        let homepage = pkg.homepage.clone();
-                        h_flex()
-                            .id(("pi-reg-pkg", idx))
-                            .w_full()
-                            .justify_between()
-                            .gap(px(10.))
-                            .px(px(10.))
-                            .py(px(8.))
-                            .rounded(px(8.))
-                            .bg(sub_bg)
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .w_full()
-                                    .min_w(px(0.))
-                                    .overflow_hidden()
-                                    .gap(px(2.))
-                                    .child(
-                                        h_flex()
-                                            .gap(px(6.))
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .truncate()
-                                                    .child(pkg.name.clone()),
-                                            )
-                                            .when(!pkg.version.is_empty(), |row| {
-                                                row.child(
-                                                    Label::new(format!("v{}", pkg.version))
-                                                        .size(LabelSize::XSmall)
-                                                        .color(Color::Muted),
-                                                )
-                                            }),
-                                    )
-                                    .when(!pkg.description.is_empty(), |col| {
-                                        col.child(
-                                            div()
-                                                .w_full()
-                                                .text_size(px(11.))
-                                                .text_color(colors.text_muted)
-                                                .truncate()
-                                                .child(pkg.description.clone()),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                h_flex()
-                                    .flex_none()
-                                    .gap(px(4.))
-                                    .when_some(homepage, |row, url| {
-                                        row.child(
-                                            IconButton::new(
-                                                ("pi-reg-link", idx),
-                                                IconName::Info,
-                                            )
-                                            .size(ButtonSize::Compact)
-                                            .icon_size(IconSize::XSmall)
-                                            .tooltip(Tooltip::text(url.clone()))
-                                            .on_click(move |_, _, cx| cx.open_url(&url)),
-                                        )
-                                    })
-                                    .child(if already {
-                                        Button::new(("pi-reg-rm", idx), t!("pi-pkg-uninstall"))
-                                            .size(ButtonSize::Compact)
-                                            .style(ButtonStyle::Tinted(TintColor::Error))
-                                            .disabled(busy)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.run_pi_package_remove(
-                                                    source_for_btn.clone(),
-                                                    cx,
-                                                );
-                                            }))
-                                    } else {
-                                        Button::new(("pi-reg-add", idx), t!("pi-pkg-install"))
-                                            .size(ButtonSize::Compact)
-                                            .style(ButtonStyle::Filled)
-                                            .disabled(busy)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.run_pi_package_install(
-                                                    source_for_btn.clone(),
-                                                    cx,
-                                                );
-                                            }))
-                                    }),
-                            )
-                    }),
-            );
-            elements.push(cards.into_any_element());
-        } else {
-            elements.push(
-                div()
-                    .px(px(10.))
-                    .py(px(10.))
-                    .rounded(px(8.))
-                    .bg(sub_bg)
-                    .child(
-                        Label::new(t!("pi-pkg-gallery-hint"))
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    )
-                    .into_any_element(),
-            );
-        }
-
-        elements
     }
 }

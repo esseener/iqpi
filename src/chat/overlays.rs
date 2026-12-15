@@ -1,6 +1,9 @@
-//! The slash command menu above the composer and the session tree overlay.
+//! [INPUT]: 会话树、斜杠命令、聊天动作和主题弹层。
+//! [OUTPUT]: 提供命令候选和可跳转的会话树浮层。
+//! [POS]: 只在打开时创建浮层，文本编辑仍由输入框负责。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
-use gpui::{ClickEvent, Hsla, Pixels, Point, relative};
+use gpui::{ClickEvent, Hsla, relative};
 
 use super::tree::{Gutter, NodeKind, TreeLine};
 use super::*;
@@ -69,18 +72,14 @@ impl ChatView {
                 )
         });
 
-        v_flex()
+        colors
+            .popup_block(v_flex())
             .absolute()
             .left_0()
             .right_0()
             .bottom_full()
             .mb(px(6.))
             .occlude()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.elevated_surface_background)
-            .shadow_lg()
             .overflow_hidden()
             .child(
                 div()
@@ -257,17 +256,13 @@ impl ChatView {
                 }),
             )
             .child(
-                v_flex()
+                colors
+                    .popup_with_radius(v_flex(), 16.)
                     .key_context(TREE_CONTEXT)
                     .track_focus(&view.focus)
                     .w(px(760.))
                     .max_w(relative(0.92))
                     .h(relative(0.82))
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.elevated_surface_background)
-                    .shadow_lg()
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
@@ -490,294 +485,4 @@ fn hint(keys: &'static str, label: String) -> AnyElement {
                 .color(Color::Placeholder),
         )
         .into_any_element()
-}
-
-impl ChatView {
-    /// A small ring filled to the share of the context window in use; a click
-    /// opens the usage popover.
-    pub(super) fn render_usage_ring(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let stats = self.usage_stats.as_ref()?;
-        let colors = cx.theme().colors.clone();
-        let fraction = stats.context_fraction().unwrap_or(0.);
-        let compact_at = self.compact_at_fraction();
-        let fill = if compact_at.is_some_and(|at| fraction >= at - 0.05) || fraction >= 0.9 {
-            colors.warning
-        } else {
-            colors.text_muted
-        };
-        let track = colors.border;
-        let ring = gpui::canvas(
-            |_, _, _| {},
-            move |bounds, _, window, _| {
-                let center = bounds.center();
-                let radius = bounds.size.width.min(bounds.size.height) / 2. - px(1.5);
-                let point_at = |turn: f32| {
-                    let angle = turn * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
-                    gpui::point(
-                        center.x + radius * angle.cos(),
-                        center.y + radius * angle.sin(),
-                    )
-                };
-                let arc = |from: f32, to: f32| -> Vec<Point<Pixels>> {
-                    let steps = ((to - from) * 48.).ceil().max(1.) as usize;
-                    (0..=steps)
-                        .map(|step| point_at(from + (to - from) * step as f32 / steps as f32))
-                        .collect()
-                };
-                let mut background = gpui::PathBuilder::stroke(px(2.));
-                background.add_polygon(&arc(0., 1.), true);
-                if let Ok(path) = background.build() {
-                    window.paint_path(path, track);
-                }
-                if fraction > 0.005 {
-                    let mut progress = gpui::PathBuilder::stroke(px(2.));
-                    progress.add_polygon(&arc(0., fraction), false);
-                    if let Ok(path) = progress.build() {
-                        window.paint_path(path, fill);
-                    }
-                }
-            },
-        )
-        .size(px(14.));
-
-        let button = h_flex()
-            .id("usage-ring")
-            .size(px(22.))
-            .justify_center()
-            .rounded(px(5.))
-            .cursor_pointer()
-            .when(self.usage_open, |this| {
-                this.bg(colors.ghost_element_selected)
-            })
-            .hover(|style| style.bg(colors.ghost_element_hover))
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_usage(cx)))
-            .when(!self.usage_open, |this| {
-                this.tooltip(Tooltip::text(match stats.context_fraction() {
-                    Some(fraction) => t!(
-                        "chat-context-used",
-                        percent = format!("{:.0}", fraction * 100.)
-                    ),
-                    None => t!("chat-context-usage"),
-                }))
-            })
-            .child(ring);
-
-        let popover = self.usage_open.then(|| self.render_usage_popover(cx));
-        Some(
-            div()
-                .relative()
-                .flex_none()
-                .child(button)
-                .when_some(popover, |this, popover| {
-                    this.child(
-                        div().absolute().top_0().left_0().child(
-                            deferred(
-                                anchored()
-                                    .anchor(Corner::BottomLeft)
-                                    .snap_to_window_with_margin(px(8.))
-                                    .child(div().pb(px(6.)).child(popover)),
-                            )
-                            .with_priority(1),
-                        ),
-                    )
-                })
-                .into_any_element(),
-        )
-    }
-
-    /// Where pi compacts, as a share of the window.
-    fn compact_at_fraction(&self) -> Option<f32> {
-        let window = self.usage_stats.as_ref()?.context_window?;
-        let reserve = self.compaction_reserve?;
-        (window > reserve).then(|| (window - reserve) as f32 / window as f32)
-    }
-
-    fn render_usage_popover(&self, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors.clone();
-        let stats = self.usage_stats.clone().unwrap_or_default();
-        let extra = self.usage_extra.clone().unwrap_or_default();
-        let now = usage::now_ms();
-
-        let title = |text: String| {
-            Label::new(text)
-                .size(LabelSize::Small)
-                .color(Color::Placeholder)
-                .into_any_element()
-        };
-        let row = |label: String, value: String| {
-            h_flex()
-                .justify_between()
-                .gap(px(16.))
-                .child(Label::new(label).size(LabelSize::Small).color(Color::Muted))
-                .child(Label::new(value).size(LabelSize::Small).color(Color::Muted))
-                .into_any_element()
-        };
-        let section = |children: Vec<AnyElement>| v_flex().gap(px(4.)).children(children);
-        let divider = || div().h(px(1.)).bg(colors.border_variant);
-
-        let mut sections: Vec<AnyElement> = Vec::new();
-
-        // Context window.
-        let headline = match (stats.context_tokens, stats.context_window) {
-            (Some(tokens), Some(window)) => t!(
-                "chat-context-used-of",
-                percent = format!("{:.0}", stats.context_fraction().unwrap_or(0.) * 100.),
-                tokens = format_tokens(tokens),
-                window = format_tokens(window)
-            ),
-            (None, Some(window)) => t!("chat-context-known-later", window = format_tokens(window)),
-            _ => t!("chat-unknown-for-this-model"),
-        };
-        let compaction = match self.compact_at_fraction() {
-            Some(at) => t!(
-                "chat-compacts-automatically-at",
-                percent = format!("{:.0}", at * 100.)
-            ),
-            None if self.compaction_reserve.is_none() && stats.context_window.is_some() => {
-                t!("chat-automatic-compaction-is-off")
-            }
-            None => String::new(),
-        };
-        sections.push(
-            section(vec![
-                title(t!("chat-context-window")),
-                Label::new(headline)
-                    .weight(FontWeight::MEDIUM)
-                    .into_any_element(),
-            ])
-            .when(!compaction.is_empty(), |this| {
-                this.child(
-                    Label::new(compaction)
-                        .size(LabelSize::Small)
-                        .color(Color::Placeholder),
-                )
-            })
-            .into_any_element(),
-        );
-
-        // Prompt cache.
-        let mut cache_rows = Vec::new();
-        if let Some(fraction) = extra
-            .last_turn
-            .as_ref()
-            .and_then(usage::Turn::cached_fraction)
-        {
-            cache_rows.push(row(
-                t!("chat-last-turn"),
-                t!(
-                    "chat-cache-share",
-                    percent = format!("{:.0}", fraction * 100.)
-                ),
-            ));
-        }
-        if let Some(left) = extra.cache_left(now) {
-            cache_rows.push(row(
-                t!("chat-expires-in"),
-                if left.is_zero() {
-                    t!("chat-cache-expired")
-                } else {
-                    usage::format_countdown(left)
-                },
-            ));
-        }
-        if !cache_rows.is_empty() {
-            let mut children = vec![title(t!("chat-prompt-cache"))];
-            children.extend(cache_rows);
-            sections.push(section(children).into_any_element());
-        }
-
-        // Plan limits.
-        if !extra.limits.is_empty() {
-            let mut children = vec![title(t!("chat-plan-limits"))];
-            for limit in &extra.limits {
-                let resets = limit
-                    .resets_at
-                    .map(|at| {
-                        t!(
-                            "chat-resets-in",
-                            time = usage::format_until(std::time::Duration::from_millis(
-                                at.saturating_sub(now)
-                            ))
-                        )
-                    })
-                    .unwrap_or_default();
-                children.push(row(
-                    t!(
-                        "chat-limit-used",
-                        percent = format!("{:.0}", limit.used_percent),
-                        limit = usage::limit_name(limit.window_minutes)
-                    ),
-                    resets,
-                ));
-            }
-            sections.push(section(children).into_any_element());
-        }
-
-        // The last answer written while the session is open.
-        if let Some(speed) = self.last_speed {
-            sections.push(
-                section(vec![
-                    title(t!("chat-last-answer")),
-                    row(t!("chat-speed"), speed.label()),
-                    row(t!("chat-written"), speed.detail()),
-                ])
-                .into_any_element(),
-            );
-        }
-
-        // This session.
-        sections.push(
-            section(vec![
-                title(t!("chat-this-session")),
-                row(
-                    t!("chat-input-output"),
-                    format!(
-                        "{} / {}",
-                        format_tokens(stats.input),
-                        format_tokens(stats.output)
-                    ),
-                ),
-                row(
-                    t!("chat-cache-read-write"),
-                    format!(
-                        "{} / {}",
-                        format_tokens(stats.cache_read),
-                        format_tokens(stats.cache_write)
-                    ),
-                ),
-                row(
-                    t!("chat-cost"),
-                    if extra.subscription {
-                        t!("chat-subscription")
-                    } else {
-                        format!("${:.2}", stats.cost)
-                    },
-                ),
-            ])
-            .into_any_element(),
-        );
-
-        let mut body = v_flex().gap(px(12.));
-        for (index, section) in sections.into_iter().enumerate() {
-            if index > 0 {
-                body = body.child(divider());
-            }
-            body = body.child(section);
-        }
-
-        v_flex()
-            .id("usage-popover")
-            .w(px(300.))
-            .p(px(14.))
-            .rounded(px(10.))
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.elevated_surface_background)
-            .shadow_lg()
-            .occlude()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_usage(cx)))
-            .child(body)
-            .into_any_element()
-    }
 }

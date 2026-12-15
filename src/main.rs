@@ -1,3 +1,8 @@
+//! [INPUT]: GPUI 应用、HubView、主题确认框与各模块初始化入口。
+//! [OUTPUT]: 创建 iqpi 主窗口。Linux 使用已注册的桌面图标标识。
+//! [POS]: 进程入口把菜单动作交给当前窗口。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 // A release build is a window app: started from Explorer it must not open a
 // console next to its window. Debug builds keep the console for their log.
 #![cfg_attr(
@@ -37,6 +42,7 @@ mod settings;
 mod setups;
 #[cfg(not(target_os = "macos"))]
 mod single_instance;
+mod storage;
 mod text_input;
 mod ui;
 mod updater;
@@ -127,6 +133,7 @@ fn main() {
     app.run(move |cx: &mut App| {
         wallpaper::WallpaperStore::init(cx);
         settings::init(cx);
+        cx.set_prompt_builder(ui::prompt::render_prompt);
         text_input::bind_keys(cx);
         chat::bind_keys(cx);
         file_tree::bind_keys(cx);
@@ -147,10 +154,6 @@ fn main() {
         cx.on_action(|_: &About, _cx| {});
         cx.on_action(|_: &Quit, cx| cx.quit());
         updater::AutoUpdater::init(cx);
-        highlight::preload();
-        cx.on_action(|_: &CheckForUpdates, cx| {
-            updater::AutoUpdater::global(cx).update(cx, |updater, cx| updater.check(true, cx));
-        });
         cx.set_menus(app_menus());
         // The menus are in the language of the interface.
         cx.observe_global::<i18n::UserLanguages>(|cx| cx.set_menus(app_menus()))
@@ -165,6 +168,7 @@ fn main() {
         let bounds = Bounds::centered(None, size(px(1180.), px(800.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(640.), px(420.))),
             // Draw our own title bar; macOS keeps the traffic lights.
             titlebar: Some(TitlebarOptions {
                 title: Some("iqpi".into()),
@@ -175,7 +179,14 @@ fn main() {
             // (window_frame.rs); app_id matches the .desktop file for the icon.
             window_decorations: (!cfg!(target_os = "macos"))
                 .then_some(gpui::WindowDecorations::Client),
-            app_id: Some("iqpi".into()),
+            app_id: Some(
+                if cfg!(target_os = "linux") {
+                    "pi-gpui"
+                } else {
+                    "iqpi"
+                }
+                .into(),
+            ),
             ..Default::default()
         };
 
