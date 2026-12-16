@@ -4,7 +4,7 @@
  * [POS]: Pi 侧只读适配器。按 RPC 的活动分支构建内存会话。未注册插件或聊天命令。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
-import { readFileSync, statSync, mkdtempSync, unlinkSync, rmdirSync } from "node:fs";
+import { readFileSync, statSync, mkdtempSync, unlinkSync, rmdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
@@ -31,7 +31,7 @@ async function run(input) {
             unmatched: diagnostics.filter(d => d.code === "no-match").map(d => d.pattern),
         };
     }
-    if (!["share", "report"].includes(action)) return fail("request");
+    if (!["share", "report", "export_jsonl"].includes(action)) return fail("request");
     if (offline && (action === "share" || input.upload || input.attachment === "summary")) return fail("offline");
 
     const { SessionManager, parseSessionEntries } = await load("core/session-manager");
@@ -53,8 +53,16 @@ async function run(input) {
     } else {
         sm.resetLeaf();
     }
-    if ((action === "share" || input.attachment !== "none") && !sm.getBranch().some(e => e.type === "message")) {
+    if ((action === "share" || action === "export_jsonl" || input.attachment !== "none") && !sm.getBranch().some(e => e.type === "message")) {
         return fail("empty");
+    }
+    if (action === "export_jsonl") {
+        if (typeof input.output !== "string" || !input.output.toLowerCase().endsWith(".jsonl")) {
+            return fail("request");
+        }
+        const { serializeSessionBranch } = await load("core/session-export");
+        writeFileSync(input.output, serializeSessionBranch(sm), "utf8");
+        return { exported: input.output };
     }
     const loadRuntime = async () => {
         const { ModelRuntime } = await load("core/model-runtime");

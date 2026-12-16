@@ -3,8 +3,8 @@
 
 - `composer.rs` 排布模型和编辑区。选图、粘贴和拖入会话行共用附件队列。右键打开编辑菜单。
 - `submission.rs` 核对图片能力并填入 prompt.images。提交后唤醒侧栏会话。拒收保留草稿。
-- `commands.rs` 优先分派本机面板。手动命令和指定路径导出复用窗口内确认框。
-- `action_panel.rs` 绑定六项菜单操作与命令。按进程和会话隔离异步结果。
+- `commands.rs` 优先分派本机面板。手动命令与 HTML/JSONL 导出复用窗口内确认框。
+- `action_panel.rs` 绑定六项菜单操作、更新日志与命令。按进程和会话隔离异步结果。
 - `action_view.rs` 绘制面板、复核和回执。复核按钮独立于正文滚动区。
 - `action_lists.rs` 筛选快捷键、标明场景。仅绘制可见行，支持模型多选和排序。
 - `action_delivery.rs` 复核文件版本与 Pi 活动分支。回执过期时取消复核。

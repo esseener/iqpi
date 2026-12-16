@@ -1,5 +1,5 @@
 //! [INPUT]: 输入框命令、窗口内确认结果、终端命令目录和当前模型。
-//! [OUTPUT]: 分流壳内操作面板、Pi RPC、原生终端与模型消息。
+//! [OUTPUT]: 分流壳内操作面板、Pi RPC（含 HTML/JSONL 导出与日志查看）与模型消息。
 //! [POS]: 只有真实的动态资源交给 Pi 展开。手动执行命令和指定导出路径需确认。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -69,6 +69,9 @@ impl ChatView {
             }
             "copy" => self.send_all([json!({"type":"get_last_assistant_text"})]),
             "export" if arguments.is_empty() => self.send_all([json!({"type":"export_html"})]),
+            "export" if arguments.trim().eq_ignore_ascii_case("jsonl") => {
+                self.pick_jsonl_export(cx);
+            }
             "export" => {
                 if let Some(path) = html_target(&self.workspace, arguments) {
                     self.confirm_command(
@@ -78,23 +81,16 @@ impl ChatView {
                         window,
                         cx,
                     );
+                } else if let Some(path) = jsonl_target(&self.workspace, arguments) {
+                    self.confirm_jsonl_export(path, window, cx);
                 } else {
-                    self.open_terminal(Some("export"), window, cx);
-                    return true;
+                    self.push_notice(Tone::Warning, t!("chat-export-formats"));
                 }
             }
             "settings" => window.dispatch_action(Box::new(crate::hub::OpenPiSettings), cx),
             "resume" => window.dispatch_action(Box::new(crate::hub::SearchSessions), cx),
             "reload" => window.dispatch_action(Box::new(crate::hub::ReloadSessions), cx),
             "quit" => window.dispatch_action(Box::new(crate::hub::CloseChat), cx),
-            "changelog" => {
-                if let Some(path) = &self.installation.capabilities.changelog {
-                    crate::platform::open_in_editor(path);
-                } else {
-                    self.open_terminal(Some(name), window, cx);
-                    return true;
-                }
-            }
             "terminal" => {
                 self.open_terminal(None, window, cx);
                 return true;
@@ -214,12 +210,173 @@ impl ChatView {
             self.push_notice(Tone::Info, t!("queue-empty"));
         }
     }
+
+    fn pick_jsonl_export(&mut self, cx: &mut Context<Self>) {
+        if !self.can_reload_after_update() || self.session_file.is_none() {
+            self.push_notice(Tone::Warning, t!("cmd-empty"));
+            return;
+        }
+        let suggested = self
+            .session_file
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("session.jsonl");
+        let picker = cx.prompt_for_new_path(&self.workspace, Some(suggested));
+        let file = self.session_file.clone();
+        let epoch = self.runtime.epoch;
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = picker.await {
+                this.update(cx, |this, cx| {
+                    if this.runtime.epoch == epoch && this.session_file == file {
+                        let before = this.rows.len();
+                        this.start_jsonl_export(path, cx);
+                        this.sync_list(before, Vec::new());
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn confirm_jsonl_export(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let description = sessions::display_path(&path);
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            &t!("chat-export-confirm"),
+            Some(&description),
+            &[
+                gpui::PromptButton::cancel(t!("hub-cancel")),
+                gpui::PromptButton::ok(t!("chat-command-confirm")),
+            ],
+            cx,
+        );
+        let file = self.session_file.clone();
+        let epoch = self.runtime.epoch;
+        cx.spawn(async move |this, cx| {
+            if answer.await.ok() == Some(1) {
+                this.update(cx, |this, cx| {
+                    if this.runtime.epoch == epoch && this.session_file == file {
+                        let before = this.rows.len();
+                        this.start_jsonl_export(path, cx);
+                        this.sync_list(before, Vec::new());
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn start_jsonl_export(&mut self, output: PathBuf, cx: &mut Context<Self>) {
+        if self.pending_jsonl_export.is_some() || !self.can_reload_after_update() {
+            self.push_notice(Tone::Warning, t!("cmd-wait"));
+            return;
+        }
+        let Ok(Some(revision)) = crate::pi::sdk::Revision::read(self.session_file.as_deref())
+        else {
+            self.push_notice(Tone::Warning, t!("cmd-empty"));
+            return;
+        };
+        let mut query = json!({"type":"get_entries"});
+        if let Some(last) = &revision.last {
+            query["since"] = json!(last);
+        }
+        let Ok(id) = self.send(query) else {
+            self.push_notice(Tone::Warning, t!("chat-pi-is-not-connected"));
+            return;
+        };
+        let snapshot = crate::pi::sdk::Snapshot {
+            workspace: self.workspace.clone(),
+            file: self.session_file.clone(),
+            id: self.session_id.clone(),
+            revision: Some(revision),
+            leaf: None,
+            model: None,
+            thinking: None,
+        };
+        self.pending_jsonl_export = Some((id.clone(), snapshot, output));
+        let epoch = self.runtime.epoch;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(20))
+                .await;
+            this.update(cx, |this, cx| {
+                if this.runtime.epoch == epoch {
+                    let before = this.rows.len();
+                    if this.receive_jsonl_export(&json!({"id": id, "success": false}), cx) {
+                        this.sync_list(before, Vec::new());
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(super) fn receive_jsonl_export(
+        &mut self,
+        response: &Value,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self
+            .pending_jsonl_export
+            .as_ref()
+            .is_none_or(|(id, _, _)| response["id"].as_str() != Some(id.as_str()))
+        {
+            return false;
+        }
+        let (_, mut snapshot, output) = self.pending_jsonl_export.take().unwrap();
+        let since = snapshot.revision.as_ref().and_then(|s| s.last.as_deref());
+        let leaf = if response["success"] == true {
+            action_panel::delivery::active_branch(&response["data"], since)
+        } else {
+            Err(t!("chat-command-changed"))
+        };
+        match leaf {
+            Ok(Some(leaf)) => {
+                snapshot.leaf = Some(leaf);
+                let pi = self.installation.clone();
+                let task = cx.background_spawn(async move { snapshot.export_jsonl(&pi, &output) });
+                cx.spawn(async move |this, cx| {
+                    let outcome = task.await;
+                    this.update(cx, |this, cx| {
+                        let before = this.rows.len();
+                        match outcome {
+                            Ok(path) => this.push_notice(
+                                Tone::Info,
+                                t!("chat-exported", path = sessions::display_path(&path)),
+                            ),
+                            Err(err) => this.push_notice(Tone::Error, err),
+                        }
+                        this.sync_list(before, Vec::new());
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+            Ok(None) => self.push_notice(Tone::Warning, t!("cmd-empty")),
+            Err(error) => self.push_notice(Tone::Error, error),
+        }
+        true
+    }
 }
 
 pub(super) fn html_target(dir: &Path, args: &str) -> Option<PathBuf> {
     let path = dir.join(args);
     let ext = path.extension()?.to_str()?;
     (ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm")).then_some(path)
+}
+
+pub(super) fn jsonl_target(dir: &Path, args: &str) -> Option<PathBuf> {
+    let path = dir.join(args.trim());
+    let ext = path.extension()?.to_str()?;
+    ext.eq_ignore_ascii_case("jsonl").then_some(path)
 }
 
 #[cfg(test)]
@@ -232,8 +389,15 @@ mod tests {
             html_target(base, "我的 笔记.html"),
             Some(base.join("我的 笔记.html"))
         );
+        assert_eq!(
+            jsonl_target(base, "branch.jsonl"),
+            Some(base.join("branch.jsonl"))
+        );
         for name in ["notes", "text.jsonl", "notes.html.txt"] {
             assert_eq!(html_target(base, name), None);
+        }
+        for name in ["notes", "notes.html", "branch.jsonl.txt"] {
+            assert_eq!(jsonl_target(base, name), None);
         }
     }
 }

@@ -4,7 +4,7 @@
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 #[path = "action_delivery.rs"]
-mod delivery;
+pub(super) mod delivery;
 #[path = "action_view.rs"]
 mod view;
 
@@ -24,6 +24,7 @@ pub(crate) enum Kind {
     Trust,
     Share,
     Report,
+    Changelog,
 }
 
 impl Kind {
@@ -37,7 +38,10 @@ impl Kind {
     ];
 
     pub(super) fn parse(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|kind| kind.name() == name)
+        match name {
+            "changelog" => Some(Self::Changelog),
+            _ => Self::ALL.into_iter().find(|kind| kind.name() == name),
+        }
     }
 
     pub(crate) fn name(self) -> &'static str {
@@ -48,6 +52,7 @@ impl Kind {
             Self::Trust => "trust",
             Self::Share => "share",
             Self::Report => "bug",
+            Self::Changelog => "changelog",
         }
     }
 
@@ -59,6 +64,7 @@ impl Kind {
             Self::Trust => t!("cmd-trust"),
             Self::Share => t!("cmd-share"),
             Self::Report => t!("cmd-bug"),
+            Self::Changelog => t!("cmd-changelog"),
         }
     }
 }
@@ -117,6 +123,10 @@ enum Page {
     Prepared(Box<(Snapshot, Delivery)>),
     Imported(PathBuf, PathBuf),
     Saved(Vec<String>, bool),
+    Changelog {
+        text: String,
+        path: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone)]
@@ -267,7 +277,7 @@ impl ChatView {
     pub(crate) fn can_open_action(&self, kind: Kind) -> bool {
         self.action_panel.is_none()
             && self.dialog.is_none()
-            && (kind == Kind::Keys
+            && (matches!(kind, Kind::Keys | Kind::Changelog)
                 || (self.received_state
                     && self.can_modify_session()
                     && matches!(self.connection, Connection::Ready(_))))
@@ -376,6 +386,10 @@ impl ChatView {
                 },
                 cx,
             ),
+            Kind::Changelog => {
+                let changelog = pi.capabilities.changelog.clone();
+                self.panel_job(move || read_changelog_page(changelog), cx);
+            }
         }
         window.focus(&self.focus_handle);
         cx.emit(ChatEvent::Changed);
@@ -646,6 +660,25 @@ impl ChatView {
             cx.notify();
         }
     }
+}
+
+fn read_changelog_page(path: Option<PathBuf>) -> Result<Page, String> {
+    use std::io::Read as _;
+    const LIMIT: u64 = 512 * 1024;
+
+    let Some(path) = path else {
+        return Err(t!("changelog-unavailable"));
+    };
+    let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(LIMIT)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    Ok(Page::Changelog {
+        text,
+        path: Some(path),
+    })
 }
 
 #[cfg(test)]

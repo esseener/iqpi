@@ -1,5 +1,5 @@
 //! [INPUT]: 已验证的 Pi 与同版 Node、会话文件版本、活动分支与用户确认的选项。
-//! [OUTPUT]: 读取实际按键、解释轮换模式、调用 Pi 的分享和故障报告实现。
+//! [OUTPUT]: 读取实际按键、解释轮换模式、调用 Pi 的分享、JSONL 导出和故障报告实现。
 //! [POS]: 按需运行 Pi 自带模块。快照走标准输入，命令行不包含聊天记录和描述。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -280,6 +280,44 @@ impl Snapshot {
         let result = invoke(pi, &self.workspace, input)?;
         receipt(&self.workspace, &delivery, &result)
     }
+
+    /// 按当前活动分支导出标准 JSONL 会话文件（不经过终端）。
+    pub fn export_jsonl(&self, pi: &Installation, output: &Path) -> Result<PathBuf, String> {
+        let ext_ok = output
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"));
+        if !output.is_absolute() || !ext_ok {
+            return Err(t!("chat-export-formats"));
+        }
+        if Revision::read(self.file.as_deref())? != self.revision
+            || self.revision.is_none()
+            || self.leaf.is_none()
+        {
+            return Err(t!("chat-command-changed"));
+        }
+        let result = invoke(
+            pi,
+            &self.workspace,
+            json!({
+                "action": "export_jsonl",
+                "file": self.file,
+                "size": self.revision.as_ref().map(|stamp| stamp.bytes),
+                "mtime": self.revision.as_ref().map(|stamp| stamp.modified_ns.to_string()),
+                "leaf": self.leaf,
+                "id": self.id,
+                "output": output,
+            }),
+        )?;
+        let exported = result["exported"]
+            .as_str()
+            .ok_or_else(|| t!("cmd-sdk-error"))?;
+        let path = PathBuf::from(exported);
+        if path != output || !path.is_file() {
+            return Err(t!("cmd-sdk-error"));
+        }
+        Ok(path)
+    }
 }
 
 fn receipt(workspace: &Path, delivery: &Delivery, result: &Value) -> Result<Receipt, String> {
@@ -383,5 +421,32 @@ mod tests {
         );
         assert!(receipt(cwd, &local, &json!({"zip":"pi-bug-report-../out.zip"})).is_err());
         assert!(receipt(cwd, &local, &json!({"report":"123"})).is_err());
+    }
+
+    #[test]
+    fn jsonl_export_rejects_relative_or_non_jsonl_targets() {
+        let snapshot = Snapshot {
+            workspace: PathBuf::from("."),
+            file: None,
+            id: None,
+            revision: None,
+            leaf: None,
+            model: None,
+            thinking: None,
+        };
+        let install = Installation {
+            executable: PathBuf::from("pi"),
+            version: crate::pi::TESTED_PI,
+            launch: crate::pi::Launch::default(),
+            capabilities: Default::default(),
+            stamp: Default::default(),
+        };
+        assert!(
+            snapshot
+                .export_jsonl(&install, Path::new("relative.jsonl"))
+                .is_err()
+        );
+        let abs_txt = std::env::temp_dir().join("notes.txt");
+        assert!(snapshot.export_jsonl(&install, &abs_txt).is_err());
     }
 }

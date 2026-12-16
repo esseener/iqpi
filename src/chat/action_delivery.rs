@@ -12,7 +12,10 @@ pub(super) struct Pending {
     _timeout: Task<()>,
 }
 
-fn active_branch(data: &Value, since: Option<&str>) -> Result<Option<String>, String> {
+pub(in crate::chat) fn active_branch(
+    data: &Value,
+    since: Option<&str>,
+) -> Result<Option<String>, String> {
     let changed = || t!("chat-command-changed");
     let entries = data["entries"].as_array().ok_or_else(changed)?;
     // 本地末行应与 Pi 的末行一致。分支指针则可以指向更早的任意一条记录。

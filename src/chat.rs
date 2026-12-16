@@ -531,6 +531,7 @@ pub struct ChatView {
     /// The session switched to a fork; the sidebar should reload its list.
     forked: bool,
     branch_state: Option<(String, PathBuf)>,
+    pending_jsonl_export: Option<(String, crate::pi::sdk::Snapshot, PathBuf)>,
     /// Built-in commands plus pi's (`get_commands`).
     slash_commands: Vec<slash::SlashCommand>,
     dynamic_commands: Option<usize>,
@@ -718,6 +719,7 @@ impl ChatView {
             jumping: None,
             forked: false,
             branch_state: None,
+            pending_jsonl_export: None,
             slash_commands: slash::builtin(),
             dynamic_commands: None,
             runtime: runtime::Runtime::default(),
@@ -1223,6 +1225,7 @@ impl ChatView {
         self.jumping = None;
         self.forked = false;
         self.branch_state = None;
+        self.pending_jsonl_export = None;
         self.compacting = false;
         self.navigating = None;
         self.answer_clock = None;
@@ -1626,7 +1629,9 @@ impl ChatView {
             return;
         }
         let command = record["command"].as_str().unwrap_or("?");
-        if command == "get_entries" && self.receive_review_branch(record, cx) {
+        if command == "get_entries"
+            && (self.receive_review_branch(record, cx) || self.receive_jsonl_export(record, cx))
+        {
             return;
         }
         if command == "clear_queue" {

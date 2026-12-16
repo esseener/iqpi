@@ -111,6 +111,7 @@ impl ChatView {
                 Page::Share(target) => self.render_share(*target, cx),
                 Page::Report(attachment) => self.render_report(*attachment, p, cx),
                 Page::Done(result) => self.render_receipt(result, cx),
+                Page::Changelog { text, .. } => self.render_changelog(text),
                 Page::Waiting | Page::Saved(..) | Page::Imported(..) | Page::Prepared(..) => {
                     div().into_any_element()
                 }
@@ -218,6 +219,33 @@ impl ChatView {
                     primary("bug-zip", t!("bug-zip"))
                         .on_click(cx.listener(|this, _, _, cx| this.review_delivery(false, cx))),
                 ),
+            Page::Changelog { text, path } => {
+                let copied = text.clone();
+                let open_path = path.clone();
+                footer()
+                    .when_some(open_path, |bar, file| {
+                        bar.child(
+                            Button::new("changelog-editor", t!("changelog-open-file"))
+                                .icon(IconName::File)
+                                .size(ButtonSize::Medium)
+                                .on_click(move |_, _, _| crate::platform::open_in_editor(&file)),
+                        )
+                    })
+                    .child(
+                        Button::new("changelog-copy", t!("menu-copy"))
+                            .icon(IconName::Copy)
+                            .size(ButtonSize::Medium)
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    copied.clone(),
+                                ));
+                            }),
+                    )
+                    .child(
+                        primary("changelog-close", t!("chat-close"))
+                            .on_click(cx.listener(|this, _, w, cx| this.close_action_panel(w, cx))),
+                    )
+            }
             _ => return None,
         })
     }
@@ -560,6 +588,20 @@ impl ChatView {
             ),
         )
         .into_any_element()
+    }
+
+    fn render_changelog(&self, text: &str) -> AnyElement {
+        let blocks = text.split("\n\n").take(300).map(|block| {
+            Label::new(block.trim_end().to_string())
+                .size(LabelSize::Small)
+                .into_any_element()
+        });
+        v_flex()
+            .gap(px(10.))
+            .w_full()
+            .flex_none()
+            .children(blocks)
+            .into_any_element()
     }
 }
 
