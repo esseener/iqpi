@@ -59,6 +59,8 @@ const DEFAULT_FILE: &str = r#"// iqpi settings.
   // Windows 任务栏右下角托盘图标；close_behavior 可选 "ask"（每次询问）/"tray"（直接最小化到托盘）/"quit"（直接退出）。
   "tray_icon": true,
   "close_behavior": "ask",
+  // 后台运行任务完成、出错或需要确认时，通过 Windows 系统通知与任务栏闪烁提醒。
+  "background_notifications": true,
   // 可选：Windows 全局唤醒/隐藏窗口快捷键（如 "F3"、"Ctrl+X"、"Alt+Space"）。
   // "wake_hotkey": "Alt+Space",
   // 可选：iqpi 外壳下载加速镜像前缀（仅 HTTPS，如 "https://ghfast.top"）；留空时优先直连并在失败时自动回退。
@@ -141,6 +143,8 @@ pub struct Settings {
     pub pi_update_reminders: bool,
     /// Windows 任务栏系统托盘小图标开关（默认开启）。
     pub tray_icon: bool,
+    /// 应用位于后台时，任务完成/失败/等待确认是否触发系统通知提醒（默认开启）。
+    pub background_notifications: bool,
     /// Windows 点击窗口关闭按钮时的行为：每次询问、最小化到托盘或直接退出。
     pub close_behavior: CloseBehavior,
     /// Windows 全局唤醒/隐藏快捷键（如 `"F3"`、`"Ctrl+Alt+P"`）。
@@ -175,6 +179,7 @@ impl Default for Settings {
             assistant_prompt: String::new(),
             pi_update_reminders: true,
             tray_icon: true,
+            background_notifications: true,
             close_behavior: CloseBehavior::Ask,
             wake_hotkey: None,
             app_update_mirror: None,
@@ -251,6 +256,9 @@ impl Settings {
                 .as_bool()
                 .unwrap_or(defaults.pi_update_reminders),
             tray_icon: value["tray_icon"].as_bool().unwrap_or(defaults.tray_icon),
+            background_notifications: value["background_notifications"]
+                .as_bool()
+                .unwrap_or(defaults.background_notifications),
             close_behavior: match value["close_behavior"].as_str().map(str::trim) {
                 Some(s) if s.eq_ignore_ascii_case("tray") => CloseBehavior::Tray,
                 Some(s) if s.eq_ignore_ascii_case("quit") => CloseBehavior::Quit,
@@ -1017,6 +1025,10 @@ mod tests {
         assert!(parse("{}").unwrap().pi_update_reminders);
         let off = set_top_level_value(DEFAULT_FILE, "pi_update_reminders", &json!(false));
         assert!(!parse(&off).unwrap().pi_update_reminders);
+
+        assert!(parse("{}").unwrap().background_notifications);
+        let bg_off = set_top_level_value(DEFAULT_FILE, "background_notifications", &json!(false));
+        assert!(!parse(&bg_off).unwrap().background_notifications);
     }
 
     #[test]

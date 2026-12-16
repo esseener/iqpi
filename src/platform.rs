@@ -11,6 +11,7 @@
 
 use gpui::Window;
 
+pub(crate) mod autostart;
 pub(crate) mod clipboard;
 pub(crate) mod hotkey;
 #[cfg(target_os = "windows")]
@@ -190,6 +191,67 @@ pub fn main_window_visible() -> bool {
     #[cfg(not(target_os = "windows"))]
     {
         true
+    }
+}
+
+/// 主窗口当前是否真正位于前台且未最小化；用于抑制前台焦点期间的冗余系统通知。
+pub fn is_main_window_foreground() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::sync::atomic::Ordering;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, IsIconic, IsWindowVisible,
+        };
+
+        let raw = MAIN_HWND.load(Ordering::SeqCst);
+        if raw == 0 {
+            return true;
+        }
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
+        // SAFETY: `hwnd` is the registered main window handle; Win32 compares HWND identity safely.
+        unsafe {
+            IsWindowVisible(hwnd).as_bool()
+                && !IsIconic(hwnd).as_bool()
+                && GetForegroundWindow() == hwnd
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
+}
+
+/// 当应用位于后台时，发送 Windows 托盘气球通知并在任务栏闪烁窗口图标提醒用户。
+pub fn notify_background(title: &str, body: &str, warning: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::sync::atomic::Ordering;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx,
+        };
+
+        let _ = tray::show_balloon(title, body, warning);
+        let raw = MAIN_HWND.load(Ordering::SeqCst);
+        if raw != 0 && !is_main_window_foreground() {
+            let hwnd = HWND(raw as *mut std::ffi::c_void);
+            let info = FLASHWINFO {
+                cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+                hwnd,
+                dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+                uCount: 3,
+                dwTimeout: 0,
+            };
+            // SAFETY: `info` points to a valid `FLASHWINFO` struct on the stack for `hwnd`.
+            unsafe {
+                let _ = FlashWindowEx(&info);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (title, body, warning);
     }
 }
 

@@ -133,10 +133,17 @@ fn sync_wake_hotkey(
 }
 
 #[cfg(target_os = "windows")]
-fn tray_labels() -> platform::tray::TrayLabels {
+fn tray_labels(hotkey: Option<&str>) -> platform::tray::TrayLabels {
+    let suffix = hotkey
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(|h| format!(" ({h})"))
+        .unwrap_or_default();
     platform::tray::TrayLabels {
-        show: t!("tray-show"),
-        hide: t!("tray-hide"),
+        show: format!("{}{suffix}", t!("tray-show")),
+        hide: format!("{}{suffix}", t!("tray-hide")),
+        new_chat: t!("tray-new-chat"),
+        settings: t!("tray-settings"),
         quit: t!("tray-quit"),
     }
 }
@@ -159,13 +166,26 @@ fn main() {
         print!("{}", two_face::acknowledgement::listing().to_md());
         return;
     }
-    // Usage: iqpi [workspace | iqpi://link]. A workspace is added to
+    // Usage: iqpi [--minimized] [workspace | iqpi://link]. A workspace is added to
     // the sidebar and a new session is opened in it.
-    let initial_link = std::env::args()
-        .nth(1)
-        .filter(|argument| argument.starts_with("iqpi:"));
-    let initial_workspace = std::env::args_os()
-        .nth(1)
+    let mut start_minimized = false;
+    let mut positional = Vec::new();
+    for arg in std::env::args_os().skip(1) {
+        if arg.to_str() == Some("--minimized") {
+            start_minimized = true;
+        } else {
+            positional.push(arg);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = start_minimized;
+    let first_arg = positional.into_iter().next();
+    let initial_link = first_arg
+        .as_ref()
+        .and_then(|argument| argument.to_str())
+        .filter(|argument| argument.starts_with("iqpi:"))
+        .map(str::to_string);
+    let initial_workspace = first_arg
         .filter(|_| initial_link.is_none())
         .map(PathBuf::from)
         .map(|path| match platform::canonical(&path) {
@@ -249,7 +269,9 @@ fn main() {
             if cx.has_global::<GlobalTray>()
                 && let Some(tray) = &cx.global::<GlobalTray>().0
             {
-                tray.set_labels(tray_labels());
+                tray.set_labels(tray_labels(
+                    settings::Settings::get(cx).wake_hotkey.as_deref(),
+                ));
             }
         })
         .detach();
@@ -319,7 +341,7 @@ fn main() {
         #[cfg(all(debug_assertions, target_os = "macos"))]
         let activate = automation::folder().is_none();
         #[cfg(not(all(debug_assertions, target_os = "macos")))]
-        let activate = true;
+        let activate = !start_minimized;
         let focused = window.update(cx, |view, window, cx| {
             platform::register_main_window(window);
             window.focus(&view.focus_handle(cx));
@@ -344,13 +366,20 @@ fn main() {
             let (tray_tx, mut tray_rx) =
                 futures::channel::mpsc::unbounded::<platform::tray::TrayCommand>();
             let initial_tray = if settings::Settings::get(cx).tray_icon {
+                let labels = tray_labels(settings::Settings::get(cx).wake_hotkey.as_deref());
                 tray_target.and_then(|target| {
-                    platform::tray::TrayIcon::spawn(target, tray_labels(), tray_tx.clone())
+                    platform::tray::TrayIcon::spawn(target, labels, tray_tx.clone())
                 })
             } else {
                 None
             };
+            let has_initial_tray = initial_tray.is_some();
             cx.set_global(GlobalTray(initial_tray));
+            if start_minimized && has_initial_tray {
+                let _ = window.update(cx, |_, window, _| platform::hide_window(window));
+            } else if start_minimized {
+                cx.activate(true);
+            }
             let (hotkey_tx, mut hotkey_rx) =
                 futures::channel::mpsc::unbounded::<platform::hotkey::HotkeyCommand>();
             cx.set_global(GlobalWakeHotkey::default());
@@ -360,16 +389,22 @@ fn main() {
                 cx,
             );
             cx.observe_global::<settings::Settings>(move |cx| {
-                let want_hotkey = settings::Settings::get(cx).wake_hotkey.clone();
-                sync_wake_hotkey(want_hotkey, &hotkey_tx, cx);
-                let want = settings::Settings::get(cx).tray_icon;
+                let current = settings::Settings::get(cx);
+                let want_hotkey = current.wake_hotkey.clone();
+                let want = current.tray_icon;
+                sync_wake_hotkey(want_hotkey.clone(), &hotkey_tx, cx);
                 let has = cx.has_global::<GlobalTray>() && cx.global::<GlobalTray>().0.is_some();
                 if want && !has {
+                    let labels = tray_labels(want_hotkey.as_deref());
                     let spawned = tray_target.and_then(|target| {
-                        platform::tray::TrayIcon::spawn(target, tray_labels(), tray_tx.clone())
+                        platform::tray::TrayIcon::spawn(target, labels, tray_tx.clone())
                     });
                     if cx.has_global::<GlobalTray>() {
                         cx.global_mut::<GlobalTray>().0 = spawned;
+                    }
+                } else if want && has {
+                    if let Some(tray) = &cx.global::<GlobalTray>().0 {
+                        tray.set_labels(tray_labels(want_hotkey.as_deref()));
                     }
                 } else if !want && has {
                     cx.global_mut::<GlobalTray>().0 = None;
@@ -392,6 +427,7 @@ fn main() {
                             platform::show_window(window);
                             window.activate_window();
                             cx.activate(true);
+                            view.focus_notified_chat(cx);
                             view.poll_visible_profile(cx);
                         }
                         platform::tray::TrayCommand::ToggleVisible => {
@@ -401,8 +437,23 @@ fn main() {
                                 platform::show_window(window);
                                 window.activate_window();
                                 cx.activate(true);
+                                view.focus_notified_chat(cx);
                                 view.poll_visible_profile(cx);
                             }
+                        }
+                        platform::tray::TrayCommand::NewChat => {
+                            platform::show_window(window);
+                            window.activate_window();
+                            cx.activate(true);
+                            view.new_chat_from_tray(window, cx);
+                            view.poll_visible_profile(cx);
+                        }
+                        platform::tray::TrayCommand::OpenSettings => {
+                            platform::show_window(window);
+                            window.activate_window();
+                            cx.activate(true);
+                            view.open_settings_from_tray(window, cx);
+                            view.poll_visible_profile(cx);
                         }
                         platform::tray::TrayCommand::Quit => {
                             platform::show_window(window);

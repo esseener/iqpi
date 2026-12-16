@@ -99,7 +99,7 @@ pub(super) fn target_of(executable: &Path) -> Option<InstallTarget> {
 
 /// 识别 Cargo 开发构建路径（`target/debug`、`target/release`、`target/<triple>/...`、`deps`）。
 #[cfg(any(target_os = "windows", test))]
-pub(super) fn is_dev_build_path(executable: &Path) -> bool {
+pub(crate) fn is_dev_build_path(executable: &Path) -> bool {
     use std::path::Component;
 
     let parts: Vec<String> = executable

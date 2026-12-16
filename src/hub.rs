@@ -373,6 +373,10 @@ struct OpenChat {
     /// Pi 可以提前分配文件名。组内新会话在首次发送前不写入布局。
     group_draft: Option<sidebar::Mark>,
     last_active: std::time::Instant,
+    /// 记录本会话是否经历过运行态，用于过滤打开历史或返回终端导致的 Settled 事件。
+    was_working: bool,
+    /// 避免同一轮等待审批/输入期间重复弹出桌面通知。
+    notified_waiting: bool,
     _subscription: Subscription,
 }
 
@@ -481,6 +485,8 @@ impl WorkspaceEntry {
 pub struct HubView {
     workspaces: Vec<WorkspaceEntry>,
     active_chat: Option<Entity<ChatView>>,
+    /// 最近一次在后台触发桌面通知的会话，点击托盘通知唤起时优先切回。
+    last_notified_chat: Option<Entity<ChatView>>,
     /// The pi of each setup; the default setup has the key `None`.
     setups: HashMap<SetupKey, SetupState>,
     known_versions: HashMap<SetupKey, pi::Version>,
@@ -754,6 +760,7 @@ impl HubView {
         let mut this = Self {
             workspaces: Vec::new(),
             active_chat: None,
+            last_notified_chat: None,
             setups: HashMap::new(),
             known_versions: pi_monitor::load_versions(state_path.as_deref()),
             last_project: None,
@@ -1543,6 +1550,8 @@ impl HubView {
             view: view.clone(),
             group_draft: None,
             last_active: std::time::Instant::now(),
+            was_working: false,
+            notified_waiting: false,
             _subscription: subscription,
         });
         self.report_session_state(&view, cx);
@@ -2109,6 +2118,40 @@ impl HubView {
                 self.update_sidebar(&chat, event, cx);
                 self.resume_updated_chat(&chat, cx);
                 self.report_session_state(&chat, cx);
+                let activity = chat.read(cx).session_activity();
+                let mut should_notify_waiting = false;
+                if let Some(open) = self
+                    .workspaces
+                    .iter_mut()
+                    .flat_map(|entry| entry.chats.iter_mut())
+                    .find(|open| open.view == chat)
+                {
+                    if matches!(activity, SessionActivity::Working)
+                        || matches!(event, ChatEvent::Submitted)
+                    {
+                        open.was_working = true;
+                        open.notified_waiting = false;
+                    } else if matches!(activity, SessionActivity::Waiting) {
+                        if !open.notified_waiting {
+                            open.notified_waiting = true;
+                            should_notify_waiting = true;
+                        }
+                    } else {
+                        open.notified_waiting = false;
+                    }
+                }
+                if should_notify_waiting
+                    && Settings::get(cx).background_notifications
+                    && !platform::is_main_window_foreground()
+                {
+                    let title = self.session_display_title(&chat, cx);
+                    platform::notify_background(
+                        &t!("notify-waiting-title"),
+                        &t!("notify-waiting-body", title = title),
+                        true,
+                    );
+                    self.last_notified_chat = Some(chat.clone());
+                }
                 cx.notify();
             }
             ChatEvent::Login { provider } => {
@@ -2156,6 +2199,36 @@ impl HubView {
             ChatEvent::Settled => {
                 self.update_sidebar(&chat, event, cx);
                 self.resume_updated_chat(&chat, cx);
+                let activity = chat.read(cx).session_activity();
+                let should_notify = self
+                    .workspaces
+                    .iter_mut()
+                    .flat_map(|entry| entry.chats.iter_mut())
+                    .find(|open| open.view == chat)
+                    .is_some_and(|open| {
+                        open.notified_waiting = false;
+                        std::mem::take(&mut open.was_working) || activity == SessionActivity::Failed
+                    });
+                if should_notify
+                    && Settings::get(cx).background_notifications
+                    && !platform::is_main_window_foreground()
+                {
+                    let title = self.session_display_title(&chat, cx);
+                    if activity == SessionActivity::Failed {
+                        platform::notify_background(
+                            &t!("notify-failed-title"),
+                            &t!("notify-failed-body", title = title),
+                            true,
+                        );
+                    } else {
+                        platform::notify_background(
+                            &t!("notify-done-title"),
+                            &t!("notify-done-body", title = title),
+                            false,
+                        );
+                    }
+                    self.last_notified_chat = Some(chat.clone());
+                }
                 // The run is written to disk now; refresh titles and order.
                 let workspace = chat.read(cx).workspace().to_path_buf();
                 self.load_sessions(&workspace, cx);
@@ -3055,6 +3128,41 @@ impl HubView {
         }
         self.load_sessions(&row.workspace, cx);
         cx.notify();
+    }
+
+    fn session_display_title(&self, chat: &Entity<ChatView>, cx: &App) -> String {
+        let title = chat.read(cx).title();
+        if !title.trim().is_empty() {
+            return title;
+        }
+        let ws = chat.read(cx).workspace();
+        ws.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "iqpi".to_string())
+    }
+
+    pub fn focus_notified_chat(&mut self, cx: &mut Context<Self>) {
+        if let Some(chat) = self.last_notified_chat.take() {
+            let exists = self
+                .workspaces
+                .iter()
+                .any(|entry| entry.chats.iter().any(|open| open.view == chat));
+            if exists {
+                self.activate(chat, cx);
+            }
+        }
+    }
+
+    pub fn new_chat_from_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.last_notified_chat = None;
+        self.close_settings(cx);
+        self.new_chat(&NewChat, window, cx);
+    }
+
+    pub fn open_settings_from_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.last_notified_chat = None;
+        self.open_settings(&OpenSettings, window, cx);
     }
 
     fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {

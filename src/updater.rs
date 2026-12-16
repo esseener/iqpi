@@ -3,7 +3,7 @@
 //! [POS]: 唯一负责 iqpi 外壳自身更新的状态机。Pi 内核更新仍由 pi_updates 独立处理。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
-mod install;
+pub(crate) mod install;
 mod release;
 
 use std::time::{Duration, Instant};

@@ -19,7 +19,7 @@ use crate::settings::{
     WakeHotkeyStatus,
 };
 use crate::text_input::TextInput;
-use crate::ui::{pi_gui_theme, prelude::*};
+use crate::ui::{pi_gui_theme, prelude::*, toast};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Section {
@@ -734,6 +734,80 @@ impl HubView {
                 ));
             }
             out.push(self.render_wake_hotkey_row(page, &current, cx));
+            out.push(row(
+                t!("settings-bg-notify").into(),
+                t!("settings-bg-notify-about").into(),
+                segmented(
+                    "background_notifications",
+                    vec![
+                        (
+                            json!(true),
+                            t!("wallpaper-on"),
+                            current.background_notifications,
+                        ),
+                        (
+                            json!(false),
+                            t!("wallpaper-off"),
+                            !current.background_notifications,
+                        ),
+                    ],
+                    cx,
+                ),
+            ));
+            let autostart_control = if platform::autostart::available() {
+                let enabled = platform::autostart::is_enabled();
+                h_flex()
+                    .gap(px(4.))
+                    .child(
+                        Button::new("autostart-on", t!("wallpaper-on"))
+                            .size(ButtonSize::Compact)
+                            .style(if enabled {
+                                ButtonStyle::Filled
+                            } else {
+                                ButtonStyle::Subtle
+                            })
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                match platform::autostart::set_enabled(true) {
+                                    Ok(()) => toast::success(t!("toast-autostart-enabled"), cx),
+                                    Err(error) => toast::error(
+                                        t!("toast-autostart-failed", error = error),
+                                        cx,
+                                    ),
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("autostart-off", t!("wallpaper-off"))
+                            .size(ButtonSize::Compact)
+                            .style(if !enabled {
+                                ButtonStyle::Filled
+                            } else {
+                                ButtonStyle::Subtle
+                            })
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                match platform::autostart::set_enabled(false) {
+                                    Ok(()) => toast::info(t!("toast-autostart-disabled"), cx),
+                                    Err(error) => toast::error(
+                                        t!("toast-autostart-failed", error = error),
+                                        cx,
+                                    ),
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element()
+            } else {
+                Label::new(t!("settings-autostart-portable-only"))
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted)
+                    .into_any_element()
+            };
+            out.push(row(
+                t!("settings-autostart").into(),
+                t!("settings-autostart-about").into(),
+                autostart_control,
+            ));
         }
         out
     }

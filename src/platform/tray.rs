@@ -14,7 +14,8 @@ use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -33,11 +34,57 @@ const WM_TRAY: u32 = WM_APP + 0x41;
 const TRAY_ID: u32 = 1;
 const CMD_TOGGLE: usize = 1001;
 const CMD_QUIT: usize = 1002;
+const CMD_NEW_CHAT: usize = 1003;
+const CMD_SETTINGS: usize = 1004;
 
 static TRAY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 
 pub fn is_running() -> bool {
     TRAY_ACTIVE.load(Ordering::SeqCst)
+}
+
+/// 将 UTF-8 字符串按 UTF-16 码元安全截断写入固定长零结尾缓冲区（不会截断代理对）。
+fn copy_wide_truncated<const N: usize>(text: &str) -> [u16; N] {
+    let mut out = [0u16; N];
+    if N == 0 {
+        return out;
+    }
+    let limit = N - 1;
+    let mut idx = 0;
+    for ch in text.chars() {
+        let len = ch.len_utf16();
+        if idx + len > limit {
+            break;
+        }
+        let mut buf = [0u16; 2];
+        for unit in ch.encode_utf16(&mut buf) {
+            out[idx] = *unit;
+            idx += 1;
+        }
+    }
+    out
+}
+
+/// 通过 Windows 系统托盘气球通知提示后台任务完成/出错/需要审批。
+pub fn show_balloon(title: &str, body: &str, warning: bool) -> bool {
+    let raw = TRAY_HWND.load(Ordering::SeqCst);
+    if raw == 0 || !TRAY_ACTIVE.load(Ordering::SeqCst) {
+        return false;
+    }
+    let hwnd = HWND(raw as *mut c_void);
+    let nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ID,
+        uFlags: NIF_INFO,
+        szInfoTitle: copy_wide_truncated::<64>(title),
+        szInfo: copy_wide_truncated::<256>(body),
+        dwInfoFlags: if warning { NIIF_WARNING } else { NIIF_INFO },
+        ..Default::default()
+    };
+    // SAFETY: `hwnd` is our active tray notification window registered under `TRAY_ID`.
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -131,6 +178,8 @@ unsafe fn load_app_icon(hinstance: HINSTANCE, small: bool) -> HICON {
 pub enum TrayCommand {
     Show,
     ToggleVisible,
+    NewChat,
+    OpenSettings,
     Quit,
 }
 
@@ -138,6 +187,8 @@ pub enum TrayCommand {
 pub struct TrayLabels {
     pub show: String,
     pub hide: String,
+    pub new_chat: String,
+    pub settings: String,
     pub quit: String,
 }
 
@@ -206,6 +257,7 @@ impl TrayIcon {
 impl Drop for TrayIcon {
     fn drop(&mut self) {
         let raw = self.tray_hwnd.swap(0, Ordering::SeqCst);
+        TRAY_HWND.store(0, Ordering::SeqCst);
         TRAY_ACTIVE.store(false, Ordering::SeqCst);
         if raw != 0 {
             let hwnd = HWND(raw as *mut c_void);
@@ -314,6 +366,7 @@ fn run_tray_loop(
         }
 
         tray_hwnd_slot.store(hwnd.0 as isize, Ordering::SeqCst);
+        TRAY_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
         TRAY_ACTIVE.store(true, Ordering::SeqCst);
         let _ = ready_tx.send(Some(hwnd.0 as isize));
 
@@ -324,6 +377,7 @@ fn run_tray_loop(
         }
 
         TRAY_ACTIVE.store(false, Ordering::SeqCst);
+        TRAY_HWND.store(0, Ordering::SeqCst);
         tray_hwnd_slot.store(0, Ordering::SeqCst);
         let nid = notify_data(hwnd, icon);
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
@@ -350,7 +404,7 @@ unsafe extern "system" fn tray_wnd_proc(
             if msg == WM_TRAY {
                 let event = (lparam.0 & 0xFFFF) as u32;
                 match event {
-                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_BALLOONUSERCLICK => {
                         let _ = state.sender.unbounded_send(TrayCommand::Show);
                     }
                     WM_RBUTTONUP => show_context_menu(hwnd, state),
@@ -387,8 +441,22 @@ unsafe fn show_context_menu(hwnd: HWND, state: &TrayState) {
         let visible =
             IsWindowVisible(state.main_hwnd).as_bool() && !IsIconic(state.main_hwnd).as_bool();
         let toggle_label = wide(if visible { &labels.hide } else { &labels.show });
+        let new_chat_label = wide(&labels.new_chat);
+        let settings_label = wide(&labels.settings);
         let quit_label = wide(&labels.quit);
         let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE, PCWSTR(toggle_label.as_ptr()));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_NEW_CHAT,
+            PCWSTR(new_chat_label.as_ptr()),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_SETTINGS,
+            PCWSTR(settings_label.as_ptr()),
+        );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, PCWSTR(quit_label.as_ptr()));
 
@@ -412,10 +480,31 @@ unsafe fn show_context_menu(hwnd: HWND, state: &TrayState) {
             CMD_TOGGLE => {
                 let _ = state.sender.unbounded_send(TrayCommand::ToggleVisible);
             }
+            CMD_NEW_CHAT => {
+                let _ = state.sender.unbounded_send(TrayCommand::NewChat);
+            }
+            CMD_SETTINGS => {
+                let _ = state.sender.unbounded_send(TrayCommand::OpenSettings);
+            }
             CMD_QUIT => {
                 let _ = state.sender.unbounded_send(TrayCommand::Quit);
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_truncation_keeps_nul_and_never_splits_surrogates() {
+        // 4 emoji characters = 8 UTF-16 code units; N=6 leaves space for 5 code units -> 2 emoji (4 units) + NUL.
+        let wide_emoji = copy_wide_truncated::<6>("🎉🎉🎉🎉");
+        assert_eq!(wide_emoji[4], 0);
+        assert_eq!(wide_emoji[5], 0);
+        let decoded = String::from_utf16(&wide_emoji[..4]).unwrap();
+        assert_eq!(decoded, "🎉🎉");
     }
 }
