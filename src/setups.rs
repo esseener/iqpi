@@ -1,3 +1,8 @@
+//! [INPUT]: settings.json 的 pi_setups 配置、用户主目录及规范化路径工具。
+//! [OUTPUT]: 解析与序列化 PiSetup 列表，提供项目归属切换及结构化 CLI 启动参数读写。
+//! [POS]: 项目启动配置底层模型，设置页与会话启动共用。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 //! pi setups: named ways to run pi, so each project can have its own.
 //!
 //! A setup is an entry of `pi_setups` in `settings.json`: which pi to run,
@@ -15,6 +20,63 @@ use crate::pi::Launch;
 
 /// Which setup: its name, or `None` for the default one.
 pub type SetupKey = Option<SharedString>;
+
+pub const BOOL_FLAGS: [&str; 4] = [
+    "--no-mcp",
+    "--no-skills",
+    "--no-extensions",
+    "--no-context-files",
+];
+
+pub fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|arg| arg == flag)
+}
+
+pub fn set_flag(args: &mut Vec<String>, flag: &str, enabled: bool) {
+    args.retain(|arg| arg != flag);
+    if enabled {
+        args.push(flag.to_owned());
+    }
+}
+
+pub fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    let prefix = format!("{flag}=");
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if let Some(rest) = arg.strip_prefix(&prefix) {
+            return Some(rest.to_owned());
+        }
+        if arg == flag {
+            return args.get(i + 1).cloned();
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn set_flag_value(args: &mut Vec<String>, flag: &str, value: Option<&str>) {
+    let prefix = format!("{flag}=");
+    let mut cleaned = Vec::with_capacity(args.len() + 2);
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            i += 2;
+            continue;
+        }
+        if args[i].starts_with(&prefix) {
+            i += 1;
+            continue;
+        }
+        cleaned.push(args[i].clone());
+        i += 1;
+    }
+    if let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) {
+        cleaned.push(flag.to_owned());
+        cleaned.push(raw.to_owned());
+    }
+    *args = cleaned;
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PiSetup {
@@ -319,5 +381,30 @@ mod tests {
         assert!(cleared.iter().all(|setup| setup.projects.is_empty()));
         // What is written reads back the same.
         assert_eq!(parse(&to_json(&moved)).0, moved);
+    }
+
+    #[test]
+    fn cli_flag_helpers_preserve_unrelated_arguments() {
+        let mut args = vec![
+            "--verbose".to_string(),
+            "--tools=read,bash".to_string(),
+            "--provider".to_string(),
+            "anthropic".to_string(),
+        ];
+        assert!(!has_flag(&args, "--no-mcp"));
+        set_flag(&mut args, "--no-mcp", true);
+        assert!(has_flag(&args, "--no-mcp"));
+        set_flag(&mut args, "--no-mcp", false);
+        assert!(!has_flag(&args, "--no-mcp"));
+
+        assert_eq!(flag_value(&args, "--tools").as_deref(), Some("read,bash"));
+        set_flag_value(&mut args, "--tools", Some("read,edit"));
+        assert_eq!(flag_value(&args, "--tools").as_deref(), Some("read,edit"));
+        assert!(args.contains(&"--verbose".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--provider", "anthropic"]));
+
+        set_flag_value(&mut args, "--tools", None);
+        assert_eq!(flag_value(&args, "--tools"), None);
+        assert_eq!(args, vec!["--verbose", "--provider", "anthropic"]);
     }
 }

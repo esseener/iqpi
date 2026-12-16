@@ -8,6 +8,7 @@
 //! Everything here blocks; call it from a background task.
 
 pub(crate) mod capabilities;
+pub(crate) mod context_files;
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub(crate) mod installer;
 pub(crate) mod llama;

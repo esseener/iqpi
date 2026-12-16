@@ -5,7 +5,8 @@
 
 use gpui::{AnyElement, Context, FontWeight, div, px};
 
-use super::{HubView, InstallationState, SETTINGS_FIELD_CONTEXT, SettingsPage};
+use super::{HubView, InstallationState, SETTINGS_FIELD_CONTEXT, SettingsPage, open_in_editor};
+use crate::pi::context_files::{self, ContextScope};
 use crate::pi::sdk::{ResourceItem, ResourceToggleRequest};
 use crate::pi_config::{self, BUILTIN_EXTENSIONS, InstalledPackage};
 use crate::sessions;
@@ -1046,6 +1047,53 @@ impl HubView {
                     .size(LabelSize::Small)
                     .color(Color::Muted),
             );
+        }
+
+        let ctx_files = context_files::discover(
+            page.pi.scope.agent_dir().as_deref(),
+            self.viewed_project(cx).as_deref(),
+        );
+        if !ctx_files.is_empty() {
+            let mut ctx_col = v_flex().gap(px(4.)).pt(px(4.)).child(
+                Label::new(t!("pi-res-context-title"))
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted)
+                    .weight(FontWeight::MEDIUM),
+            );
+            for (c_idx, item) in ctx_files.into_iter().enumerate() {
+                let scope = match item.scope {
+                    ContextScope::Global => t!("pi-res-context-global"),
+                    ContextScope::Project => t!("pi-res-context-project"),
+                };
+                let open_path = item.path.clone();
+                let label = sessions::display_path(&item.path);
+                ctx_col = ctx_col.child(
+                    h_flex()
+                        .id(("pi-ctx-file", c_idx))
+                        .w_full()
+                        .gap(px(6.))
+                        .px(px(6.))
+                        .py(px(4.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(colors.element_hover))
+                        .on_click(move |_, _, _| open_in_editor(&open_path))
+                        .child(
+                            Label::new(scope)
+                                .size(LabelSize::XSmall)
+                                .color(Color::Accent),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(px(12.))
+                                .truncate()
+                                .child(label),
+                        ),
+                );
+            }
+            panel = panel.child(ctx_col);
         }
 
         panel.into_any_element()

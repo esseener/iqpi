@@ -18,9 +18,16 @@ use crate::setups::{self, PiSetup, SetupKey};
 use crate::text_input::TextInput;
 use crate::ui::prelude::*;
 
-/// The fields of a setup that Settings edits; `env` and `args` are edited in
-/// the file.
-const FIELDS: [&str; 3] = ["name", "agent_dir", "executable"];
+/// The fields of a setup that Settings edits; arbitrary extra `env` and
+/// unknown `args` stay untouched in the file.
+const FIELDS: [&str; 6] = [
+    "name",
+    "agent_dir",
+    "executable",
+    "tools",
+    "exclude_tools",
+    "append_system_prompt",
+];
 
 fn field_key(setup: &str, field: &str) -> String {
     format!("{setup}\n{field}")
@@ -287,6 +294,15 @@ impl HubView {
                         .as_deref()
                         .map(crate::sessions::display_path)
                         .unwrap_or_default(),
+                    "tools" => {
+                        setups::flag_value(&setup.launch.args, "--tools").unwrap_or_default()
+                    }
+                    "exclude_tools" => setups::flag_value(&setup.launch.args, "--exclude-tools")
+                        .unwrap_or_default(),
+                    "append_system_prompt" => {
+                        setups::flag_value(&setup.launch.args, "--append-system-prompt")
+                            .unwrap_or_default()
+                    }
                     _ => setup
                         .launch
                         .executable
@@ -297,6 +313,9 @@ impl HubView {
                 let placeholder = match field {
                     "name" => t!("setups-field-name"),
                     "agent_dir" => "~/.pi/agent".to_string(),
+                    "tools" => "read,bash,edit,write".to_string(),
+                    "exclude_tools" => "bash".to_string(),
+                    "append_system_prompt" => t!("setups-append-prompt-placeholder"),
                     _ => t!("setups-field-pi-placeholder"),
                 };
                 let input = page
@@ -343,6 +362,15 @@ impl HubView {
             "name" if text.is_empty() || taken => {}
             "name" => edited.name = text.into(),
             "agent_dir" => edited.launch.agent_dir = path,
+            "tools" => setups::set_flag_value(&mut edited.launch.args, "--tools", Some(&text)),
+            "exclude_tools" => {
+                setups::set_flag_value(&mut edited.launch.args, "--exclude-tools", Some(&text))
+            }
+            "append_system_prompt" => setups::set_flag_value(
+                &mut edited.launch.args,
+                "--append-system-prompt",
+                Some(&text),
+            ),
             _ => edited.launch.executable = path,
         }
         if *edited == before {
@@ -353,6 +381,21 @@ impl HubView {
         if self.providers_setup.as_ref() == Some(setup) {
             self.providers_setup = Some(edited.name.clone());
         }
+        self.write_setups(&setups, cx);
+    }
+
+    fn toggle_setup_flag(
+        &mut self,
+        setup: &SharedString,
+        flag: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let mut setups = Settings::get(cx).pi_setups.clone();
+        let Some(edited) = setups.iter_mut().find(|other| other.name == *setup) else {
+            return;
+        };
+        let next = !setups::has_flag(&edited.launch.args, flag);
+        setups::set_flag(&mut edited.launch.args, flag, next);
         self.write_setups(&setups, cx);
     }
 
@@ -521,6 +564,42 @@ impl HubView {
                     .child(labeled(
                         t!("setups-field-pi"),
                         field("executable", None, cx),
+                    ))
+                    .child(h_flex().flex_wrap().gap(px(4.)).children(
+                        setups::BOOL_FLAGS.iter().enumerate().map(|(f_idx, &flag)| {
+                            let active = setups::has_flag(&setup.launch.args, flag);
+                            let setup_name = setup.name.clone();
+                            Button::new(("setup-flag", index * 10 + f_idx), flag)
+                                .size(ButtonSize::Compact)
+                                .style(if active {
+                                    ButtonStyle::Filled
+                                } else {
+                                    ButtonStyle::Subtle
+                                })
+                                .toggle_state(active)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_setup_flag(&setup_name, flag, cx);
+                                }))
+                        }),
+                    ))
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .child(
+                                labeled(t!("setups-field-tools"), field("tools", None, cx))
+                                    .flex_1(),
+                            )
+                            .child(
+                                labeled(
+                                    t!("setups-field-exclude-tools"),
+                                    field("exclude_tools", None, cx),
+                                )
+                                .flex_1(),
+                            ),
+                    )
+                    .child(labeled(
+                        t!("setups-field-append-prompt"),
+                        field("append_system_prompt", None, cx),
                     ))
                     .child(
                         h_flex()
