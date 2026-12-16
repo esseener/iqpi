@@ -3085,7 +3085,6 @@ impl Render for ChatView {
             .child(body)
             .children(self.render_progress(cx))
             .children(self.render_runtime_strip(false, cx))
-            .children(self.render_status_badges(cx))
             .child(self.render_composer(window, cx))
             .children(self.render_runtime_strip(true, cx))
             .children(self.render_selection_menu(cx))

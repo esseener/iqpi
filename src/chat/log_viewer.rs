@@ -111,7 +111,7 @@ impl ChatView {
         }
     }
 
-    pub(super) fn show_extension_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn show_extension_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.start_viewer(None, Page::Output, ListAlignment::Top, window, cx);
     }
 

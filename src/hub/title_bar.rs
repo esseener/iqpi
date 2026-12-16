@@ -241,6 +241,7 @@ impl HubView {
                                 }),
                         ),
                     )
+                    .children(self.render_session_badges(cx))
                     .child(
                         h_flex()
                             .flex_none()
@@ -529,6 +530,54 @@ impl HubView {
             .with_priority(2)
             .into_any_element(),
         )
+    }
+
+    /// 当前活动会话绑定的外部渠道徽章（如已启动的微信），紧挨顶栏右侧工具区显示。
+    fn render_session_badges(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if self.showing_settings() || self.search_open {
+            return Vec::new();
+        }
+        let Some(chat) = self.active_chat.clone() else {
+            return Vec::new();
+        };
+        let badges = chat.read(cx).runtime_badges();
+        if badges.is_empty() {
+            return Vec::new();
+        }
+        let colors = cx.theme().colors.clone();
+        let wallpaper = colors.is_wallpaper_mode();
+        badges
+            .into_iter()
+            .enumerate()
+            .map(|(index, badge)| {
+                let chat = chat.clone();
+                let colors = colors.clone();
+                let tip = format!("{} · {}", badge.raw, t!("log-extension"));
+                titlebar_control(
+                    h_flex()
+                        .id(("titlebar-session-badge", index))
+                        .h(px(if wallpaper { 30. } else { 24. }))
+                        .px(px(10.))
+                        .gap(px(6.))
+                        .cursor_pointer()
+                        .when(!wallpaper, |pill| {
+                            pill.rounded(px(999.))
+                                .bg(colors.element_background)
+                                .border_1()
+                                .border_color(colors.border_variant)
+                        })
+                        .when(wallpaper, |pill| colors.wallpaper_block(pill))
+                        .hover(move |s| s.bg(colors.ghost_element_hover))
+                        .child(Indicator::dot(badge.tone.dot_color()))
+                        .child(Label::new(badge.label).size(LabelSize::Small))
+                        .tooltip(Tooltip::text(tip))
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            chat.update(cx, |view, cx| view.show_extension_text(window, cx));
+                        })),
+                )
+                .into_any_element()
+            })
+            .collect()
     }
 
     fn render_right_toggle(&self, cx: &mut Context<Self>) -> Option<AnyElement> {

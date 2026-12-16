@@ -46,7 +46,7 @@ pub(super) fn parse_badge(key: &str, raw: &str) -> RuntimeBadge {
         .unwrap_or(trimmed)
         .trim();
     let lower = unwrapped.to_ascii_lowercase();
-    let tone = if unwrapped.contains(['🟢', '✅', '✓'])
+    let tone = if unwrapped.contains(['🟢', '✅', '✓', '▶'])
         || unwrapped.contains("已连接")
         || unwrapped.contains("在线")
         || unwrapped.contains("已启动")
@@ -103,6 +103,8 @@ pub(super) fn parse_badge(key: &str, raw: &str) -> RuntimeBadge {
                     | '🟡'
                     | '⚪'
                     | '⚫'
+                    | '▶'
+                    | '⇄'
                     | '⏸'
                     | '⏹'
                     | '⏳'
@@ -642,6 +644,7 @@ impl ChatView {
         self.push_notice(Tone::Info, t!("queue-removed", count = count));
     }
 
+    /// 仅返回当前会话中已启用/连接中的扩展渠道徽章；已停止或暂停的状态（如 `[微信 ⏸]`）不显示。
     pub fn runtime_badges(&self) -> Vec<RuntimeBadge> {
         if !matches!(self.connection, Connection::Ready(_)) {
             return Vec::new();
@@ -650,112 +653,8 @@ impl ChatView {
             .statuses
             .iter()
             .map(|(key, raw)| parse_badge(key, raw))
+            .filter(|badge| badge.tone != BadgeTone::Paused)
             .collect()
-    }
-
-    /// 紧贴输入栏上方的会话绑定扩展状态胶囊（如微信等渠道状态），与整体玻璃风格统一。
-    pub(super) fn render_status_badges(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !matches!(self.connection, Connection::Ready(_)) {
-            return None;
-        }
-        let rt = &self.runtime;
-        let badges = self.runtime_badges();
-        if badges.is_empty() && rt.title.is_none() && !rt.ui_overflow {
-            return None;
-        }
-        let colors = cx.theme().colors.clone();
-        let wallpaper = colors.is_wallpaper_mode();
-        let make_pill = |id: ElementId,
-                         dot: Color,
-                         label: String,
-                         tip: String,
-                         muted: bool,
-                         cx: &mut Context<Self>| {
-            let colors = colors.clone();
-            let base = h_flex()
-                .id(id)
-                .h(px(24.))
-                .px(px(9.))
-                .gap(px(6.))
-                .rounded(px(999.))
-                .cursor_pointer()
-                .when(!wallpaper, |pill| {
-                    pill.bg(colors.element_background)
-                        .border_1()
-                        .border_color(colors.border_variant)
-                })
-                .when(wallpaper, |pill| {
-                    colors.wallpaper_block(pill).rounded(px(999.))
-                })
-                .hover(move |s| s.bg(colors.ghost_element_hover))
-                .child(Indicator::dot(dot))
-                .child(Label::new(label).size(LabelSize::XSmall).color(if muted {
-                    Color::Muted
-                } else {
-                    Color::Default
-                }))
-                .tooltip(Tooltip::text(tip))
-                .on_click(cx.listener(|this, _, window, cx| this.show_extension_text(window, cx)));
-            base.into_any_element()
-        };
-
-        let mut pills: Vec<AnyElement> = badges
-            .into_iter()
-            .enumerate()
-            .map(|(index, badge)| {
-                let muted = badge.tone == BadgeTone::Paused;
-                let tip = format!("{} · {}", badge.raw, t!("log-extension"));
-                make_pill(
-                    ElementId::from(("runtime-badge", index)),
-                    badge.tone.dot_color(),
-                    badge.label,
-                    tip,
-                    muted,
-                    cx,
-                )
-            })
-            .collect();
-
-        if let Some(title) = &rt.title {
-            let label = truncate_chars(title, 28);
-            let tip = format!("{title} · {}", t!("log-extension"));
-            pills.push(make_pill(
-                ElementId::Name("runtime-title-badge".into()),
-                Color::Muted,
-                label,
-                tip,
-                true,
-                cx,
-            ));
-        }
-        if rt.ui_overflow {
-            pills.push(make_pill(
-                ElementId::Name("runtime-overflow-badge".into()),
-                Color::Warning,
-                t!("log-extension-limit"),
-                t!("log-extension"),
-                false,
-                cx,
-            ));
-        }
-
-        Some(
-            h_flex()
-                .w_full()
-                .flex_none()
-                .justify_center()
-                .px(px(12.))
-                .pb(px(6.))
-                .child(
-                    h_flex()
-                        .w(px(self.transcript_width.max(1.)))
-                        .max_w_full()
-                        .flex_wrap()
-                        .gap(px(6.))
-                        .children(pills),
-                )
-                .into_any_element(),
-        )
     }
 
     pub(super) fn render_runtime_strip(
@@ -885,9 +784,13 @@ mod tests {
         assert_eq!(paused.tone, BadgeTone::Paused);
         assert_eq!(paused.raw, "[微信 ⏸️]");
 
-        let active = parse_badge("wechat", "[微信 🟢]");
+        let active = parse_badge("wechat", "[微信 ⇄ ▶]");
         assert_eq!(active.label, "微信");
         assert_eq!(active.tone, BadgeTone::Active);
+
+        let active_plain = parse_badge("wechat", "[微信 ▶]");
+        assert_eq!(active_plain.label, "微信");
+        assert_eq!(active_plain.tone, BadgeTone::Active);
 
         let err = parse_badge("tg", "[Telegram 🔴 断开]");
         assert_eq!(err.label, "Telegram 断开");
