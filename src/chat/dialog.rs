@@ -45,6 +45,26 @@ pub(super) struct DialogRow {
     pub title: String,
     pub kind: DialogKind,
     pub state: DialogState,
+    /// 同一张卡片里已经回答过的前序提问（问题，回答），连续问答不会丢失记录。
+    pub history: Vec<(String, String)>,
+}
+
+const MAX_DIALOG_HISTORY: usize = 12;
+
+impl DialogRow {
+    /// 上一题已回答时，把它并入前序记录并显示下一题；否则原样退还。
+    fn follow_answered(&mut self, next: DialogRow) -> Result<(), DialogRow> {
+        let DialogState::Answered(answer) = self.state.clone() else {
+            return Err(next);
+        };
+        let mut history = std::mem::take(&mut self.history);
+        history.push((std::mem::take(&mut self.title), answer));
+        if history.len() > MAX_DIALOG_HISTORY {
+            history.remove(0);
+        }
+        *self = DialogRow { history, ..next };
+        Ok(())
+    }
 }
 
 /// The dialog pi is waiting on.
@@ -198,15 +218,24 @@ impl ChatView {
         state: DialogState,
         changed: &mut Vec<usize>,
     ) -> usize {
-        let dialog = DialogRow { title, kind, state };
-        if let Some(Row::Dialog(last)) = self.rows.last_mut()
-            && matches!(last.state, DialogState::Answered(_))
-        {
-            *last = dialog;
-            let index = self.rows.len() - 1;
-            changed.push(index);
-            return index;
-        }
+        let dialog = DialogRow {
+            title,
+            kind,
+            state,
+            history: Vec::new(),
+        };
+        let dialog = if let Some(Row::Dialog(last)) = self.rows.last_mut() {
+            match last.follow_answered(dialog) {
+                Ok(()) => {
+                    let index = self.rows.len() - 1;
+                    changed.push(index);
+                    return index;
+                }
+                Err(dialog) => dialog,
+            }
+        } else {
+            dialog
+        };
         self.rows.push(Row::Dialog(dialog));
         self.rows.len() - 1
     }
@@ -527,6 +556,7 @@ impl ChatView {
         &self,
         index: usize,
         row: &DialogRow,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = cx.theme().colors.clone();
@@ -546,28 +576,26 @@ impl ChatView {
         let key = |part: &str| SharedString::from(format!("{index}:{part}"));
 
         let title = (!row.title.trim().is_empty()).then(|| {
-            SelectableText::new(
-                key("dialog-title"),
-                SharedString::from(row.title.trim().to_string()),
+            let nodes = markdown::parse(row.title.trim());
+            markdown::render(
+                &format!("{index}:dialog-title"),
+                &nodes,
                 &self.selection,
+                window,
+                cx,
             )
-            .size(LabelSize::Small)
-            .color(if pending {
-                Color::Default
-            } else {
-                Color::Muted
-            })
         });
         let message = match &row.kind {
-            DialogKind::Confirm(message) if !message.trim().is_empty() => Some(
-                SelectableText::new(
-                    key("dialog-message"),
-                    SharedString::from(message.trim().to_string()),
+            DialogKind::Confirm(message) if !message.trim().is_empty() => {
+                let nodes = markdown::parse(message.trim());
+                Some(markdown::render(
+                    &format!("{index}:dialog-message"),
+                    &nodes,
                     &self.selection,
-                )
-                .size(LabelSize::Small)
-                .color(Color::Muted),
-            ),
+                    window,
+                    cx,
+                ))
+            }
             _ => None,
         };
 
@@ -575,49 +603,72 @@ impl ChatView {
             DialogState::Pending if pending && !row.kind.uses_composer() => {
                 let choices = row.kind.choices();
                 let confirm = matches!(row.kind, DialogKind::Confirm(_));
-                v_flex()
-                    .gap(px(2.))
-                    .children(choices.into_iter().enumerate().map(|(position, choice)| {
-                        let (label, description) = match choice.split_once(" — ") {
-                            Some((label, description)) => {
-                                (label.to_string(), Some(description.to_string()))
-                            }
-                            None => (choice.clone(), None),
-                        };
-                        let active = Some(position) == highlight;
-                        h_flex()
-                            .id(("dialog-choice", position))
-                            .items_start()
-                            .gap(px(8.))
-                            .px(px(8.))
-                            .py(px(5.))
-                            .rounded(px(10.))
-                            .cursor_pointer()
-                            .when(active, |this| this.bg(colors.element_selected))
-                            .hover(|style| style.bg(colors.element_hover))
-                            .child(if confirm {
-                                KeyHint::new(if position == 0 { "Y" } else { "N" })
-                            } else {
-                                KeyHint::new((position + 1).to_string())
-                            })
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .child(Label::new(label).size(LabelSize::Small))
-                                    .when_some(description, |this, description| {
-                                        this.child(
-                                            Label::new(description)
-                                                .size(LabelSize::XSmall)
-                                                .color(Color::Muted),
-                                        )
-                                    }),
+                if confirm {
+                    h_flex()
+                        .gap(px(8.))
+                        .children(choices.into_iter().enumerate().map(|(position, choice)| {
+                            let active = Some(position) == highlight;
+                            Button::new(
+                                ("dialog-confirm", position),
+                                format!("{choice} ({})", if position == 0 { "Y" } else { "N" }),
                             )
+                            .style(if active {
+                                ButtonStyle::Filled
+                            } else {
+                                ButtonStyle::Outlined
+                            })
                             .on_click(
                                 cx.listener(move |this, _, _, cx| this.pick_choice(position, cx)),
                             )
-                    }))
-                    .into_any_element()
+                        }))
+                        .into_any_element()
+                } else {
+                    v_flex()
+                        .gap(px(2.))
+                        .children(choices.into_iter().enumerate().map(|(position, choice)| {
+                            let (label, description) = match choice.split_once(" — ") {
+                                Some((label, description)) => {
+                                    (label.to_string(), Some(description.to_string()))
+                                }
+                                None => (choice.clone(), None),
+                            };
+                            let active = Some(position) == highlight;
+                            h_flex()
+                                .id(("dialog-choice", position))
+                                .items_start()
+                                .gap(px(8.))
+                                .px(px(8.))
+                                .py(px(5.))
+                                .rounded(px(10.))
+                                .cursor_pointer()
+                                .when(active, |this| this.bg(colors.element_selected))
+                                .hover(|style| style.bg(colors.element_hover))
+                                .child(if confirm {
+                                    KeyHint::new(if position == 0 { "Y" } else { "N" })
+                                } else {
+                                    KeyHint::new((position + 1).to_string())
+                                })
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .child(Label::new(label).size(LabelSize::Small))
+                                        .when_some(description, |this, description| {
+                                            this.child(
+                                                Label::new(description)
+                                                    .size(LabelSize::XSmall)
+                                                    .color(Color::Muted),
+                                            )
+                                        }),
+                                )
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.pick_choice(position, cx)
+                                    }),
+                                )
+                        }))
+                        .into_any_element()
+                }
             }
             DialogState::Pending => h_flex()
                 .gap(px(6.))
@@ -667,6 +718,48 @@ impl ChatView {
             }
         };
 
+        let (badge_text, badge_color) = match &row.state {
+            DialogState::Pending => (t!("dialog-status-pending"), Color::Accent),
+            DialogState::Answered(_) => (t!("dialog-status-answered"), Color::Success),
+            DialogState::Cancelled => (t!("dialog-status-cancelled"), Color::Placeholder),
+            DialogState::Closed => (t!("dialog-status-closed"), Color::Placeholder),
+        };
+        let history = (!row.history.is_empty()).then(|| {
+            v_flex()
+                .gap(px(4.))
+                .children(row.history.iter().map(|(question, answer)| {
+                    h_flex()
+                        .items_start()
+                        .gap(px(6.))
+                        .child(
+                            div().pt(px(2.)).child(
+                                Icon::new(IconName::Check)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Success),
+                            ),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(
+                                    Label::new(sessions::one_line(question, 140))
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted)
+                                        .truncate(),
+                                )
+                                .child(
+                                    Label::new(if answer.is_empty() {
+                                        t!("dialog-empty-answer")
+                                    } else {
+                                        sessions::one_line(answer, 200)
+                                    })
+                                    .size(LabelSize::Small)
+                                    .truncate(),
+                                ),
+                        )
+                }))
+        });
         let hints = pending.then(|| {
             let hint = |keys: &'static str, text: String| {
                 h_flex().gap(px(4.)).child(KeyHint::new(keys)).child(
@@ -704,17 +797,26 @@ impl ChatView {
             .min_w(px(0.))
             .overflow_hidden()
             .child(
-                h_flex().gap(px(6.)).child(assistant_avatar(26., cx)).child(
-                    Label::new(if pending {
-                        t!("dialog-pi-is-asking")
-                    } else {
-                        t!("dialog-pi-asked")
-                    })
-                    .size(LabelSize::XSmall)
-                    .color(Color::Muted)
-                    .weight(FontWeight::MEDIUM),
-                ),
+                h_flex()
+                    .gap(px(6.))
+                    .child(assistant_avatar(26., cx))
+                    .child(
+                        Label::new(if pending {
+                            t!("dialog-pi-is-asking")
+                        } else {
+                            t!("dialog-pi-asked")
+                        })
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted)
+                        .weight(FontWeight::MEDIUM),
+                    )
+                    .child(
+                        Label::new(badge_text)
+                            .size(LabelSize::XSmall)
+                            .color(badge_color),
+                    ),
             )
+            .children(history)
             .children(title)
             .children(message)
             .child(body)
@@ -746,5 +848,32 @@ mod tests {
         assert!(DialogKind::Input.accepts("/login"));
         assert!(!DialogKind::Input.accepts("  "));
         assert!(DialogKind::Editor.accepts(""));
+    }
+
+    #[test]
+    fn a_chain_of_questions_keeps_every_earlier_answer() {
+        let row = |title: &str, state: DialogState| DialogRow {
+            title: title.into(),
+            kind: DialogKind::Input,
+            state,
+            history: Vec::new(),
+        };
+        let mut card = row("第一题", DialogState::Answered("甲".into()));
+        assert!(
+            card.follow_answered(row("第二题", DialogState::Answered("乙".into())))
+                .is_ok()
+        );
+        assert_eq!(card.title, "第二题");
+        assert_eq!(card.history, [("第一题".to_string(), "甲".to_string())]);
+        assert!(
+            card.follow_answered(row("第三题", DialogState::Pending))
+                .is_ok()
+        );
+        assert_eq!(card.history.len(), 2);
+        assert_eq!(card.history[1].1, "乙");
+        // 待答的卡片不吸收下一题。
+        let rejected = card.follow_answered(row("第四题", DialogState::Pending));
+        assert!(rejected.is_err());
+        assert_eq!(card.title, "第三题");
     }
 }

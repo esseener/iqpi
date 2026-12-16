@@ -28,6 +28,9 @@ pub(super) struct Turn {
     pub first_detail: Option<usize>,
     pub update: Option<usize>,
     pub tools: usize,
+    pub subagents: usize,
+    pub thoughts: usize,
+    pub duration_ms: u64,
     pub running_tool: Option<usize>,
     pub stopped: bool,
     pub details: bool,
@@ -188,6 +191,12 @@ impl Timeline {
                         ..
                     } => {
                         let thoughts = has_thoughts(thinking, hidden);
+                        if !hidden {
+                            turn.thoughts += thinking
+                                .iter()
+                                .filter(|part| !part.trim().is_empty())
+                                .count();
+                        }
                         // 等消息结束、确认带工具调用后，才把公开说明放进进度条。
                         // 不预播最终答案，不提取思考或工具输出。
                         if active
@@ -221,11 +230,20 @@ impl Timeline {
                     }
                     Row::Tool {
                         manual: false,
+                        name,
                         status,
                         view,
+                        log,
+                        links,
                         ..
                     } => {
                         turn.tools += 1;
+                        if super::tool_card::is_subagent_tool(name, log, links) {
+                            turn.subagents += 1;
+                        }
+                        turn.duration_ms = turn
+                            .duration_ms
+                            .saturating_add(log.duration_ms.unwrap_or(0));
                         if *status == ToolStatus::Running {
                             turn.running_tool = Some(index);
                         }

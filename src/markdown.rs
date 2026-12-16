@@ -20,6 +20,7 @@ use gpui::{
 };
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
+use crate::markdown_ext::{self, CalloutKind, DetailsHtml};
 use crate::selectable::{SelectableText, SpanStyle, TextSelection};
 use crate::settings::Settings;
 use crate::ui::code_block::{self, CodeBlockCard};
@@ -66,6 +67,21 @@ pub enum Node {
         alt: String,
         url: SharedString,
     },
+    /// GitHub 提示框：`> [!NOTE]`、`> [!WARNING]` 等。
+    Callout {
+        kind: CalloutKind,
+        children: Vec<Node>,
+    },
+    /// `<details><summary>` 折叠块。`summary` 为空时显示默认标题。
+    Details {
+        summary: String,
+        children: Vec<Node>,
+    },
+    /// 独立公式 `$$..$$`：保留 LaTeX 原文供复制，`display` 为排版后的文本。
+    MathBlock {
+        raw: String,
+        display: String,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -76,8 +92,10 @@ pub struct Item {
 }
 
 pub fn parse(source: &str) -> Vec<Node> {
-    let options =
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_MATH;
     let mut builder = Builder {
         stack: vec![Frame::Root(Vec::new())],
         ..Builder::default()
@@ -91,6 +109,8 @@ pub fn parse(source: &str) -> Vec<Node> {
 enum Frame {
     Root(Vec<Node>),
     Quote(Vec<Node>),
+    /// 已读到 `<details>` 但还没读到 `</details>`，流式回答也会停在这里。
+    Details(String, Vec<Node>),
     List(Option<u64>, Vec<Item>),
     Item(Item),
 }
@@ -99,6 +119,7 @@ enum Open {
     Paragraph { tight: bool },
     Heading(u8),
     Code(Option<String>),
+    Html,
 }
 
 #[derive(Default)]
@@ -120,8 +141,20 @@ impl Builder {
             Event::Start(tag) => self.start(tag),
             Event::End(tag) => self.end(tag),
             Event::Text(text) => self.push_text(&text, false),
-            Event::Code(text) | Event::InlineMath(text) | Event::DisplayMath(text) => {
-                self.push_text(&text, true)
+            Event::Code(text) => self.push_text(&text, true),
+            Event::InlineMath(raw) => self.push_math(&raw),
+            Event::DisplayMath(raw) => {
+                // `$$..$$` 独占一段时，解析器先开了一个空段落。丢掉它，避免多出空行。
+                if matches!(self.open, Some(Open::Paragraph { .. })) && self.inline.text.is_empty()
+                {
+                    self.open = None;
+                } else {
+                    self.flush();
+                }
+                self.push_node(Node::MathBlock {
+                    display: crate::ui::math::format_latex(&raw),
+                    raw: raw.trim().to_string(),
+                });
             }
             Event::Html(text) | Event::InlineHtml(text) => self.push_text(&text, false),
             Event::FootnoteReference(name) => self.push_text(&format!("[{name}]"), false),
@@ -163,7 +196,7 @@ impl Builder {
             }
             Tag::HtmlBlock => {
                 self.flush();
-                self.open = Some(Open::Code(None));
+                self.open = Some(Open::Html);
             }
             Tag::BlockQuote(_) => {
                 self.flush();
@@ -213,18 +246,21 @@ impl Builder {
             }
             TagEnd::BlockQuote(_) => {
                 self.flush();
+                self.close_details();
                 if let Some(Frame::Quote(children)) = self.stack.pop() {
-                    self.push_node(Node::Quote(children));
+                    self.push_node(quote_or_callout(children));
                 }
             }
             TagEnd::List(_) => {
                 self.flush();
+                self.close_details();
                 if let Some(Frame::List(start, items)) = self.stack.pop() {
                     self.push_node(Node::List { start, items });
                 }
             }
             TagEnd::Item => {
                 self.flush();
+                self.close_details();
                 if let Some(Frame::Item(item)) = self.stack.pop()
                     && let Some(Frame::List(_, items)) = self.stack.last_mut()
                 {
@@ -294,7 +330,7 @@ impl Builder {
             // Tight list items have text without a paragraph around it.
             self.open = Some(Open::Paragraph { tight: true });
         }
-        let style = if matches!(self.open, Some(Open::Code(_))) {
+        let style = if self.raw_open() {
             SpanStyle::default()
         } else {
             SpanStyle {
@@ -306,7 +342,7 @@ impl Builder {
                 link: self.links.last().cloned(),
             }
         };
-        if !code && style.link.is_none() && !matches!(self.open, Some(Open::Code(_))) {
+        if !code && style.link.is_none() && !self.raw_open() {
             let ranges = crate::selectable::bare_url_ranges(text);
             if !ranges.is_empty() {
                 let mut pos = 0;
@@ -328,6 +364,65 @@ impl Builder {
         self.push_span(text, style);
     }
 
+    fn raw_open(&self) -> bool {
+        matches!(self.open, Some(Open::Code(_) | Open::Html))
+    }
+
+    /// 行内公式排版后以斜体显示，保持在段落里。
+    fn push_math(&mut self, raw: &str) {
+        if self.open.is_none() && self.table.is_none() {
+            self.open = Some(Open::Paragraph { tight: true });
+        }
+        let style = SpanStyle {
+            italic: true,
+            ..SpanStyle::default()
+        };
+        self.push_span(&crate::ui::math::format_latex(raw), style);
+    }
+
+    /// 连续读到不同层级的结束标记前，先把没有关闭的 `<details>` 收口。
+    fn close_details(&mut self) {
+        while matches!(self.stack.last(), Some(Frame::Details(..))) {
+            if let Some(Frame::Details(summary, children)) = self.stack.pop() {
+                self.push_node(Node::Details { summary, children });
+            }
+        }
+    }
+
+    fn flush_html(&mut self, text: String) {
+        match markdown_ext::classify_details_html(&text) {
+            Some(DetailsHtml::Open {
+                summary,
+                body,
+                closed: true,
+            }) => self.push_node(Node::Details {
+                summary,
+                children: parse(&body),
+            }),
+            Some(DetailsHtml::Open {
+                summary,
+                body,
+                closed: false,
+            }) => {
+                self.stack.push(Frame::Details(summary, Vec::new()));
+                for node in parse(&body) {
+                    self.push_node(node);
+                }
+            }
+            Some(DetailsHtml::Close) => {
+                if matches!(self.stack.last(), Some(Frame::Details(..)))
+                    && let Some(Frame::Details(summary, children)) = self.stack.pop()
+                {
+                    self.push_node(Node::Details { summary, children });
+                }
+            }
+            None => self.push_node(Node::Code {
+                language: None,
+                text: text.trim_end_matches('\n').to_string(),
+            }),
+        }
+    }
+
     /// Ends the open text block, if any.
     fn flush(&mut self) {
         let Some(open) = self.open.take() else {
@@ -341,13 +436,19 @@ impl Builder {
                 language,
                 text: inline.text.trim_end_matches('\n').to_string(),
             },
+            Open::Html => {
+                self.flush_html(inline.text);
+                return;
+            }
         };
         self.push_node(node);
     }
 
     fn push_node(&mut self, node: Node) {
         match self.stack.last_mut() {
-            Some(Frame::Root(children) | Frame::Quote(children)) => children.push(node),
+            Some(Frame::Root(children) | Frame::Quote(children) | Frame::Details(_, children)) => {
+                children.push(node)
+            }
             Some(Frame::Item(item)) => item.children.push(node),
             // Lists hold items only; anything else is malformed and dropped.
             Some(Frame::List(..)) | None => {}
@@ -362,7 +463,10 @@ impl Builder {
         }
         while self.stack.len() > 1 {
             match self.stack.pop() {
-                Some(Frame::Quote(children)) => self.push_node(Node::Quote(children)),
+                Some(Frame::Quote(children)) => self.push_node(quote_or_callout(children)),
+                Some(Frame::Details(summary, children)) => {
+                    self.push_node(Node::Details { summary, children })
+                }
                 Some(Frame::List(start, items)) => self.push_node(Node::List { start, items }),
                 Some(Frame::Item(item)) => {
                     if let Some(Frame::List(_, items)) = self.stack.last_mut() {
@@ -377,6 +481,34 @@ impl Builder {
             _ => Vec::new(),
         }
     }
+}
+
+/// 引用块首段带 `[!KIND]` 标记时改成提示框，并把标记从正文里剥掉。
+fn quote_or_callout(mut children: Vec<Node>) -> Node {
+    let marker = match children.first() {
+        Some(Node::Paragraph { inline, .. }) => markdown_ext::callout_marker(&inline.text),
+        _ => None,
+    };
+    let Some((kind, strip)) = marker else {
+        return Node::Quote(children);
+    };
+    if let Some(Node::Paragraph { inline, .. }) = children.first_mut() {
+        strip_inline_prefix(inline, strip);
+        if inline.text.is_empty() {
+            children.remove(0);
+        }
+    }
+    Node::Callout { kind, children }
+}
+
+fn strip_inline_prefix(inline: &mut Inline, bytes: usize) {
+    let bytes = bytes.min(inline.text.len());
+    inline.text.drain(..bytes);
+    inline.spans = std::mem::take(&mut inline.spans)
+        .into_iter()
+        .filter(|(range, _)| range.end > bytes)
+        .map(|(range, style)| (range.start.saturating_sub(bytes)..range.end - bytes, style))
+        .collect();
 }
 
 fn heading_level(level: HeadingLevel) -> u8 {
@@ -401,6 +533,9 @@ pub fn collect_image_urls(nodes: &[Node], out: &mut HashSet<String>) {
                 out.insert(url.to_string());
             }
             Node::Quote(children) => collect_image_urls(children, out),
+            Node::Callout { children, .. } | Node::Details { children, .. } => {
+                collect_image_urls(children, out)
+            }
             Node::List { items, .. } => {
                 for item in items {
                     collect_image_urls(&item.children, out);
@@ -425,6 +560,9 @@ fn collect_gallery_images(nodes: &[Node], base: Option<&Path>, out: &mut Vec<Lig
                 }
             }
             Node::Quote(children) => collect_gallery_images(children, base, out),
+            Node::Callout { children, .. } | Node::Details { children, .. } => {
+                collect_gallery_images(children, base, out)
+            }
             Node::List { items, .. } => {
                 for item in items {
                     collect_gallery_images(&item.children, base, out);
@@ -572,6 +710,127 @@ impl Renderer<'_> {
                         )))
                 }))
                 .into_any_element(),
+            Node::Callout { kind, children } => {
+                let (icon, color, tint, accent, title) = match kind {
+                    CalloutKind::Note => (
+                        IconName::Info,
+                        Color::Accent,
+                        colors.info_background,
+                        colors.info,
+                        t!("callout-note"),
+                    ),
+                    CalloutKind::Tip => (
+                        IconName::Sparkle,
+                        Color::Success,
+                        colors.success_background,
+                        colors.success,
+                        t!("callout-tip"),
+                    ),
+                    CalloutKind::Important => (
+                        IconName::Info,
+                        Color::Brand,
+                        colors.element_background,
+                        colors.border_focused,
+                        t!("callout-important"),
+                    ),
+                    CalloutKind::Warning => (
+                        IconName::Warning,
+                        Color::Warning,
+                        colors.warning_background,
+                        colors.warning,
+                        t!("callout-warning"),
+                    ),
+                    CalloutKind::Caution => (
+                        IconName::Warning,
+                        Color::Error,
+                        colors.error_background,
+                        colors.error,
+                        t!("callout-caution"),
+                    ),
+                };
+                v_flex()
+                    .mb(bottom(PARAGRAPH_SPACING))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .gap(px(4.))
+                    .rounded(px(6.))
+                    .border_l_4()
+                    .border_color(accent)
+                    .bg(tint)
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .child(Icon::new(icon).size(IconSize::Small).color(color))
+                            .child(
+                                Label::new(title)
+                                    .size(LabelSize::Small)
+                                    .color(color)
+                                    .weight(FontWeight::MEDIUM),
+                            ),
+                    )
+                    .children(self.children(key, children, window))
+                    .into_any_element()
+            }
+            Node::Details { summary, children } => DetailsCard {
+                key: SharedString::from(key.to_string()),
+                summary: if summary.trim().is_empty() {
+                    SharedString::from(t!("md-details"))
+                } else {
+                    SharedString::from(summary.clone())
+                },
+                body: self.children(key, children, window),
+            }
+            .into_any_element(),
+            Node::MathBlock { raw, display } => {
+                let copy = raw.clone();
+                let inline = Inline {
+                    text: display.clone(),
+                    spans: vec![(
+                        0..display.len(),
+                        SpanStyle {
+                            italic: true,
+                            ..SpanStyle::default()
+                        },
+                    )],
+                };
+                div()
+                    .mb(bottom(PARAGRAPH_SPACING))
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .px(px(12.))
+                            .py(px(8.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(colors.border_variant)
+                            .bg(colors.code_block_background)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .justify_center()
+                                    .child(self.text(key.to_string(), &inline)),
+                            )
+                            .child(
+                                IconButton::new(
+                                    SharedString::from(format!("{key}:copy-latex")),
+                                    IconName::Copy,
+                                )
+                                .size(ButtonSize::Compact)
+                                .icon_size(IconSize::XSmall)
+                                .tooltip(Tooltip::text(t!("md-copy-latex")))
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        copy.clone(),
+                                    ));
+                                    toast::success(t!("toast-latex-copied"), cx);
+                                    cx.stop_propagation();
+                                }),
+                            ),
+                    )
+                    .into_any_element()
+            }
             Node::Table { rows, header } => self.table(key, rows, *header, edges, window),
             Node::Image { alt, url } => {
                 if let Some(source) =
@@ -1009,6 +1268,64 @@ fn text_width(text: &str, family: Option<&SharedString>, size: f32, window: &mut
         .fold(px(0.), Pixels::max)
 }
 
+/// `<details>` 折叠块。展开状态按消息和块位置保存在窗口的键控状态里。
+#[derive(gpui::IntoElement)]
+struct DetailsCard {
+    key: SharedString,
+    summary: SharedString,
+    body: Vec<AnyElement>,
+}
+
+impl gpui::RenderOnce for DetailsCard {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
+        let colors = cx.theme().colors.clone();
+        let state = window.use_keyed_state(
+            SharedString::from(format!("md-details:{}", self.key)),
+            cx,
+            |_, _| false,
+        );
+        let open = *state.read(cx);
+        let toggle = state.clone();
+        v_flex()
+            .mb(px(PARAGRAPH_SPACING))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(colors.border_variant)
+            .child(
+                h_flex()
+                    .id(SharedString::from(format!("md-details-head:{}", self.key)))
+                    .gap(px(6.))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(colors.ghost_element_hover))
+                    .on_click(move |_, _, cx| {
+                        toggle.update(cx, |open, cx| {
+                            *open = !*open;
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        Icon::new(if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size(IconSize::XSmall)
+                        .color(Color::Muted),
+                    )
+                    .child(
+                        Label::new(self.summary)
+                            .size(LabelSize::Small)
+                            .weight(FontWeight::MEDIUM),
+                    ),
+            )
+            .when(open, |card| {
+                card.child(div().px(px(12.)).pb(px(8.)).children(self.body))
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1109,5 +1426,48 @@ mod tests {
             &nodes[1],
             Node::Image { alt, url } if alt == "图表" && url.as_ref() == "out/chart.png"
         ));
+    }
+
+    #[test]
+    fn github_callouts_lose_their_marker_and_keep_the_body() {
+        let nodes = parse("> [!WARNING]\n> 小心误删\n\n> 普通引用");
+        let Node::Callout { kind, children } = &nodes[0] else {
+            panic!("expected a callout, got {:?}", nodes[0]);
+        };
+        assert_eq!(*kind, CalloutKind::Warning);
+        assert_eq!(text_of(&children[0]), "小心误删");
+        assert!(matches!(&nodes[1], Node::Quote(_)));
+    }
+
+    #[test]
+    fn details_blocks_nest_their_markdown_body() {
+        let nodes =
+            parse("<details>\n<summary>更多</summary>\n\n正文 **重点**\n\n</details>\n\n后续");
+        let Node::Details { summary, children } = &nodes[0] else {
+            panic!("expected details, got {:?}", nodes[0]);
+        };
+        assert_eq!(summary, "更多");
+        assert_eq!(text_of(&children[0]), "正文 重点");
+        assert_eq!(text_of(&nodes[1]), "后续");
+
+        let single = parse("<details><summary>一行</summary>\n内部\n</details>");
+        assert!(matches!(
+            &single[0],
+            Node::Details { summary, children } if summary == "一行" && children.len() == 1
+        ));
+        // 流式回答停在中途时，已读到的内容仍进入折叠块。
+        let open = parse("<details>\n<summary>未完</summary>\n\n已输出");
+        assert!(matches!(&open[0], Node::Details { children, .. } if children.len() == 1));
+    }
+
+    #[test]
+    fn math_becomes_readable_text_and_prices_stay_plain() {
+        let nodes = parse("能量 $E = mc^2$ 守恒\n\n$$\\frac{a}{b}$$");
+        assert_eq!(text_of(&nodes[0]), "能量 E = mc² 守恒");
+        assert!(matches!(
+            &nodes[1],
+            Node::MathBlock { raw, display } if raw == "\\frac{a}{b}" && display == "a/b"
+        ));
+        assert_eq!(text_of(&parse("价格 $5 和 $10")[0]), "价格 $5 和 $10");
     }
 }

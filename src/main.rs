@@ -26,6 +26,7 @@ mod hub;
 mod jsonl;
 mod keys;
 mod markdown;
+mod markdown_ext;
 mod open_url;
 mod pi;
 mod pi_auth;

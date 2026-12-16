@@ -10,6 +10,7 @@ mod commands;
 mod composer;
 mod dialog;
 mod edit;
+mod find;
 mod history;
 mod log_viewer;
 mod markdown_cache;
@@ -32,6 +33,7 @@ mod submission;
 mod terminal;
 mod terminal_art;
 mod timeline;
+mod tool_card;
 mod tool_trace;
 mod transcript;
 mod tree;
@@ -104,6 +106,10 @@ actions!(
         DialogCancel,
         ReleasePluginView,
         PromptCancel,
+        OpenFind,
+        FindNext,
+        FindPrev,
+        CloseFind,
     ]
 );
 
@@ -136,6 +142,20 @@ pub fn bind_keys(cx: &mut App) {
             Some(text_input::KEY_CONTEXT),
         ),
         KeyBinding::new("escape", CancelRun, Some(KEY_CONTEXT)),
+        KeyBinding::new(&crate::keys::binding("cmd-f"), OpenFind, Some(KEY_CONTEXT)),
+        KeyBinding::new("escape", CloseFind, Some(find::FIND_CONTEXT)),
+        KeyBinding::new("shift-enter", FindPrev, Some(find::FIND_CONTEXT)),
+        KeyBinding::new(
+            "shift-enter",
+            FindPrev,
+            Some(&format!(
+                "{} && {}",
+                find::FIND_CONTEXT,
+                text_input::KEY_CONTEXT
+            )),
+        ),
+        KeyBinding::new("f3", FindNext, Some(find::FIND_CONTEXT)),
+        KeyBinding::new("shift-f3", FindPrev, Some(find::FIND_CONTEXT)),
         KeyBinding::new(
             &crate::keys::binding("cmd-shift-m"),
             ToggleModelPicker,
@@ -553,6 +573,7 @@ pub struct ChatView {
     slash_scroll: ScrollHandle,
     mentions: mentions::MentionState,
     snippets_popover: Option<snippets::SnippetsPopover>,
+    find_bar: Option<find::FindBar>,
     compacting: bool,
     tree: Option<TreeView>,
     /// The full output of one tool call (the row's log button).
@@ -772,6 +793,7 @@ impl ChatView {
             slash_scroll: ScrollHandle::new(),
             mentions: mentions::MentionState::default(),
             snippets_popover: None,
+            find_bar: None,
             compacting: false,
             tree: None,
             log_viewer: None,
@@ -2874,13 +2896,25 @@ impl ChatView {
         if self.dialog.is_some() {
             return Some(t!("chat-status-waiting"));
         }
-        if let Some(Row::Tool { name, .. }) = self
+        if let Some(Row::Tool {
+            name, log, links, ..
+        }) = self
             .timeline
             .current()
             .and_then(|turn| turn.running_tool)
             .and_then(|index| self.rows.get(index))
         {
-            return Some(t!("chat-status-running", tool = name));
+            let base = if tool_card::is_subagent_tool(name, log, links) {
+                t!("chat-status-subagent", tool = name)
+            } else {
+                t!("chat-status-running", tool = name)
+            };
+            return Some(
+                match log.started.map(|started| started.elapsed().as_secs()) {
+                    Some(seconds) if seconds >= 3 => format!("{base} · {seconds} s"),
+                    _ => base,
+                },
+            );
         }
         let streaming = self.active_assistant.and_then(|index| self.rows.get(index));
         if let Some(name) = &self.runtime.stream.preparing {
@@ -3066,6 +3100,7 @@ impl Render for ChatView {
                     )
                     .size_full(),
                 )
+                .children(self.render_find_bar(cx))
                 .when(scrolled_up, |container| {
                     let jump_bg = colors.elevated_surface_background.opacity(0.92);
                     container.child(
@@ -3174,6 +3209,7 @@ impl Render for ChatView {
             .on_action(cx.listener(Self::toggle_model_picker))
             .on_action(cx.listener(Self::copy_selection))
             .on_action(cx.listener(Self::select_all_block))
+            .on_action(cx.listener(Self::open_find))
             .size_full()
             .bg(colors.editor_background)
             .text_color(colors.text)
@@ -3251,14 +3287,6 @@ fn format_time(at: i64, full: bool) -> String {
             year = year,
             time = time
         )
-    }
-}
-
-fn tool_icon(name: &str) -> IconName {
-    match name {
-        "bash" | "bash (manual)" => IconName::Terminal,
-        "read" | "write" | "edit" | "ls" | "find" | "grep" => IconName::File,
-        _ => IconName::Tool,
     }
 }
 

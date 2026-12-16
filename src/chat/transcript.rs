@@ -284,6 +284,9 @@ impl ChatView {
                             w.ceil() + px(REPLY_LEFT + REPLY_RIGHT + AVATAR_SIZE + AVATAR_GAP + 6.)
                         })
                 };
+                let retry_row = self
+                    .turn_user_row(index)
+                    .is_some_and(|user_row| self.can_regenerate_message(user_row));
                 let content = v_flex()
                     .flex_1()
                     .min_w(px(0.))
@@ -341,7 +344,18 @@ impl ChatView {
                                         SelectableText::new(key("error"), error, &self.selection)
                                             .size(LabelSize::Small),
                                     ),
-                                ),
+                                )
+                                .when(retry_row, |banner| {
+                                    banner.child(
+                                        Button::new(("retry-turn", index), t!("chat-retry-turn"))
+                                            .icon(IconName::Refresh)
+                                            .size(ButtonSize::Compact)
+                                            .style(ButtonStyle::Subtle)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.regenerate_answer(index, window, cx)
+                                            })),
+                                    )
+                                }),
                         )
                     });
                 // 框随同一条消息的内容增高。宽代码在内部滚动，不改变外层列表宽度。
@@ -363,150 +377,7 @@ impl ChatView {
                     .child(content)
                     .into_any_element()
             }
-            Row::Tool {
-                manual: _,
-                name,
-                detail,
-                status,
-                output,
-                images,
-                expanded,
-                view,
-                log,
-                links,
-            } => {
-                let session_links = self.render_session_links(index, links, cx);
-                let plugin_view = view
-                    .as_ref()
-                    .map(|call_id| self.render_plugin_view(call_id, name, cx));
-                let plugin_prompt = self.render_plugin_prompt(index, window, cx);
-                let has_details = !output.is_empty() || !images.is_empty() || log.has_fields();
-                let running = *status == ToolStatus::Running;
-                let open = expanded.unwrap_or(default_open) && has_details;
-                let timing = match (running, log.started, log.duration_ms) {
-                    (true, Some(started), _) => Some(format!("{} s", started.elapsed().as_secs())),
-                    (false, _, Some(ms)) => Some(format_duration(ms)),
-                    _ => None,
-                };
-                let log_button =
-                    (log.has_output() || log.has_fields()).then(|| {
-                        IconButton::new(("tool-log", index), IconName::Terminal)
-                            .size(ButtonSize::Compact)
-                            .icon_size(IconSize::XSmall)
-                            .tooltip(Tooltip::text(if running {
-                                t!("chat-live-log")
-                            } else {
-                                t!("chat-full-log")
-                            }))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_log(index, window, cx)
-                            }))
-                    });
-                let status_icon = match status {
-                    ToolStatus::Running => Spinner::new()
-                        .size(IconSize::XSmall)
-                        .color(Color::Accent)
-                        .into_any_element(),
-                    ToolStatus::Done => Icon::new(IconName::Check)
-                        .size(IconSize::XSmall)
-                        .color(Color::Success)
-                        .into_any_element(),
-                    ToolStatus::Failed => Icon::new(IconName::Close)
-                        .size(IconSize::XSmall)
-                        .color(Color::Error)
-                        .into_any_element(),
-                };
-                v_flex()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(colors.border_variant)
-                    .map(|tool| colors.wallpaper_block(tool))
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .child(
-                        h_flex()
-                            .gap(px(6.))
-                            .h(px(28.))
-                            .pl(px(8.))
-                            .pr(px(4.))
-                            .when(!colors.is_wallpaper_mode(), |header| {
-                                header.bg(colors.panel_background)
-                            })
-                            .child(status_icon)
-                            .child(
-                                Icon::new(tool_icon(name))
-                                    .size(IconSize::XSmall)
-                                    .color(Color::Muted),
-                            )
-                            .child(
-                                div().min_w(px(0.)).max_w(gpui::relative(0.4)).child(
-                                    Label::new(name.clone())
-                                        .size(LabelSize::Small)
-                                        .weight(FontWeight::MEDIUM)
-                                        .truncate(),
-                                ),
-                            )
-                            .child(
-                                div().flex_1().min_w(px(0.)).child(
-                                    Label::new(attachments::display_text(detail))
-                                        .size(LabelSize::Small)
-                                        .color(Color::Muted)
-                                        .monospace()
-                                        .truncate(),
-                                ),
-                            )
-                            .when_some(timing, |this, timing| {
-                                this.child(
-                                    Label::new(timing)
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Placeholder),
-                                )
-                            })
-                            .children(log_button)
-                            .when(has_details, |this| {
-                                this.child(disclosure_button(
-                                    ("tool-disclosure", index),
-                                    open,
-                                    Disclosed::Output,
-                                    cx.listener(move |this, _, _, cx| this.toggle_tool(index, cx)),
-                                ))
-                            }),
-                    )
-                    .when(open, |this| {
-                        this.child(
-                            v_flex()
-                                .px(px(8.))
-                                .py(px(6.))
-                                .border_t_1()
-                                .border_color(colors.border_variant)
-                                .gap(px(6.))
-                                .when(!output.is_empty(), |container| {
-                                    container.child(
-                                        SelectableText::new(
-                                            key("output"),
-                                            SharedString::from(output.clone()),
-                                            &self.selection,
-                                        )
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Muted)
-                                        .monospace(),
-                                    )
-                                })
-                                .when(log.has_fields(), |body| {
-                                    body.child(self.tool_fields(index, log, cx))
-                                })
-                                .when(!images.is_empty(), |this| {
-                                    this.child(
-                                        div().pt(px(6.)).child(thumbnails(index, images, &colors)),
-                                    )
-                                }),
-                        )
-                    })
-                    .children(session_links)
-                    .children(plugin_prompt)
-                    .children(plugin_view)
-                    .into_any_element()
-            }
+            Row::Tool { .. } => self.render_tool_row(index, window, cx),
             Row::Summary {
                 kind,
                 state,
@@ -617,7 +488,7 @@ impl ChatView {
                     .children(body)
                     .into_any_element()
             }
-            Row::Dialog(dialog) => self.render_dialog(index, dialog, cx),
+            Row::Dialog(dialog) => self.render_dialog(index, dialog, window, cx),
             Row::Extension {
                 name, text, images, ..
             } => v_flex()
@@ -682,9 +553,13 @@ impl ChatView {
         };
 
         let actions = self.render_message_actions(index, cx);
+        let find_hit = self.find_current_row() == Some(index);
         h_flex()
             .id(("row", index))
             .group(ROW_GROUP)
+            .when(find_hit, |row| {
+                row.bg(colors.element_selected.opacity(0.45))
+            })
             .w_full()
             .justify_center()
             .px(px(ROW_GUTTER))

@@ -19,6 +19,7 @@ mod icon;
 mod label;
 pub(crate) mod lightbox;
 mod list_item;
+pub(crate) mod math;
 pub(crate) mod media;
 pub mod pi_gui_theme;
 pub(crate) mod prompt;

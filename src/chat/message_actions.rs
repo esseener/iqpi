@@ -48,7 +48,50 @@ fn copy_text(row: &Row) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
+/// 一行过程摘要：思考、普通工具、子智能体与总耗时，只列出非零项。
+fn turn_summary(turn: Turn) -> String {
+    let regular = turn.tools.saturating_sub(turn.subagents);
+    let mut parts = Vec::new();
+    if turn.thoughts > 0 {
+        parts.push(t!("chat-process-thoughts"));
+    }
+    if regular > 0 {
+        parts.push(t!("chat-process-tools", count = regular));
+    }
+    if turn.subagents > 0 {
+        parts.push(t!("chat-process-subagents", count = turn.subagents));
+    }
+    if turn.duration_ms >= 100 {
+        parts.push(format_duration(turn.duration_ms));
+    }
+    parts.join(" · ")
+}
+
 impl ChatView {
+    pub(super) fn export_answer_markdown(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(text) = self.rows.get(index).and_then(copy_text) else {
+            return;
+        };
+        let picker = cx.prompt_for_new_path(&self.workspace, Some("answer.md"));
+        cx.spawn(async move |_, cx| {
+            let Ok(Ok(Some(dest))) = picker.await else {
+                return;
+            };
+            let result = cx
+                .background_spawn(async move {
+                    std::fs::write(&dest, text).map_err(|error| error.to_string())
+                })
+                .await;
+            let _ = cx.update(|cx| match result {
+                Ok(()) => crate::ui::toast::success(t!("toast-file-saved"), cx),
+                Err(error) => {
+                    crate::ui::toast::error(t!("toast-file-save-failed", error = error), cx)
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn copy_message(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(text) = self.rows.get(index).and_then(copy_text) else {
             return;
@@ -107,6 +150,7 @@ impl ChatView {
         } else {
             t!("chat-process-open")
         };
+        let summary = turn_summary(turn);
         h_flex()
             .id(("process-toggle", turn.start))
             .flex_none()
@@ -122,6 +166,13 @@ impl ChatView {
                 label.clone()
             }))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_turn(turn.start, cx)))
+            .when(!summary.is_empty(), |toggle| {
+                toggle.child(
+                    Label::new(summary)
+                        .size(LabelSize::XSmall)
+                        .color(Color::Placeholder),
+                )
+            })
             .child(
                 Label::new(label)
                     .size(LabelSize::XSmall)
@@ -198,10 +249,9 @@ impl ChatView {
         let copied = self.copied.as_ref().is_some_and(|c| c.row == index);
         // 回退和另开会话会改写输入栏。有草稿时仍可用铅笔安全地编辑。
         let can_fork = self.can_fork() && self.composer.read(cx).text().is_empty();
-        let can_regen = !user
-            && self
-                .turn_user_row(index)
-                .is_some_and(|u| self.can_edit_message(u, cx));
+        let can_regen_row = (!user && can_copy)
+            .then(|| self.turn_user_row(index))
+            .flatten();
         let turn = self
             .timeline
             .turn(index)
@@ -249,6 +299,16 @@ impl ChatView {
                             t!("chat-fork-after-this-turn")
                         }))
                         .on_click(cx.listener(move |this, _, _, cx| this.fork_from_row(index, cx))),
+                )
+            })
+            .when(!user && can_copy, |bar| {
+                bar.child(
+                    IconButton::new(("export-md", index), IconName::FolderOpen)
+                        .icon_size(IconSize::Small)
+                        .tooltip(Tooltip::text(t!("chat-export-markdown")))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.export_answer_markdown(index, cx)
+                        })),
                 )
             })
             .when_some(jump, |bar, _| {
@@ -311,12 +371,18 @@ impl ChatView {
                         })),
                 )
             })
-            .when(can_regen, |bar| {
+            .when_some(can_regen_row, |bar, user_row| {
+                let allowed = self.can_regenerate_message(user_row);
                 bar.child(
                     IconButton::new(("regen-message", index), IconName::Refresh)
                         .icon_size(IconSize::Small)
                         .icon_color(Color::Muted)
-                        .tooltip(Tooltip::text(t!("chat-regenerate")))
+                        .disabled(!allowed)
+                        .tooltip(Tooltip::text(if self.is_running() {
+                            t!("chat-edit-wait")
+                        } else {
+                            t!("chat-regenerate")
+                        }))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.regenerate_answer(index, window, cx)
                         })),

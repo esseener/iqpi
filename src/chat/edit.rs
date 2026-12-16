@@ -108,11 +108,22 @@ impl ChatView {
         let Some(user_row) = self.turn_user_row(assistant_row) else {
             return;
         };
-        if !self.can_edit_message(user_row, cx) {
+        if !self.can_regenerate_message(user_row) {
             return;
         }
-        self.start_edit(user_row, window, cx);
+        self.begin_edit_row(user_row, false, window, cx);
         self.submit_revision(cx);
+    }
+
+    /// 重新生成不依赖输入法状态：拼音未上屏时按钮也保持可见和可点。
+    pub(super) fn can_regenerate_message(&self, row: usize) -> bool {
+        self.can_modify_session()
+            && self.received_state
+            && self.session_file.is_some()
+            && matches!(self.connection, Connection::Ready(_))
+            && self.action_panel.is_none()
+            && self.tree.is_none()
+            && matches!(self.rows.get(row), Some(Row::User { .. }))
     }
 
     pub(super) fn can_edit_message(&self, row: usize, cx: &App) -> bool {
@@ -130,6 +141,16 @@ impl ChatView {
         if !self.can_edit_message(row, cx) {
             return;
         }
+        self.begin_edit_row(row, true, window, cx);
+    }
+
+    fn begin_edit_row(
+        &mut self,
+        row: usize,
+        focus_composer: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(Row::User { text, images, .. }) = self.rows.get(row) else {
             return;
         };
@@ -155,7 +176,9 @@ impl ChatView {
             branched: false,
         });
         self.refresh_placeholder(cx);
-        window.focus(&self.composer_focus_handle(cx));
+        if focus_composer {
+            window.focus(&self.composer_focus_handle(cx));
+        }
         cx.notify();
     }
 
