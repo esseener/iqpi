@@ -557,6 +557,7 @@ pub struct HubView {
     plugins: Entity<PluginRegistry>,
     _plugin_subscriptions: Vec<Subscription>,
     _wallpaper_subscription: Subscription,
+    _ui_subscriptions: Vec<Subscription>,
     _prompt_task: Task<()>,
     _open_task: Task<()>,
     /// The projects whose pi is checked before their open sessions get a
@@ -733,6 +734,14 @@ impl HubView {
         .detach();
         // 调光和缩略图只影响根视图。主题变化由 settings::apply_theme 更新所有视图。
         let wallpaper_subscription = cx.observe(&wallpaper_store, |_, _, cx| cx.notify());
+        let toast = crate::ui::toast::init(cx);
+        let media = crate::ui::media::init(cx);
+        let lightbox = crate::ui::lightbox::init(cx);
+        let ui_subscriptions = vec![
+            cx.observe(&toast, |_, _, cx| cx.notify()),
+            cx.observe(&media, |_, _, cx| cx.notify()),
+            cx.observe(&lightbox, |_, _, cx| cx.notify()),
+        ];
         let state_save = crate::storage::PendingSave::default();
         let final_save = state_save.clone();
         cx.on_app_quit(move |_, _| {
@@ -793,6 +802,7 @@ impl HubView {
             plugins,
             _plugin_subscriptions: plugin_subscriptions,
             _wallpaper_subscription: wallpaper_subscription,
+            _ui_subscriptions: ui_subscriptions,
             _prompt_task: Task::ready(()),
             _open_task: Task::ready(()),
             reloading: HashSet::new(),
@@ -3515,6 +3525,14 @@ impl Render for HubView {
             .relative()
             .overflow_hidden()
             .key_context(KEY_CONTEXT)
+            .when(crate::ui::lightbox::is_open(cx), |view| {
+                view.capture_key_down(|event: &gpui::KeyDownEvent, window, cx| {
+                    if crate::ui::lightbox::handle_key(event.keystroke.key.as_str(), cx) {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                })
+            })
             .when(self.app_menu.is_some(), |view| {
                 view.capture_key_down(cx.listener(|this, key: &gpui::KeyDownEvent, window, cx| {
                     if key.keystroke.key != "escape"
@@ -3657,7 +3675,9 @@ impl Render for HubView {
             .children(
                 self.app_menu
                     .and_then(|menu| self.render_title_menu(menu, cx)),
-            );
+            )
+            .children(crate::ui::lightbox::render(window, cx))
+            .children(crate::ui::toast::render(cx));
         crate::window_frame::decorate(content, window, cx)
     }
 }

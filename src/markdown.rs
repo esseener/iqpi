@@ -8,7 +8,11 @@
 //! Zed's `markdown` crate). The source is parsed once per change into a small
 //! tree; every text block renders as one selectable text element.
 
+use std::cell::Cell;
+use std::collections::HashSet;
 use std::ops::Range;
+use std::path::Path;
+use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Element, ElementId, Entity, FontWeight,
@@ -18,6 +22,8 @@ use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, T
 
 use crate::selectable::{SelectableText, SpanStyle, TextSelection};
 use crate::settings::Settings;
+use crate::ui::lightbox::LightboxItem;
+use crate::ui::media::{self, InlineMediaCard};
 use crate::ui::prelude::*;
 
 /// Text plus styled byte ranges (sorted, not overlapping).
@@ -53,6 +59,10 @@ pub enum Node {
     Table {
         rows: Vec<Vec<Inline>>,
         header: bool,
+    },
+    Image {
+        alt: String,
+        url: SharedString,
     },
 }
 
@@ -98,6 +108,7 @@ struct Builder {
     italic: usize,
     strike: usize,
     links: Vec<SharedString>,
+    image: Option<(String, SharedString)>,
     table: Option<(Vec<Vec<Inline>>, bool)>,
 }
 
@@ -177,8 +188,17 @@ impl Builder {
             Tag::Emphasis => self.italic += 1,
             Tag::Strong => self.bold += 1,
             Tag::Strikethrough => self.strike += 1,
-            Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
-                self.links.push(SharedString::from(dest_url.to_string()))
+            Tag::Link { dest_url, .. } => self.links.push(SharedString::from(dest_url.to_string())),
+            Tag::Image { dest_url, .. } => {
+                let url = SharedString::from(dest_url.to_string());
+                if self.table.is_some() {
+                    self.links.push(url);
+                } else {
+                    if !self.inline.text.is_empty() {
+                        self.flush();
+                    }
+                    self.image = Some((String::new(), url));
+                }
             }
             _ => {}
         }
@@ -230,15 +250,42 @@ impl Builder {
             TagEnd::Emphasis => self.italic = self.italic.saturating_sub(1),
             TagEnd::Strong => self.bold = self.bold.saturating_sub(1),
             TagEnd::Strikethrough => self.strike = self.strike.saturating_sub(1),
-            TagEnd::Link | TagEnd::Image => {
+            TagEnd::Link => {
                 self.links.pop();
+            }
+            TagEnd::Image => {
+                if self.table.is_some() {
+                    self.links.pop();
+                } else if let Some((alt, url)) = self.image.take() {
+                    self.push_node(Node::Image { alt, url });
+                }
             }
             _ => {}
         }
     }
 
+    fn push_span(&mut self, text: &str, style: SpanStyle) {
+        if text.is_empty() {
+            return;
+        }
+        let start = self.inline.text.len();
+        self.inline.text.push_str(text);
+        let end = self.inline.text.len();
+        if style == SpanStyle::default() {
+            return;
+        }
+        match self.inline.spans.last_mut() {
+            Some((range, last)) if range.end == start && *last == style => range.end = end,
+            _ => self.inline.spans.push((start..end, style)),
+        }
+    }
+
     fn push_text(&mut self, text: &str, code: bool) {
         if text.is_empty() {
+            return;
+        }
+        if let Some((alt, _)) = &mut self.image {
+            alt.push_str(text);
             return;
         }
         if self.open.is_none() && self.table.is_none() {
@@ -257,16 +304,26 @@ impl Builder {
                 link: self.links.last().cloned(),
             }
         };
-        let start = self.inline.text.len();
-        self.inline.text.push_str(text);
-        let end = self.inline.text.len();
-        if style == SpanStyle::default() {
-            return;
+        if !code && style.link.is_none() && !matches!(self.open, Some(Open::Code(_))) {
+            let ranges = crate::selectable::bare_url_ranges(text);
+            if !ranges.is_empty() {
+                let mut pos = 0;
+                for range in ranges {
+                    if range.start > pos {
+                        self.push_span(&text[pos..range.start], style.clone());
+                    }
+                    let mut link_style = style.clone();
+                    link_style.link = Some(SharedString::from(text[range.clone()].to_string()));
+                    self.push_span(&text[range.clone()], link_style);
+                    pos = range.end;
+                }
+                if pos < text.len() {
+                    self.push_span(&text[pos..], style);
+                }
+                return;
+            }
         }
-        match self.inline.spans.last_mut() {
-            Some((range, last)) if range.end == start && *last == style => range.end = end,
-            _ => self.inline.spans.push((start..end, style)),
-        }
+        self.push_span(text, style);
     }
 
     /// Ends the open text block, if any.
@@ -335,6 +392,47 @@ fn heading_level(level: HeadingLevel) -> u8 {
 // settings (`agent_font_size`, `buffer_font_*`), with Zed's proportions.
 const PARAGRAPH_SPACING: f32 = 8.;
 
+pub fn collect_image_urls(nodes: &[Node], out: &mut HashSet<String>) {
+    for node in nodes {
+        match node {
+            Node::Image { url, .. } => {
+                out.insert(url.to_string());
+            }
+            Node::Quote(children) => collect_image_urls(children, out),
+            Node::List { items, .. } => {
+                for item in items {
+                    collect_image_urls(&item.children, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_gallery_images(nodes: &[Node], base: Option<&Path>, out: &mut Vec<LightboxItem>) {
+    for node in nodes {
+        match node {
+            Node::Image { alt, url } => {
+                if let Some(source) = media::resolve_media_source(url.as_ref(), base) {
+                    let label = if alt.trim().is_empty() {
+                        SharedString::from(source.label())
+                    } else {
+                        SharedString::from(alt.clone())
+                    };
+                    out.push(LightboxItem { source, label });
+                }
+            }
+            Node::Quote(children) => collect_gallery_images(children, base, out),
+            Node::List { items, .. } => {
+                for item in items {
+                    collect_gallery_images(&item.children, base, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Renders parsed markdown. `key` must be unique and stable per message: it
 /// identifies text blocks for selection and element ids.
 pub fn render(
@@ -345,6 +443,9 @@ pub fn render(
     cx: &App,
 ) -> AnyElement {
     let settings = Settings::get(cx);
+    let link_base = selection.read(cx).link_base().map(Path::to_path_buf);
+    let mut gallery_items = Vec::new();
+    collect_gallery_images(nodes, link_base.as_deref(), &mut gallery_items);
     let renderer = Renderer {
         selection,
         cx,
@@ -353,6 +454,9 @@ pub fn render(
         code: settings.buffer_font_size,
         code_line: settings.buffer_line_height(),
         code_font: settings.buffer_font_family.clone(),
+        link_base,
+        gallery: Arc::new(gallery_items),
+        next_image: Cell::new(0),
     };
     let last = nodes.len().saturating_sub(1);
     v_flex()
@@ -385,6 +489,9 @@ struct Renderer<'a> {
     code: f32,
     code_line: f32,
     code_font: SharedString,
+    link_base: Option<std::path::PathBuf>,
+    gallery: Arc<Vec<LightboxItem>>,
+    next_image: Cell<usize>,
 }
 
 impl Renderer<'_> {
@@ -464,6 +571,43 @@ impl Renderer<'_> {
                 }))
                 .into_any_element(),
             Node::Table { rows, header } => self.table(key, rows, *header, edges, window),
+            Node::Image { alt, url } => {
+                if let Some(source) =
+                    media::resolve_media_source(url.as_ref(), self.link_base.as_deref())
+                {
+                    let index = self.next_image.get();
+                    self.next_image.set(index + 1);
+                    div()
+                        .mt(top(4.))
+                        .mb(bottom(PARAGRAPH_SPACING))
+                        .child(InlineMediaCard::new(
+                            key.to_string(),
+                            source,
+                            alt.clone(),
+                            self.gallery.clone(),
+                            index,
+                        ))
+                        .into_any_element()
+                } else {
+                    let display = if alt.trim().is_empty() {
+                        url.to_string()
+                    } else {
+                        format!("{alt} ({url})")
+                    };
+                    let span = SpanStyle {
+                        link: Some(url.clone()),
+                        ..SpanStyle::default()
+                    };
+                    div()
+                        .mb(bottom(PARAGRAPH_SPACING))
+                        .child(
+                            SelectableText::new(key.to_string(), display.clone(), self.selection)
+                                .spans(vec![(0..display.len(), span)])
+                                .text_size(px(self.body), px(self.body_line)),
+                        )
+                        .into_any_element()
+                }
+            }
         }
     }
 
@@ -926,5 +1070,23 @@ mod tests {
             panic!("expected a list, got {:?}", nodes[1]);
         };
         assert_eq!(text_of(&items[0].children[1]), "print(1)");
+    }
+
+    #[test]
+    fn parses_markdown_images_and_bare_urls_preserving_trailing_cjk() {
+        let nodes = parse("看这里 https://example.com/a.png。\n\n![图表](out/chart.png)");
+        let Node::Paragraph { inline, .. } = &nodes[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(inline.text, "看这里 https://example.com/a.png。");
+        assert_eq!(inline.spans.len(), 1);
+        assert_eq!(
+            inline.spans[0].1.link.as_ref().map(|s| s.as_ref()),
+            Some("https://example.com/a.png")
+        );
+        assert!(matches!(
+            &nodes[1],
+            Node::Image { alt, url } if alt == "图表" && url.as_ref() == "out/chart.png"
+        ));
     }
 }

@@ -3256,18 +3256,41 @@ fn thumbnail_strip_width(images: &[Picture]) -> gpui::Pixels {
     px(width + (images.len().min(3).saturating_sub(1) as f32 * 8.))
 }
 
+fn picture_lightbox_item(picture: &Picture, index: usize) -> crate::ui::lightbox::LightboxItem {
+    let source = match picture {
+        Picture::File(path) => crate::ui::media::MediaSource::Local(path.clone()),
+        Picture::Data(image) => crate::ui::media::MediaSource::Inline {
+            format: image.format,
+            bytes: std::sync::Arc::from(image.bytes.as_slice()),
+        },
+    };
+    let label = match picture {
+        Picture::File(path) => path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| source.label()),
+        Picture::Data(_) => format!("{} #{}", t!("attachment-image-label"), index + 1),
+    };
+    crate::ui::lightbox::LightboxItem {
+        source,
+        label: label.into(),
+    }
+}
+
 fn thumbnails(row: usize, images: &[Picture], colors: &crate::ui::ThemeColors) -> AnyElement {
+    let gallery: Vec<_> = images
+        .iter()
+        .enumerate()
+        .map(|(i, pic)| picture_lightbox_item(pic, i))
+        .collect();
     h_flex()
         .w_full()
         .min_w(px(0.))
         .flex_wrap()
         .gap(px(8.))
         .children(images.iter().enumerate().map(|(position, picture)| {
-            let path = match picture {
-                Picture::File(path) => Some(path.clone()),
-                Picture::Data(_) => None,
-            };
             let width = thumbnail_width(picture);
+            let gallery = gallery.clone();
             div()
                 .id(ElementId::Name(format!("thumb-{row}-{position}").into()))
                 .w(px(width))
@@ -3278,9 +3301,10 @@ fn thumbnails(row: usize, images: &[Picture], colors: &crate::ui::ThemeColors) -
                 .border_color(colors.border_variant)
                 .bg(colors.element_background)
                 .overflow_hidden()
-                .when_some(path, |this, path| {
-                    this.cursor_pointer()
-                        .on_click(move |_, _, cx| cx.open_with_system(&path))
+                .cursor_pointer()
+                .on_click(move |_, _, cx| {
+                    crate::ui::lightbox::open(gallery.clone(), position, cx);
+                    cx.stop_propagation();
                 })
                 .child(picture.preview())
         }))

@@ -244,8 +244,29 @@ impl ChatView {
                         )
                         .into_any_element();
                 }
+                let bare_media = answer
+                    .as_ref()
+                    .map(|blocks| {
+                        let base = self.selection.read(cx).link_base().map(Path::to_path_buf);
+                        self.markdown_cache
+                            .bare_media(index, text, base.as_deref(), blocks)
+                    })
+                    .unwrap_or_default();
+                let bare_gallery = if bare_media.is_empty() {
+                    None
+                } else {
+                    Some(std::sync::Arc::new(
+                        bare_media
+                            .iter()
+                            .map(|(source, label)| crate::ui::lightbox::LightboxItem {
+                                source: source.clone(),
+                                label: SharedString::from(label.clone()),
+                            })
+                            .collect::<Vec<_>>(),
+                    ))
+                };
                 // 思考单独展开，不参与最终答复的宽度测量。
-                let natural = if *streaming || error.is_some() {
+                let natural = if *streaming || error.is_some() || !bare_media.is_empty() {
                     None
                 } else {
                     self.markdown_cache
@@ -278,6 +299,26 @@ impl ChatView {
                             window,
                             cx,
                         ))
+                    })
+                    .when_some(bare_gallery, |this, gallery| {
+                        this.child(
+                            h_flex()
+                                .w_full()
+                                .min_w(px(0.))
+                                .flex_wrap()
+                                .gap(px(8.))
+                                .children(bare_media.into_iter().enumerate().map(
+                                    |(pos, (source, label))| {
+                                        crate::ui::media::InlineMediaCard::new(
+                                            format!("{index}:bare:{pos}"),
+                                            source,
+                                            label,
+                                            gallery.clone(),
+                                            pos,
+                                        )
+                                    },
+                                )),
+                        )
                     })
                     .when_some(error.clone(), |this, error| {
                         this.child(

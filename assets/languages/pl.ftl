@@ -1657,3 +1657,29 @@ settings-hotkey-active = Aktywny skrót globalny: { $key }
 settings-hotkey-conflict = Nie udało się zarejestrować skrótu { $key }; może go używać inny program.
 settings-hotkey-need-modifier = Dla zwykłych klawiszy dodaj Ctrl, Alt lub Win (F1–F24 działają samodzielnie).
 settings-hotkey-invalid = Nieobsługiwany format skrótu. Spróbuj np. F3, Ctrl+X lub Alt+Space.
+
+media-loading = Wczytywanie obrazu…
+media-load-failed = Nie udało się wczytać obrazu: { $error }
+media-retry = Ponów
+media-open-browser = Otwórz w przeglądarce
+media-copy-image = Kopiuj obraz
+media-save-image = Zapisz jako…
+media-reveal-file = Pokaż w folderze
+media-fit = Dopasuj
+media-zoom-in = Powiększ
+media-zoom-out = Pomniejsz
+media-prev = Poprzedni obraz
+media-next = Następny obraz
+
+menu-open-link = Otwórz link
+menu-copy-link = Kopiuj adres linku
+menu-reveal-in-folder = Pokaż w folderze
+
+toast-copied = Skopiowano do schowka
+toast-link-copied = Link skopiowany
+toast-image-copied = Obraz skopiowany do schowka
+toast-image-saved = Obraz zapisany
+toast-image-copy-failed = Nie udało się skopiować obrazu: { $error }
+toast-image-save-failed = Nie udało się zapisać obrazu: { $error }
+toast-link-not-found = Nie znaleziono elementu: { $target }
+

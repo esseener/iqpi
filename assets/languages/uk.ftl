@@ -1658,3 +1658,29 @@ settings-hotkey-active = Активна гаряча клавіша: { $key }
 settings-hotkey-conflict = Не вдалося зареєструвати { $key }; можливо, її використовує інша програма.
 settings-hotkey-need-modifier = Для звичайних клавіш додайте Ctrl, Alt або Win (F1–F24 працюють окремо).
 settings-hotkey-invalid = Непідтримуваний формат. Спробуйте, наприклад, F3, Ctrl+X або Alt+Space.
+
+media-loading = Завантаження зображення…
+media-load-failed = Не вдалося завантажити зображення: { $error }
+media-retry = Повторити
+media-open-browser = Відкрити у браузері
+media-copy-image = Копіювати зображення
+media-save-image = Зберегти як…
+media-reveal-file = Показати в теці
+media-fit = За розміром
+media-zoom-in = Збільшити
+media-zoom-out = Зменшити
+media-prev = Попереднє
+media-next = Наступне
+
+menu-open-link = Відкрити посилання
+menu-copy-link = Копіювати адресу посилання
+menu-reveal-in-folder = Показати в теці
+
+toast-copied = Скопійовано до буфера
+toast-link-copied = Посилання скопійовано
+toast-image-copied = Зображення скопійовано
+toast-image-saved = Зображення збережено
+toast-image-copy-failed = Помилка копіювання зображення: { $error }
+toast-image-save-failed = Помилка збереження зображення: { $error }
+toast-link-not-found = Ціль не знайдено: { $target }
+

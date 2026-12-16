@@ -1,0 +1,883 @@
+//! [INPUT]: Markdown 图片目标、裸 URL / 本地路径、代理 curl 配置与像素缩放解码器。
+//! [OUTPUT]: 后台拉取并缓存本地/远程/内联图片，提供内置渲染卡片 InlineMediaCard、复制与另存动作。
+//! [POS]: 对话富媒体基础设施，与 lightbox、toast 和 selectable 协同工作。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+
+use std::collections::{HashMap, HashSet};
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use base64::Engine as _;
+use gpui::{
+    AnyElement, App, AppContext as _, Context, Entity, Global, MouseButton, RenderImage,
+    SharedString, Window, canvas, div, px,
+};
+use image::{DynamicImage, ImageDecoder, ImageFormat as ImgFmt, ImageReader};
+
+use super::lightbox::{self, LightboxItem};
+use super::prelude::*;
+use super::raster::{self, Fit};
+use super::toast;
+
+const MAX_LOCAL_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_REMOTE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CACHE_ENTRIES: usize = 64;
+const MAX_BARE_MEDIA_PER_ROW: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MediaSource {
+    Local(PathBuf),
+    Remote(SharedString),
+    Inline {
+        format: gpui::ImageFormat,
+        bytes: Arc<[u8]>,
+    },
+}
+
+impl MediaSource {
+    pub fn label(&self) -> String {
+        match self {
+            MediaSource::Local(path) => path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string()),
+            MediaSource::Remote(url) => {
+                let without_q = url.split(['?', '#']).next().unwrap_or(url.as_ref());
+                without_q
+                    .rsplit('/')
+                    .find(|s| !s.is_empty())
+                    .filter(|s| s.contains('.'))
+                    .unwrap_or("image")
+                    .to_string()
+            }
+            MediaSource::Inline { format, .. } => {
+                let ext = match format {
+                    gpui::ImageFormat::Png => "png",
+                    gpui::ImageFormat::Jpeg => "jpg",
+                    gpui::ImageFormat::Webp => "webp",
+                    gpui::ImageFormat::Gif => "gif",
+                    gpui::ImageFormat::Bmp => "bmp",
+                    gpui::ImageFormat::Tiff => "tiff",
+                    gpui::ImageFormat::Svg => "svg",
+                };
+                format!("image.{ext}")
+            }
+        }
+    }
+
+    pub fn is_svg_hint(&self) -> bool {
+        match self {
+            MediaSource::Local(p) => p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("svg")),
+            MediaSource::Remote(u) => extension_of(u).is_some_and(|e| e == "svg"),
+            MediaSource::Inline { format, .. } => *format == gpui::ImageFormat::Svg,
+        }
+    }
+
+    pub async fn load_raw_bytes(&self) -> Result<Vec<u8>, String> {
+        match self {
+            MediaSource::Local(path) => {
+                let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+                if !meta.is_file() {
+                    return Err("not a file".into());
+                }
+                if meta.len() > MAX_LOCAL_BYTES {
+                    return Err("image file exceeds 20 MiB limit".into());
+                }
+                std::fs::read(path).map_err(|e| e.to_string())
+            }
+            MediaSource::Inline { bytes, .. } => Ok(bytes.to_vec()),
+            MediaSource::Remote(url) => fetch_remote_bytes(url.as_ref()),
+        }
+    }
+}
+
+fn extension_of(target: &str) -> Option<String> {
+    let clean = target.split(['?', '#']).next().unwrap_or(target).trim();
+    let tail = clean.rsplit(['/', '\\']).next()?;
+    let (_, ext) = tail.rsplit_once('.')?;
+    (!ext.is_empty() && ext.len() <= 8).then(|| ext.to_ascii_lowercase())
+}
+
+pub fn is_image_extension(target: &str) -> bool {
+    matches!(
+        extension_of(target).as_deref(),
+        Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "svg")
+    )
+}
+
+pub fn parse_data_image_uri(url: &str) -> Option<(gpui::ImageFormat, Vec<u8>)> {
+    let rest = url.trim().strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(',')?;
+    let meta_lower = meta.to_ascii_lowercase();
+    if !meta_lower.ends_with(";base64") {
+        return None;
+    }
+    let mime = meta_lower.strip_suffix(";base64")?.trim();
+    let format = match mime {
+        "image/png" => gpui::ImageFormat::Png,
+        "image/jpeg" | "image/jpg" => gpui::ImageFormat::Jpeg,
+        "image/webp" => gpui::ImageFormat::Webp,
+        "image/gif" => gpui::ImageFormat::Gif,
+        "image/bmp" => gpui::ImageFormat::Bmp,
+        "image/svg+xml" => gpui::ImageFormat::Svg,
+        _ => return None,
+    };
+    let clean: String = payload
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    if clean.len() > MAX_REMOTE_BYTES * 4 / 3 + 16 {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(clean.as_bytes())
+        .ok()?;
+    (!bytes.is_empty() && bytes.len() <= MAX_REMOTE_BYTES).then_some((format, bytes))
+}
+
+pub fn resolve_media_source(url: &str, base: Option<&Path>) -> Option<MediaSource> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((format, bytes)) = parse_data_image_uri(trimmed) {
+        return Some(MediaSource::Inline {
+            format,
+            bytes: Arc::from(bytes),
+        });
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Some(MediaSource::Remote(SharedString::from(trimmed.to_string())));
+    }
+    crate::selectable::resolve_file_link(trimmed, base)
+        .filter(|path| path.is_file())
+        .map(MediaSource::Local)
+}
+
+fn contains_image_hint(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg"]
+        .iter()
+        .any(|ext| lower.contains(ext))
+}
+
+fn strip_fenced_code(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_fence: Option<char> = None;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some(fence) = in_fence {
+            if trimmed.starts_with(&fence.to_string().repeat(3)) {
+                in_fence = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            in_fence = Some('`');
+            continue;
+        }
+        if trimmed.starts_with("~~~") {
+            in_fence = Some('~');
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+pub fn extract_bare_media_refs(
+    text: &str,
+    base: Option<&Path>,
+    exclude_urls: &HashSet<String>,
+) -> Vec<(MediaSource, String)> {
+    if !contains_image_hint(text) {
+        return Vec::new();
+    }
+    let clean = strip_fenced_code(text);
+    let mut excluded_sources = HashSet::new();
+    for url in exclude_urls {
+        if let Some(src) = resolve_media_source(url, base) {
+            excluded_sources.insert(src);
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen = excluded_sources;
+    let mut push_unique = |source: MediaSource, label: String| {
+        if out.len() < MAX_BARE_MEDIA_PER_ROW && seen.insert(source.clone()) {
+            out.push((source, label));
+        }
+    };
+
+    for range in crate::selectable::bare_url_ranges(&clean) {
+        let url = &clean[range];
+        if exclude_urls.contains(url) || !is_image_extension(url) {
+            continue;
+        }
+        if let Some(source) = resolve_media_source(url, base) {
+            let label = source.label();
+            push_unique(source, label);
+        }
+    }
+
+    // 按分隔符切分并兼容紧跟中文标点（如“路径：C:\a b\c.png”）和反引号包裹的本地图片。
+    let is_cjk_sep = |c: char| {
+        matches!(
+            c,
+            '（' | '）'
+                | '，'
+                | '。'
+                | '；'
+                | '：'
+                | '！'
+                | '？'
+                | '、'
+                | '【'
+                | '】'
+                | '《'
+                | '》'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+        )
+    };
+    for segment in clean
+        .split(|c: char| matches!(c, '`' | '\n' | '\r' | '<' | '>' | '"' | '\'') || is_cjk_sep(c))
+    {
+        let seg = segment.trim();
+        if seg.is_empty() || seg.contains("://") {
+            continue;
+        }
+        let direct =
+            seg.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';'));
+        if is_image_extension(direct)
+            && !exclude_urls.contains(direct)
+            && let Some(path) = crate::selectable::resolve_file_link(direct, base)
+            && path.is_file()
+        {
+            let source = MediaSource::Local(path);
+            let label = source.label();
+            push_unique(source, label);
+            continue;
+        }
+        for token in seg.split_whitespace() {
+            let trimmed = token.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '.' | '!' | '?'
+                )
+            });
+            if trimmed.is_empty()
+                || trimmed.contains("://")
+                || exclude_urls.contains(trimmed)
+                || !is_image_extension(trimmed)
+            {
+                continue;
+            }
+            if let Some(path) = crate::selectable::resolve_file_link(trimmed, base)
+                && path.is_file()
+            {
+                let source = MediaSource::Local(path);
+                let label = source.label();
+                push_unique(source, label);
+            }
+        }
+    }
+    out
+}
+
+fn cache_file_for_url(url: &str) -> PathBuf {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in url.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    std::env::temp_dir()
+        .join("iqpi-media-cache")
+        .join(format!("{hash:016x}.bin"))
+}
+
+fn looks_like_html(bytes: &[u8]) -> bool {
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(96)])
+        .trim_start()
+        .to_ascii_lowercase();
+    head.starts_with("<!doctype html") || head.starts_with("<html")
+}
+
+fn looks_like_svg(bytes: &[u8]) -> bool {
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(256)])
+        .trim_start()
+        .to_ascii_lowercase();
+    head.starts_with("<svg") || (head.starts_with("<?xml") && head.contains("<svg"))
+}
+
+fn fetch_remote_bytes(url: &str) -> Result<Vec<u8>, String> {
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Err("unsupported image URL".into());
+    }
+    let cached = cache_file_for_url(url);
+    if let Ok(meta) = std::fs::metadata(&cached)
+        && meta.is_file()
+        && meta.len() > 0
+        && meta.len() as usize <= MAX_REMOTE_BYTES
+        && let Ok(bytes) = std::fs::read(&cached)
+        && !looks_like_html(&bytes)
+    {
+        return Ok(bytes);
+    }
+
+    let mut command = Command::new("curl");
+    command
+        .args(["-fsSL", "--max-time", "15", "--max-filesize", "16777216"])
+        .args(["-H", "User-Agent: iqpi"])
+        .arg("--")
+        .arg(url);
+    crate::updater::configure_curl(&mut command, url);
+    let output = command.output().map_err(|e| format!("curl: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("HTTP fetch failed ({})", output.status)
+        } else {
+            stderr
+        });
+    }
+    let bytes = output.stdout;
+    if bytes.is_empty() || bytes.len() > MAX_REMOTE_BYTES {
+        return Err("empty or oversized remote image".into());
+    }
+    if looks_like_html(&bytes) {
+        return Err("remote URL returned HTML page instead of image".into());
+    }
+    if let Some(parent) = cached.parent()
+        && std::fs::create_dir_all(parent).is_ok()
+    {
+        let tmp = cached.with_extension("tmp");
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &cached);
+        }
+    }
+    Ok(bytes)
+}
+
+pub fn to_png_bytes(raw: &[u8]) -> Result<Vec<u8>, String> {
+    if raw.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Ok(raw.to_vec());
+    }
+    let reader = ImageReader::new(Cursor::new(raw))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+    img.apply_orientation(orientation);
+    let mut out = Cursor::new(Vec::new());
+    img.write_to(&mut out, ImgFmt::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(out.into_inner())
+}
+
+pub fn copy_image(source: MediaSource, cx: &mut App) {
+    let task = cx.background_spawn(async move {
+        let raw = source.load_raw_bytes().await?;
+        if looks_like_svg(&raw) {
+            return Err("SVG copy as bitmap requires raster image".to_string());
+        }
+        to_png_bytes(&raw)
+    });
+    cx.spawn(async move |cx| {
+        let res = task.await;
+        let _ = cx.update(|cx| match res {
+            Ok(png) => match crate::platform::clipboard::write_image(&png, cx) {
+                Ok(()) => toast::success(t!("toast-image-copied"), cx),
+                Err(error) => toast::error(t!("toast-image-copy-failed", error = error), cx),
+            },
+            Err(error) => toast::error(t!("toast-image-copy-failed", error = error), cx),
+        });
+    })
+    .detach();
+}
+
+pub fn save_image(source: MediaSource, suggested: String, cx: &mut App) {
+    let directory = match &source {
+        MediaSource::Local(path) => path.parent().filter(|p| p.exists()).map(Path::to_path_buf),
+        _ => None,
+    }
+    .or_else(crate::sessions::home_directory)
+    .unwrap_or_else(|| PathBuf::from("."));
+    let picker = cx.prompt_for_new_path(&directory, Some(&suggested));
+    cx.spawn(async move |cx| {
+        let Ok(Ok(Some(dest))) = picker.await else {
+            return;
+        };
+        let bytes = cx
+            .background_spawn(async move {
+                let raw = source.load_raw_bytes().await?;
+                std::fs::write(&dest, &raw).map_err(|e| e.to_string())
+            })
+            .await;
+        let _ = cx.update(|cx| match bytes {
+            Ok(()) => toast::success(t!("toast-image-saved"), cx),
+            Err(error) => toast::error(t!("toast-image-save-failed", error = error), cx),
+        });
+    })
+    .detach();
+}
+
+#[derive(Clone)]
+enum MediaEntry {
+    Loading {
+        touched: u64,
+    },
+    ReadyRaster {
+        image: Arc<RenderImage>,
+        size: (u32, u32),
+        touched: u64,
+    },
+    ReadySvg {
+        image: Arc<gpui::Image>,
+        touched: u64,
+    },
+    Failed {
+        error: SharedString,
+        touched: u64,
+    },
+}
+
+impl MediaEntry {
+    fn touched(&self) -> u64 {
+        match self {
+            Self::Loading { touched }
+            | Self::ReadyRaster { touched, .. }
+            | Self::ReadySvg { touched, .. }
+            | Self::Failed { touched, .. } => *touched,
+        }
+    }
+
+    fn touch(&mut self, tick: u64) {
+        match self {
+            Self::Loading { touched }
+            | Self::ReadyRaster { touched, .. }
+            | Self::ReadySvg { touched, .. }
+            | Self::Failed { touched, .. } => *touched = tick,
+        }
+    }
+}
+
+struct GlobalMedia(Entity<MediaStore>);
+impl Global for GlobalMedia {}
+
+pub struct MediaStore {
+    entries: HashMap<MediaSource, MediaEntry>,
+    clock: u64,
+}
+
+impl MediaStore {
+    fn next_tick(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+
+    fn evict_if_full(&mut self, cx: &mut Context<Self>) {
+        while self.entries.len() >= MAX_CACHE_ENTRIES {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(_, entry)| !matches!(entry, MediaEntry::Loading { .. }))
+                .min_by_key(|(_, entry)| entry.touched())
+                .map(|(k, _)| k.clone());
+            let Some(key) = victim else {
+                break;
+            };
+            if let Some(MediaEntry::ReadyRaster { image, .. }) = self.entries.remove(&key) {
+                cx.drop_image(image, None);
+            }
+        }
+    }
+
+    fn request(&mut self, source: &MediaSource, cx: &mut Context<Self>) -> MediaEntry {
+        let tick = self.next_tick();
+        if let Some(entry) = self.entries.get_mut(source) {
+            entry.touch(tick);
+            return entry.clone();
+        }
+        self.start_load(source.clone(), tick, cx)
+    }
+
+    fn retry(&mut self, source: &MediaSource, cx: &mut Context<Self>) {
+        let tick = self.next_tick();
+        if let Some(MediaEntry::ReadyRaster { image, .. }) = self.entries.remove(source) {
+            cx.drop_image(image, None);
+        }
+        let _ = self.start_load(source.clone(), tick, cx);
+        cx.notify();
+    }
+
+    fn start_load(&mut self, source: MediaSource, tick: u64, cx: &mut Context<Self>) -> MediaEntry {
+        self.evict_if_full(cx);
+        let entry = MediaEntry::Loading { touched: tick };
+        self.entries.insert(source.clone(), entry.clone());
+        let decode_job = cx.background_spawn({
+            let source = source.clone();
+            async move { decode_thumbnail(&source).await }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = decode_job.await;
+            let _ = this.update(cx, |store, cx| {
+                let tick = store.next_tick();
+                let next = match result {
+                    Ok(DecodedThumb::Raster(image, size)) => MediaEntry::ReadyRaster {
+                        image,
+                        size,
+                        touched: tick,
+                    },
+                    Ok(DecodedThumb::Svg(bytes)) => MediaEntry::ReadySvg {
+                        image: Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Svg, bytes)),
+                        touched: tick,
+                    },
+                    Err(error) => MediaEntry::Failed {
+                        error: error.into(),
+                        touched: tick,
+                    },
+                };
+                store.entries.insert(source, next);
+                cx.notify();
+            });
+        })
+        .detach();
+        entry
+    }
+}
+
+enum DecodedThumb {
+    Raster(Arc<RenderImage>, (u32, u32)),
+    Svg(Vec<u8>),
+}
+
+async fn decode_thumbnail(source: &MediaSource) -> Result<DecodedThumb, String> {
+    let raw = source.load_raw_bytes().await?;
+    if source.is_svg_hint() || looks_like_svg(&raw) {
+        return Ok(DecodedThumb::Svg(raw));
+    }
+    let reader = ImageReader::new(Cursor::new(&raw))
+        .with_guessed_format()
+        .map_err(|_| "unsupported image format".to_string())?;
+    let decoded = raster::decode(reader, Fit::Thumbnail(960, 640)).map_err(|e| match e {
+        raster::DecodeError::TooLarge => "image exceeds maximum dimensions".to_string(),
+        raster::DecodeError::Invalid => "invalid image data".to_string(),
+    })?;
+    let size = decoded.source;
+    Ok(DecodedThumb::Raster(raster::texture(decoded.pixels), size))
+}
+
+pub fn init(cx: &mut App) -> Entity<MediaStore> {
+    if let Some(existing) = cx.try_global::<GlobalMedia>() {
+        return existing.0.clone();
+    }
+    let entity = cx.new(|_| MediaStore {
+        entries: HashMap::new(),
+        clock: 0,
+    });
+    cx.set_global(GlobalMedia(entity.clone()));
+    entity
+}
+
+#[derive(gpui::IntoElement)]
+pub struct InlineMediaCard {
+    id: SharedString,
+    source: MediaSource,
+    alt: SharedString,
+    gallery: Arc<Vec<LightboxItem>>,
+    index: usize,
+}
+
+impl InlineMediaCard {
+    pub fn new(
+        id: impl Into<SharedString>,
+        source: MediaSource,
+        alt: impl Into<SharedString>,
+        gallery: Arc<Vec<LightboxItem>>,
+        index: usize,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            source,
+            alt: alt.into(),
+            gallery,
+            index,
+        }
+    }
+}
+
+fn fitted_card_size(source: (u32, u32)) -> (f32, f32) {
+    let (w, h) = (source.0.max(1) as f32, source.1.max(1) as f32);
+    let max_w = 460.0_f32;
+    let max_h = 300.0_f32;
+    let scale = (max_w / w).min(max_h / h).min(1.0);
+    ((w * scale).clamp(80., max_w), (h * scale).clamp(72., max_h))
+}
+
+impl gpui::RenderOnce for InlineMediaCard {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
+        let colors = cx.theme().colors.clone();
+        let store = cx
+            .try_global::<GlobalMedia>()
+            .map(|g| g.0.clone())
+            .unwrap_or_else(|| init(cx));
+        let entry = store.update(cx, |s, cx| s.request(&self.source, cx));
+        let caption = if self.alt.trim().is_empty() {
+            SharedString::from(self.source.label())
+        } else {
+            self.alt.clone()
+        };
+        let card_group = SharedString::from(format!("media-card-{}", self.id));
+
+        match entry {
+            MediaEntry::Loading { .. } => h_flex()
+                .w(px(260.))
+                .h(px(120.))
+                .justify_center()
+                .gap(px(8.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(colors.border_variant)
+                .bg(colors.element_background)
+                .child(Spinner::new().size(IconSize::Small).color(Color::Brand))
+                .child(
+                    Label::new(t!("media-loading"))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+                .into_any_element(),
+            MediaEntry::Failed { error, .. } => {
+                let source_retry = self.source.clone();
+                let store_retry = store.clone();
+                let remote_url = match &self.source {
+                    MediaSource::Remote(url) => Some(url.clone()),
+                    _ => None,
+                };
+                h_flex()
+                    .w_full()
+                    .max_w(px(460.))
+                    .gap(px(8.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(colors.border_variant)
+                    .bg(colors.element_background)
+                    .child(
+                        Icon::new(IconName::Warning)
+                            .size(IconSize::Small)
+                            .color(Color::Warning),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(Label::new(caption).size(LabelSize::Small).truncate())
+                            .child(
+                                Label::new(t!("media-load-failed", error = error))
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        Button::new(
+                            SharedString::from(format!("{}-retry", self.id)),
+                            t!("media-retry"),
+                        )
+                        .size(ButtonSize::Compact)
+                        .style(ButtonStyle::Subtle)
+                        .on_click(move |_, _, cx| {
+                            store_retry.update(cx, |s, cx| s.retry(&source_retry, cx));
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .when_some(remote_url, |row, url| {
+                        row.child(
+                            Button::new(
+                                SharedString::from(format!("{}-open", self.id)),
+                                t!("media-open-browser"),
+                            )
+                            .size(ButtonSize::Compact)
+                            .style(ButtonStyle::Subtle)
+                            .on_click(move |_, _, cx| {
+                                cx.open_url(url.as_ref());
+                                cx.stop_propagation();
+                            }),
+                        )
+                    })
+                    .into_any_element()
+            }
+            MediaEntry::ReadyRaster { image, size, .. } => {
+                let (w, h) = fitted_card_size(size);
+                self.render_ready_frame(
+                    card_group,
+                    w,
+                    h,
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, _| {
+                            let dest = gpui::ObjectFit::Contain.get_bounds(bounds, image.size(0));
+                            let corners =
+                                gpui::Corners::all(px(10.)).clamp_radii_for_quad_size(dest.size);
+                            let _ = window.paint_image(dest, corners, image, 0, false);
+                        },
+                    )
+                    .size_full()
+                    .into_any_element(),
+                    &colors,
+                )
+            }
+            MediaEntry::ReadySvg { image, .. } => self.render_ready_frame(
+                card_group,
+                320.,
+                220.,
+                gpui::img(image)
+                    .size_full()
+                    .object_fit(gpui::ObjectFit::Contain)
+                    .into_any_element(),
+                &colors,
+            ),
+        }
+    }
+}
+
+impl InlineMediaCard {
+    fn render_ready_frame(
+        self,
+        group: SharedString,
+        w: f32,
+        h: f32,
+        body: AnyElement,
+        colors: &crate::ui::ThemeColors,
+    ) -> AnyElement {
+        let gallery = self.gallery;
+        let index = self.index;
+        let copy_src = self.source.clone();
+        let save_src = self.source.clone();
+        let suggested = self.source.label();
+        let is_svg = self.source.is_svg_hint();
+        let toolbar_bg = colors.elevated_surface_background.opacity(0.92);
+
+        div()
+            .id(SharedString::from(format!("media-{}", self.id)))
+            .group(group.clone())
+            .relative()
+            .w(px(w))
+            .max_w_full()
+            .h(px(h))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(colors.border_variant)
+            .bg(colors.element_background)
+            .overflow_hidden()
+            .cursor_pointer()
+            .on_click(move |_, _, cx| {
+                lightbox::open(gallery.as_ref().clone(), index, cx);
+                cx.stop_propagation();
+            })
+            .child(body)
+            .child(
+                h_flex()
+                    .absolute()
+                    .top(px(6.))
+                    .right(px(6.))
+                    .gap(px(2.))
+                    .px(px(4.))
+                    .py(px(2.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(colors.border_variant)
+                    .bg(toolbar_bg)
+                    .opacity(0.)
+                    .group_hover(group, |s| s.opacity(1.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when(!is_svg, |bar| {
+                        bar.child(
+                            IconButton::new(
+                                SharedString::from(format!("media-copy-{}", self.id)),
+                                IconName::Copy,
+                            )
+                            .size(ButtonSize::Compact)
+                            .icon_size(IconSize::XSmall)
+                            .tooltip(Tooltip::text(t!("media-copy-image")))
+                            .on_click(move |_, _, cx| {
+                                copy_image(copy_src.clone(), cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                    })
+                    .child(
+                        IconButton::new(
+                            SharedString::from(format!("media-save-{}", self.id)),
+                            IconName::FolderOpen,
+                        )
+                        .size(ButtonSize::Compact)
+                        .icon_size(IconSize::XSmall)
+                        .tooltip(Tooltip::text(t!("media-save-image")))
+                        .on_click(move |_, _, cx| {
+                            save_image(save_src.clone(), suggested.clone(), cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_image_extensions_and_data_uris() {
+        assert!(is_image_extension(
+            "https://example.com/a/pic.PNG?w=800#top"
+        ));
+        assert!(is_image_extension(r"C:\Users\me\out\shot.webp"));
+        assert!(!is_image_extension("https://example.com/page.html"));
+        let tiny_png = "data:image/png;base64,iVBORw0KGgo=";
+        let (fmt, bytes) = parse_data_image_uri(tiny_png).unwrap();
+        assert_eq!(fmt, gpui::ImageFormat::Png);
+        assert_eq!(&bytes[..4], &[0x89, b'P', b'N', b'G']);
+        assert!(parse_data_image_uri("data:text/plain;base64,YQ==").is_none());
+    }
+
+    #[test]
+    fn extracts_bare_remote_and_local_images_outside_fenced_code() {
+        let dir = std::env::temp_dir().join(format!("iqpi-media-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pic = dir.join("diagram.png");
+        std::fs::write(&pic, b"png").unwrap();
+
+        let body = format!(
+            "```md\n![ignore](https://x.dev/code.png)\n```\n看这张图：https://x.dev/hero.jpg?v=1。\n本地生成：{}\n",
+            pic.display()
+        );
+        let mut excluded = HashSet::new();
+        excluded.insert("https://x.dev/code.png".to_string());
+        let found = extract_bare_media_refs(&body, Some(&dir), &excluded);
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(found.len(), 2);
+        assert_eq!(
+            found[0].0,
+            MediaSource::Remote("https://x.dev/hero.jpg?v=1".into())
+        );
+        assert_eq!(found[1].0, MediaSource::Local(pic));
+    }
+}

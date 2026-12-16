@@ -1585,3 +1585,29 @@ settings-hotkey-active = 当前生效的全局快捷键：{ $key }
 settings-hotkey-conflict = 系统无法注册 { $key }，可能已被其他软件占用。
 settings-hotkey-need-modifier = 普通字符键需搭配 Ctrl、Alt 或 Win 组合使用（F1–F24 可单独设置）。
 settings-hotkey-invalid = 不支持的快捷键格式，可输入如 F3、Ctrl+X、Alt+Space。
+
+media-loading = 正在加载图片…
+media-load-failed = 图片加载失败：{ $error }
+media-retry = 重试
+media-open-browser = 浏览器打开
+media-copy-image = 复制图片
+media-save-image = 另存为…
+media-reveal-file = 在文件夹中显示
+media-fit = 适应窗口
+media-zoom-in = 放大
+media-zoom-out = 缩小
+media-prev = 上一张
+media-next = 下一张
+
+menu-open-link = 打开链接
+menu-copy-link = 复制链接地址
+menu-reveal-in-folder = 在文件夹中显示
+
+toast-copied = 已复制到剪贴板
+toast-link-copied = 链接已复制
+toast-image-copied = 图片已复制到剪贴板
+toast-image-saved = 图片已保存
+toast-image-copy-failed = 复制图片失败：{ $error }
+toast-image-save-failed = 保存图片失败：{ $error }
+toast-link-not-found = 找不到目标文件：{ $target }
+

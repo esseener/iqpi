@@ -3,25 +3,30 @@
 //! [POS]: 每个会话独立限制行数和源文本量，不改变历史记录。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash as _, Hasher as _};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{Pixels, SharedString, px};
 
 use crate::markdown::{self, Inline, Node};
 use crate::settings::Settings;
+use crate::ui::media::{self, MediaSource};
 
 pub(super) const SHORT_MESSAGE_BYTES: usize = 512;
 
 const MAX_ROWS: usize = 96;
 const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 
+type CachedBareMedia = (Option<PathBuf>, Vec<(MediaSource, String)>);
+
 struct Entry {
     hash: u64,
     bytes: usize,
     nodes: Rc<[Node]>,
     width: Option<Measured>,
+    bare_media: Option<CachedBareMedia>,
 }
 
 struct Measured {
@@ -137,9 +142,33 @@ impl MarkdownCache {
                 bytes: text.len(),
                 nodes: nodes.clone(),
                 width: None,
+                bare_media: None,
             },
         );
         nodes
+    }
+
+    pub(super) fn bare_media(
+        &mut self,
+        row: usize,
+        text: &str,
+        base: Option<&Path>,
+        nodes: &[Node],
+    ) -> Vec<(MediaSource, String)> {
+        let Some(entry) = self.entries.get_mut(&row) else {
+            return Vec::new();
+        };
+        let target_base = base.map(Path::to_path_buf);
+        if let Some((cached_base, items)) = &entry.bare_media
+            && *cached_base == target_base
+        {
+            return items.clone();
+        }
+        let mut excluded = HashSet::new();
+        markdown::collect_image_urls(nodes, &mut excluded);
+        let found = media::extract_bare_media_refs(text, base, &excluded);
+        entry.bare_media = Some((target_base, found.clone()));
+        found
     }
 }
 
@@ -163,6 +192,7 @@ mod tests {
             "| a | b |\n|---|---|\n| 1 | 2 |",
             "> 引用",
             "- 外层\n  - 内层",
+            "![pic](https://x.dev/a.png)",
         ] {
             assert_eq!(fit(text), None);
         }

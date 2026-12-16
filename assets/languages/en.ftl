@@ -1656,3 +1656,29 @@ settings-hotkey-active = Active global hotkey: { $key }
 settings-hotkey-conflict = Windows could not register { $key }; another app may be using it.
 settings-hotkey-need-modifier = Include Ctrl, Alt, or Win with regular keys (F1–F24 work standalone).
 settings-hotkey-invalid = Unsupported shortcut format. Try e.g. F3, Ctrl+X, or Alt+Space.
+
+media-loading = Loading image…
+media-load-failed = Could not load image: { $error }
+media-retry = Retry
+media-open-browser = Open in Browser
+media-copy-image = Copy Image
+media-save-image = Save As…
+media-reveal-file = Show in Folder
+media-fit = Fit
+media-zoom-in = Zoom In
+media-zoom-out = Zoom Out
+media-prev = Previous Image
+media-next = Next Image
+
+menu-open-link = Open Link
+menu-copy-link = Copy Link Address
+menu-reveal-in-folder = Show in Folder
+
+toast-copied = Copied to clipboard
+toast-link-copied = Link copied
+toast-image-copied = Image copied to clipboard
+toast-image-saved = Image saved
+toast-image-copy-failed = Failed to copy image: { $error }
+toast-image-save-failed = Failed to save image: { $error }
+toast-link-not-found = Target not found: { $target }
+

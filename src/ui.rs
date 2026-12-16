@@ -16,11 +16,14 @@ pub(crate) mod foil;
 pub(crate) mod glass;
 mod icon;
 mod label;
+pub(crate) mod lightbox;
 mod list_item;
+pub(crate) mod media;
 pub mod pi_gui_theme;
 pub(crate) mod prompt;
 pub(crate) mod raster;
 mod theme;
+pub(crate) mod toast;
 pub mod user_theme;
 
 pub use animation::AnimationTicker;

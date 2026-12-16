@@ -204,47 +204,19 @@ pub(super) fn split_segments(text: &str) -> Vec<Segment> {
 }
 
 fn url_spans(text: &str) -> Vec<(Range<usize>, SpanStyle)> {
-    let mut spans = Vec::new();
-    let mut pos = 0;
-    while pos < text.len() {
-        let rest = &text[pos..];
-        let next = rest
-            .find("https://")
-            .into_iter()
-            .chain(rest.find("http://"))
-            .min();
-        let Some(rel) = next else {
-            break;
-        };
-        let start = pos + rel;
-        let tail = &text[start..];
-        let len = tail
-            .find(|c: char| {
-                c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '（' | '）' | '，' | '。')
-            })
-            .unwrap_or(tail.len());
-        let mut end = start + len;
-        while end > start
-            && text[..end]
-                .chars()
-                .next_back()
-                .is_some_and(|c| matches!(c, '.' | ',' | ';' | ':' | ')' | ']'))
-        {
-            end -= 1;
-        }
-        if end > start + 8 {
-            let url = SharedString::from(text[start..end].to_string());
-            spans.push((
-                start..end,
+    crate::selectable::bare_url_ranges(text)
+        .into_iter()
+        .map(|range| {
+            let url = SharedString::from(text[range.clone()].to_string());
+            (
+                range,
                 SpanStyle {
                     link: Some(url),
                     ..SpanStyle::default()
                 },
-            ));
-        }
-        pos = end.max(start + 1);
-    }
-    spans
+            )
+        })
+        .collect()
 }
 
 fn render_block_art(
@@ -275,7 +247,7 @@ fn render_block_art(
             MouseButton::Right,
             move |event: &MouseDownEvent, window: &mut Window, cx: &mut App| {
                 let focus = selection.update(cx, |sel, cx| {
-                    sel.open_menu(key.clone(), raw.clone(), event.position, cx)
+                    sel.open_menu(key.clone(), raw.clone(), None, event.position, cx)
                 });
                 window.focus(&focus);
                 cx.stop_propagation();

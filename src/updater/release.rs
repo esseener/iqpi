@@ -262,7 +262,7 @@ fn windows_system_proxy() -> Option<String> {
     parse_windows_proxy_server(&server)
 }
 
-fn configure_curl(command: &mut Command, url: &str) {
+pub(crate) fn configure_curl(command: &mut Command, url: &str) {
     crate::platform::hide_console(command);
     #[cfg(target_os = "windows")]
     {

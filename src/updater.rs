@@ -17,6 +17,7 @@ use install::InstallTarget;
 use release::Release;
 
 pub use release::REPOSITORY;
+pub(crate) use release::configure_curl;
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const RETRY_INTERVAL: Duration = Duration::from_secs(15 * 60);

@@ -39,12 +39,13 @@ pub struct SpanStyle {
     pub link: Option<SharedString>,
 }
 
-/// 输出文本右键菜单定位与目标文本块。
+/// 输出文本右键菜单定位、目标文本块与命中的链接。
 #[derive(Clone, Debug)]
 pub struct TextContextMenu {
     pub position: Point<Pixels>,
     pub key: SharedString,
     pub text: SharedString,
+    pub link: Option<SharedString>,
 }
 
 pub struct TextSelection {
@@ -86,6 +87,10 @@ impl TextSelection {
             .flatten()
     }
 
+    pub fn link_base(&self) -> Option<&Path> {
+        self.link_base.as_deref()
+    }
+
     pub fn menu(&self) -> Option<&TextContextMenu> {
         self.menu.as_ref()
     }
@@ -99,11 +104,12 @@ impl TextSelection {
         }
     }
 
-    /// 右键打开输出文本菜单：保留已有选区，同时记住右键指向的文本块供整段复制或全选。
+    /// 右键打开输出文本菜单：保留已有选区，同时记住右键指向的文本块及链接供操作。
     pub fn open_menu(
         &mut self,
         key: SharedString,
         text: SharedString,
+        link: Option<SharedString>,
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) -> FocusHandle {
@@ -118,6 +124,7 @@ impl TextSelection {
             position,
             key,
             text,
+            link,
         });
         cx.notify();
         self.copy_focus.clone()
@@ -479,6 +486,7 @@ impl IntoElement for SelectableText {
 pub struct PrepaintState {
     layout: Option<Rc<TextLayout>>,
     hitbox: Hitbox,
+    link_hitboxes: Vec<Hitbox>,
     selections: Vec<PaintQuad>,
 }
 
@@ -582,9 +590,44 @@ impl Element for SelectableText {
                 }
             }
         }
+        let mut link_hitboxes = Vec::new();
+        if let Some(layout) = &layout {
+            let line_height = layout.line_height;
+            for (range, span) in self.spans.iter() {
+                if span.link.is_none() {
+                    continue;
+                }
+                let range = range.start.min(self.text.len())..range.end.min(self.text.len());
+                if range.is_empty() {
+                    continue;
+                }
+                let start = layout.position_for_offset(range.start);
+                let end = layout.position_for_offset(range.end);
+                let mut row_top = start.y;
+                while row_top <= end.y {
+                    let left = if row_top == start.y { start.x } else { px(0.) };
+                    let right = if row_top == end.y {
+                        end.x
+                    } else {
+                        bounds.size.width
+                    };
+                    if right > left {
+                        link_hitboxes.push(window.insert_hitbox(
+                            Bounds::from_corners(
+                                bounds.origin + point(left, row_top),
+                                bounds.origin + point(right, row_top + line_height),
+                            ),
+                            HitboxBehavior::Normal,
+                        ));
+                    }
+                    row_top += line_height;
+                }
+            }
+        }
         PrepaintState {
             layout,
             hitbox,
+            link_hitboxes,
             selections,
         }
     }
@@ -600,6 +643,9 @@ impl Element for SelectableText {
         cx: &mut App,
     ) {
         window.set_cursor_style(CursorStyle::IBeam, &prepaint.hitbox);
+        for link_hitbox in &prepaint.link_hitboxes {
+            window.set_cursor_style(CursorStyle::PointingHand, link_hitbox);
+        }
         let Some(layout) = prepaint.layout.clone() else {
             return;
         };
@@ -632,6 +678,11 @@ impl Element for SelectableText {
             window.paint_quad(selection);
         }
 
+        let links: Vec<(Range<usize>, SharedString)> = self
+            .spans
+            .iter()
+            .filter_map(|(range, span)| Some((range.clone(), span.link.clone()?)))
+            .collect();
         let origin = bounds.origin;
         let hitbox = prepaint.hitbox.clone();
         let selection = self.selection.clone();
@@ -641,6 +692,7 @@ impl Element for SelectableText {
             let layout = layout.clone();
             let selection = selection.clone();
             let key = key.clone();
+            let links = links.clone();
             move |event: &MouseDownEvent, phase, window, cx| {
                 if phase != DispatchPhase::Bubble {
                     return;
@@ -672,8 +724,13 @@ impl Element for SelectableText {
                         }
                     }
                     MouseButton::Right if hitbox.is_hovered(window) => {
+                        let offset = layout.offset_for_position(event.position - origin);
+                        let link = links
+                            .iter()
+                            .find(|(range, _)| range.contains(&offset))
+                            .map(|(_, url)| url.clone());
                         let focus = selection.update(cx, |selection, cx| {
-                            selection.open_menu(key.clone(), text.clone(), event.position, cx)
+                            selection.open_menu(key.clone(), text.clone(), link, event.position, cx)
                         });
                         window.focus(&focus);
                         cx.stop_propagation();
@@ -705,11 +762,6 @@ impl Element for SelectableText {
                 }
             }
         });
-        let links: Vec<(Range<usize>, SharedString)> = self
-            .spans
-            .iter()
-            .filter_map(|(range, span)| Some((range.clone(), span.link.clone()?)))
-            .collect();
         let hitbox = prepaint.hitbox.clone();
         window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble {
@@ -735,12 +787,80 @@ impl Element for SelectableText {
     }
 }
 
+/// 从普通文本中扫描裸 `http://` / `https://` 链接字节区间，裁去句末中英文标点与不配对右括号。
+pub(crate) fn bare_url_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut pos = 0;
+    while pos < text.len() {
+        let rest = &text[pos..];
+        let next = rest
+            .find("https://")
+            .into_iter()
+            .chain(rest.find("http://"))
+            .min();
+        let Some(rel) = next else {
+            break;
+        };
+        let start = pos + rel;
+        let tail = &text[start..];
+        let len = tail
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '<' | '>'
+                            | '"'
+                            | '\''
+                            | '`'
+                            | '（'
+                            | '）'
+                            | '，'
+                            | '。'
+                            | '；'
+                            | '：'
+                            | '！'
+                            | '？'
+                            | '【'
+                            | '】'
+                            | '《'
+                            | '》'
+                            | '「'
+                            | '」'
+                            | '『'
+                            | '』'
+                    )
+            })
+            .unwrap_or(tail.len());
+        let mut end = start + len;
+        while end > start
+            && let Some(ch) = text[..end].chars().next_back()
+        {
+            let strip = if ch == ')' {
+                let slice = &text[start..end];
+                slice.matches(')').count() > slice.matches('(').count()
+            } else {
+                matches!(ch, '.' | ',' | ';' | ':' | '!' | '?' | ']')
+            };
+            if strip {
+                end -= ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if end > start + 8 {
+            ranges.push(start..end);
+        }
+        pos = end.max(start + 1);
+    }
+    ranges
+}
+
 /// Opens a link from an answer. Web and mail links go to the browser. Anything
 /// else is a file: `file://` URLs, absolute paths, `~/...` and paths relative
 /// to the project, optionally with a `#anchor` or a `:line` suffix. macOS
 /// cannot open a bare path as a URL (error -50), so files open with the
 /// system's default app.
-pub fn open_link(link: &str, base: Option<&Path>, cx: &App) {
+pub fn open_link(link: &str, base: Option<&Path>, cx: &mut App) {
     let link = link.trim();
     let scheme = link
         .split_once(':')
@@ -762,12 +882,29 @@ pub fn open_link(link: &str, base: Option<&Path>, cx: &App) {
         _ => {}
     }
     match resolve_file_link(link, base) {
-        Some(path) => cx.open_with_system(&path),
-        None => eprintln!("iqpi: link target not found: {link}"),
+        Some(path) => {
+            if crate::ui::media::is_image_extension(&path.to_string_lossy()) {
+                let label = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| link.to_string());
+                crate::ui::lightbox::open(
+                    vec![crate::ui::lightbox::LightboxItem {
+                        source: crate::ui::media::MediaSource::Local(path),
+                        label: label.into(),
+                    }],
+                    0,
+                    cx,
+                );
+            } else {
+                cx.open_with_system(&path);
+            }
+        }
+        None => crate::ui::toast::error(t!("toast-link-not-found", target = link), cx),
     }
 }
 
-fn resolve_file_link(link: &str, base: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn resolve_file_link(link: &str, base: Option<&Path>) -> Option<PathBuf> {
     let raw = link.strip_prefix("file://").unwrap_or(link);
     let raw = raw.split('#').next().unwrap_or(raw);
     let decoded = percent_decode(raw);
