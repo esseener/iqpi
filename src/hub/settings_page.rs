@@ -8,10 +8,13 @@ use gpui::{
 };
 use serde_json::{Value, json};
 
-use super::{HubView, SETTINGS_FIELD_CONTEXT, SettingsPage, WIDE_CONTENT_WIDTH, open_in_editor};
+use super::{
+    HubView, ReloadAllSessions, SETTINGS_FIELD_CONTEXT, SettingsPage, WIDE_CONTENT_WIDTH,
+    open_in_editor,
+};
 use crate::platform;
 use crate::sessions;
-use crate::settings::{self, BuiltinTheme, Settings, ThemeChoice, ThemeMode};
+use crate::settings::{self, BuiltinTheme, Settings, ThemeChoice, ThemeMode, VoiceMode};
 use crate::text_input::TextInput;
 use crate::ui::{pi_gui_theme, prelude::*};
 
@@ -37,31 +40,152 @@ fn group(title: SharedString) -> impl IntoElement {
 }
 
 impl HubView {
+    fn commit_assistant_prompt(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = &self.settings_page else {
+            return;
+        };
+        let prompt = page.assistant_prompt.read(cx).text().trim().to_string();
+        if prompt != Settings::get(cx).assistant_prompt {
+            settings::set(cx, "assistant_prompt", json!(prompt));
+        }
+    }
+
     /// 口吻是外壳偏好。只在创建 Pi 对话进程时读取，不写入 Pi 配置。
-    pub(super) fn render_voice_setting(&self, cx: &mut Context<Self>) -> AnyElement {
-        let assistant = Settings::get(cx).assistant_voice;
+    pub(super) fn render_voice_setting(
+        &self,
+        page: &SettingsPage,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors.clone();
+        let mode = Settings::get(cx).assistant_voice;
         let choices = [
-            (true, "voice-personal", t!("assistant-voice-personal")),
-            (false, "voice-pi", t!("assistant-voice-original")),
+            (
+                VoiceMode::Personal,
+                json!(true),
+                "voice-personal",
+                t!("assistant-voice-personal"),
+            ),
+            (
+                VoiceMode::Pi,
+                json!(false),
+                "voice-pi",
+                t!("assistant-voice-original"),
+            ),
+            (
+                VoiceMode::Custom,
+                json!("custom"),
+                "voice-custom",
+                t!("assistant-voice-custom"),
+            ),
         ];
         let voice = h_flex()
             .flex_wrap()
             .gap(px(4.))
-            .children(choices.into_iter().map(|(value, id, label)| {
+            .children(choices.into_iter().map(|(choice, raw, id, label)| {
                 Button::new(id, label)
-                    .toggle_state(assistant == value)
+                    .toggle_state(mode == choice)
                     .on_click(cx.listener(move |_, _, _, cx| {
-                        if Settings::get(cx).assistant_voice != value {
-                            settings::set(cx, "assistant_voice", json!(value));
+                        if Settings::get(cx).assistant_voice != choice {
+                            settings::set(cx, "assistant_voice", raw.clone());
                         }
                     }))
             }));
-        super::wallpaper_page::borderless_row(
+        let header = super::wallpaper_page::borderless_row(
             t!("assistant-voice-title"),
             t!("assistant-voice-about"),
             voice.into_any_element(),
-        )
-        .into_any_element()
+        );
+        if mode != VoiceMode::Custom {
+            return header.into_any_element();
+        }
+        let agents_md_path = Settings::get(cx)
+            .launch(&self.providers_setup)
+            .agent_directory()
+            .map(|dir| dir.join("AGENTS.md"));
+        let editor = v_flex()
+            .gap(px(6.))
+            .pb(px(8.))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(colors.border)
+                            .bg(colors.editor_background)
+                            .key_context(SETTINGS_FIELD_CONTEXT)
+                            .on_action(cx.listener(|this, _: &crate::chat::Submit, _, cx| {
+                                this.commit_assistant_prompt(cx);
+                            }))
+                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                this.commit_assistant_prompt(cx);
+                            }))
+                            .child(page.assistant_prompt.clone()),
+                    )
+                    .child(
+                        Button::new("assistant-prompt-save", t!("assistant-prompt-save"))
+                            .icon(IconName::Check)
+                            .size(ButtonSize::Compact)
+                            .style(ButtonStyle::Filled)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.commit_assistant_prompt(cx);
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .child(
+                        Button::new("assistant-prompt-reload", t!("assistant-prompt-reload"))
+                            .icon(IconName::Refresh)
+                            .size(ButtonSize::Compact)
+                            .style(ButtonStyle::Subtle)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.commit_assistant_prompt(cx);
+                                window.dispatch_action(Box::new(ReloadAllSessions), cx);
+                            })),
+                    )
+                    .when_some(agents_md_path, |row, path| {
+                        row.child(
+                            Button::new(
+                                "assistant-prompt-agents",
+                                t!("assistant-prompt-open-agents"),
+                            )
+                            .icon(IconName::File)
+                            .size(ButtonSize::Compact)
+                            .style(ButtonStyle::Subtle)
+                            .on_click(move |_, _, _| {
+                                if !path.exists() {
+                                    if let Some(parent) = path.parent() {
+                                        let _ = std::fs::create_dir_all(parent);
+                                    }
+                                    let _ = std::fs::write(&path, "# AGENTS.md\n\n");
+                                }
+                                open_in_editor(&path);
+                            }),
+                        )
+                    })
+                    .child(
+                        Button::new("assistant-prompt-setups", t!("assistant-prompt-per-setup"))
+                            .icon(IconName::ListTree)
+                            .size(ButtonSize::Compact)
+                            .style(ButtonStyle::Subtle)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.select_settings_section(Section::Setups, window, cx);
+                            })),
+                    ),
+            );
+        v_flex()
+            .border_b_1()
+            .border_color(colors.border_variant)
+            .child(header)
+            .child(editor)
+            .into_any_element()
     }
 
     pub(super) fn select_settings_section(

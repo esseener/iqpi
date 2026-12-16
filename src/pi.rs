@@ -592,15 +592,32 @@ fn child_path(
 /// 只约定交流方式，沿用 Pi 和项目的工具权限、行为与事实来源。
 const ASSISTANT_VOICE: &str = "Use a warm, calm personal assistant voice. Reply in the language the user uses. Lead with the result, keep simple answers short and offer detail when useful. Ask one focused question when essential information is missing. Distinguish completed work from plans. Never imply access to a calendar, reminders, files or services you have not actually checked.";
 
-fn apply_voice(command: &mut Command, enabled: bool, args: &[String]) {
+fn apply_voice(
+    command: &mut Command,
+    mode: crate::settings::VoiceMode,
+    custom_prompt: &str,
+    args: &[String],
+) {
     let custom = args.iter().any(|arg| {
         matches!(
             arg.split('=').next(),
             Some("--system-prompt" | "--append-system-prompt")
         )
     });
-    if enabled && !custom {
-        command.arg("--append-system-prompt").arg(ASSISTANT_VOICE);
+    if custom {
+        return;
+    }
+    match mode {
+        crate::settings::VoiceMode::Personal => {
+            command.arg("--append-system-prompt").arg(ASSISTANT_VOICE);
+        }
+        crate::settings::VoiceMode::Custom => {
+            let prompt = custom_prompt.trim();
+            if !prompt.is_empty() {
+                command.arg("--append-system-prompt").arg(prompt);
+            }
+        }
+        crate::settings::VoiceMode::Pi => {}
     }
 }
 
@@ -611,11 +628,17 @@ pub fn spawn_pi(
     session: Option<&Path>,
     extensions: &[PathBuf],
     session_models: Option<&[String]>,
-    assistant_voice: bool,
+    assistant_voice: crate::settings::VoiceMode,
+    assistant_prompt: &str,
 ) -> std::io::Result<(JsonlProcess, mpsc::Receiver<JsonlMessage>)> {
     let mut command = installation.command();
     command.args(["--mode", "rpc"]);
-    apply_voice(&mut command, assistant_voice, &installation.launch.args);
+    apply_voice(
+        &mut command,
+        assistant_voice,
+        assistant_prompt,
+        &installation.launch.args,
+    );
     if let Some(bridge) = bridge_extension() {
         command.arg("--extension").arg(bridge);
     }
@@ -679,9 +702,16 @@ pub async fn rename_session(
     name: String,
 ) -> Result<(), String> {
     use futures::StreamExt as _;
-    let (process, mut receiver) =
-        spawn_pi(&installation, &workspace, Some(&session), &[], None, false)
-            .map_err(|error| error.to_string())?;
+    let (process, mut receiver) = spawn_pi(
+        &installation,
+        &workspace,
+        Some(&session),
+        &[],
+        None,
+        crate::settings::VoiceMode::Pi,
+        "",
+    )
+    .map_err(|error| error.to_string())?;
     process
         .send(serde_json::json!({ "id": "rename", "type": "set_session_name", "name": name }))?;
     let mut result = Err(t!("pi-exited-before-rename"));

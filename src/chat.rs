@@ -1271,13 +1271,18 @@ impl ChatView {
         self.load_display_preferences(cx);
         self.loading_history = false;
         let extensions = self.plugins.read(cx).pi_extensions().to_vec();
+        let (voice_mode, voice_prompt) = {
+            let settings = crate::settings::Settings::get(cx);
+            (settings.assistant_voice, settings.assistant_prompt.clone())
+        };
         let spawned = pi::spawn_pi(
             &self.installation,
             &self.workspace,
             self.session_file.as_deref(),
             &extensions,
             self.session_models.as_deref(),
-            crate::settings::Settings::get(cx).assistant_voice,
+            voice_mode,
+            &voice_prompt,
         );
         match spawned {
             Ok((process, receiver)) => {

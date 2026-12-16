@@ -342,6 +342,7 @@ struct SettingsPage {
     ui_font: Entity<TextInput>,
     code_font: Entity<TextInput>,
     pub(in crate::hub) app_update_mirror: Entity<TextInput>,
+    pub(in crate::hub) assistant_prompt: Entity<TextInput>,
     /// Text and number fields of plugin settings, by settings.json key.
     plugin_fields: std::collections::HashMap<String, Entity<TextInput>>,
     /// The fields of each setup, by setup name and field.
@@ -585,6 +586,10 @@ impl HubView {
                 for (input, value) in [
                     (page.ui_font.clone(), settings.ui_font_family),
                     (page.code_font.clone(), settings.buffer_font_family),
+                    (
+                        page.assistant_prompt.clone(),
+                        settings.assistant_prompt.clone().into(),
+                    ),
                 ] {
                     input.update(cx, |input, cx| {
                         if input.text() != value {
@@ -3069,6 +3074,11 @@ impl HubView {
                     "https://ghfast.top",
                     cx,
                 ),
+                assistant_prompt: cx.new(|cx| {
+                    let mut input = TextInput::single_line(t!("assistant-prompt-placeholder"), cx);
+                    input.set_text(settings.assistant_prompt.clone(), cx);
+                    input
+                }),
                 plugin_fields: Default::default(),
                 setup_fields: Default::default(),
                 wallpaper_controls: wallpaper_controls::WallpaperControls::new(cx),

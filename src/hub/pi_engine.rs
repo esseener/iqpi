@@ -29,7 +29,7 @@ impl HubView {
             self.render_pi_update_row(cx),
             self.render_app_update_row(cx),
             self.render_app_update_mirror_row(page, cx),
-            self.render_voice_setting(cx),
+            self.render_voice_setting(page, cx),
         ];
 
         if let Some(err) = &page.pi.load_error {

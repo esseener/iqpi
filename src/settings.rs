@@ -98,12 +98,22 @@ const DEFAULT_FILE: &str = r#"// iqpi settings.
 }
 "#;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VoiceMode {
+    #[default]
+    Personal,
+    Pi,
+    Custom,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub theme: String,
     /// `"system"` or a language code such as `"uk"` (see `i18n`).
     pub language: String,
-    pub assistant_voice: bool,
+    pub assistant_voice: VoiceMode,
+    /// Custom prompt text appended when `assistant_voice == VoiceMode::Custom`.
+    pub assistant_prompt: String,
     pub pi_update_reminders: bool,
     /// Windows 任务栏系统托盘小图标开关（默认开启）。
     pub tray_icon: bool,
@@ -133,7 +143,8 @@ impl Default for Settings {
         Self {
             theme: THEME_SYSTEM.to_string(),
             language: crate::i18n::SYSTEM.to_string(),
-            assistant_voice: true,
+            assistant_voice: VoiceMode::Personal,
+            assistant_prompt: String::new(),
             pi_update_reminders: true,
             tray_icon: true,
             close_to_tray: false,
@@ -185,9 +196,27 @@ impl Settings {
                 .map_or(defaults.theme, str::to_string),
             // Any code: the languages are looked up when it is applied.
             language: text("language", defaults.language.into()).to_string(),
-            assistant_voice: value["assistant_voice"]
-                .as_bool()
-                .unwrap_or(defaults.assistant_voice),
+            assistant_voice: match &value["assistant_voice"] {
+                Value::Bool(true) => VoiceMode::Personal,
+                Value::Bool(false) => VoiceMode::Pi,
+                Value::String(text) if text.trim().eq_ignore_ascii_case("custom") => {
+                    VoiceMode::Custom
+                }
+                Value::String(text)
+                    if text.trim().eq_ignore_ascii_case("pi")
+                        || text.trim().eq_ignore_ascii_case("original") =>
+                {
+                    VoiceMode::Pi
+                }
+                Value::String(text) if text.trim().eq_ignore_ascii_case("personal") => {
+                    VoiceMode::Personal
+                }
+                _ => defaults.assistant_voice,
+            },
+            assistant_prompt: value["assistant_prompt"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_default(),
             pi_update_reminders: value["pi_update_reminders"]
                 .as_bool()
                 .unwrap_or(defaults.pi_update_reminders),
@@ -881,13 +910,21 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn assistant_voice_can_be_disabled_without_changing_launch_args() {
+    fn assistant_voice_can_be_disabled_or_customized_without_changing_launch_args() {
         let original = r#"{"pi_setups":[],"custom":"keep"}"#;
-        assert!(parse(original).unwrap().assistant_voice);
-        let off = set_top_level_value(original, "assistant_voice", &json!(false));
-        assert!(!parse(&off).unwrap().assistant_voice);
         assert_eq!(
-            serde_json::from_str::<Value>(&off).unwrap()["custom"],
+            parse(original).unwrap().assistant_voice,
+            VoiceMode::Personal
+        );
+        let off = set_top_level_value(original, "assistant_voice", &json!(false));
+        assert_eq!(parse(&off).unwrap().assistant_voice, VoiceMode::Pi);
+        let custom = set_top_level_value(&off, "assistant_voice", &json!("custom"));
+        let with_prompt = set_top_level_value(&custom, "assistant_prompt", &json!("Be terse."));
+        let parsed = parse(&with_prompt).unwrap();
+        assert_eq!(parsed.assistant_voice, VoiceMode::Custom);
+        assert_eq!(parsed.assistant_prompt, "Be terse.");
+        assert_eq!(
+            serde_json::from_str::<Value>(&with_prompt).unwrap()["custom"],
             "keep"
         );
     }

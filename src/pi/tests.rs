@@ -49,20 +49,34 @@ fn agent_directory_matches_process_precedence_and_honors_end_of_options() {
 
 #[test]
 fn assistant_voice_is_one_argument_and_respects_explicit_prompts() {
-    let flags = |enabled, args: &[&str]| {
+    use crate::settings::VoiceMode;
+
+    let flags = |mode, custom_prompt: &str, args: &[&str]| {
         let args: Vec<_> = args.iter().map(|s| s.to_string()).collect();
         let mut cmd = Command::new("pi");
-        apply_voice(&mut cmd, enabled, &args);
+        apply_voice(&mut cmd, mode, custom_prompt, &args);
         cmd.get_args().map(OsString::from).collect::<Vec<_>>()
     };
     assert_eq!(
-        flags(true, &["--no-skills"]),
+        flags(VoiceMode::Personal, "", &["--no-skills"]),
         ["--append-system-prompt", ASSISTANT_VOICE]
     );
-    assert!(flags(false, &[]).is_empty());
-    assert!(flags(true, &["--system-prompt", "custom"]).is_empty());
-    assert!(flags(true, &["--append-system-prompt", "custom"]).is_empty());
-    assert!(flags(true, &["--system-prompt=custom"]).is_empty());
+    assert!(flags(VoiceMode::Pi, "ignored", &[]).is_empty());
+    assert_eq!(
+        flags(VoiceMode::Custom, "  Reply in concise bullets.  ", &[]),
+        ["--append-system-prompt", "Reply in concise bullets."]
+    );
+    assert!(flags(VoiceMode::Custom, "   ", &[]).is_empty());
+    assert!(flags(VoiceMode::Personal, "", &["--system-prompt", "custom"]).is_empty());
+    assert!(
+        flags(
+            VoiceMode::Custom,
+            "mine",
+            &["--append-system-prompt", "setup"]
+        )
+        .is_empty()
+    );
+    assert!(flags(VoiceMode::Personal, "", &["--system-prompt=custom"]).is_empty());
 }
 
 #[test]
