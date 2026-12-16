@@ -18,13 +18,14 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, HICON,
-    IMAGE_ICON, IsIconic, IsWindowVisible, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, MF_SEPARATOR,
-    MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TrackPopupMenu, TranslateMessage, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_DESTROY,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    DispatchMessageW, GWLP_HINSTANCE, GWLP_USERDATA, GetCursorPos, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, HICON, ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic, IsWindowVisible,
+    LR_DEFAULTSIZE, LR_SHARED, LoadImageW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXICON, SM_CXSMICON, SM_CYICON,
+    SM_CYSMICON, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_CANCELMODE,
+    WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETICON,
+    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -51,11 +52,79 @@ impl TrayTarget {
         let RawWindowHandle::Win32(win32) = handle.as_raw() else {
             return None;
         };
+        let hwnd_raw = win32.hwnd.get();
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        // `gpui-0.2.2` leaves `Win32WindowHandle::hinstance` as `None`; resolve the
+        // real HINSTANCE from HWND so LoadImageW loads resource #1 (gold-leaf .ico).
+        let hinstance_raw = win32
+            .hinstance
+            .map(|h| h.get())
+            .filter(|&h| h != 0)
+            .unwrap_or_else(|| unsafe { GetWindowLongPtrW(hwnd, GWLP_HINSTANCE) });
+        if hinstance_raw != 0 {
+            let hinst = HINSTANCE(hinstance_raw as *mut c_void);
+            unsafe {
+                let small = load_app_icon(hinst, true);
+                if !small.is_invalid() {
+                    let _ = SendMessageW(
+                        hwnd,
+                        WM_SETICON,
+                        Some(WPARAM(ICON_SMALL as usize)),
+                        Some(LPARAM(small.0 as isize)),
+                    );
+                }
+                let big = load_app_icon(hinst, false);
+                if !big.is_invalid() {
+                    let _ = SendMessageW(
+                        hwnd,
+                        WM_SETICON,
+                        Some(WPARAM(ICON_BIG as usize)),
+                        Some(LPARAM(big.0 as isize)),
+                    );
+                }
+            }
+        }
         Some(Self {
-            main_hwnd: win32.hwnd.get(),
-            hinstance: win32.hinstance.map(|h| h.get()).unwrap_or(0),
+            main_hwnd: hwnd_raw,
+            hinstance: hinstance_raw,
         })
     }
+}
+
+/// Resource ID 1 is the multi-DPI gold-leaf icon embedded by `build.rs` (`MAKEINTRESOURCEW(1)`).
+unsafe fn load_app_icon(hinstance: HINSTANCE, small: bool) -> HICON {
+    let (cx, cy) = unsafe {
+        if small {
+            (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON))
+        } else {
+            (GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON))
+        }
+    };
+    let sized = unsafe {
+        LoadImageW(
+            Some(hinstance),
+            PCWSTR(std::ptr::without_provenance::<u16>(1)),
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_SHARED,
+        )
+    };
+    if let Ok(handle) = sized {
+        return HICON(handle.0);
+    }
+    unsafe {
+        LoadImageW(
+            Some(hinstance),
+            PCWSTR(std::ptr::without_provenance::<u16>(1)),
+            IMAGE_ICON,
+            0,
+            0,
+            LR_DEFAULTSIZE | LR_SHARED,
+        )
+    }
+    .map(|handle| HICON(handle.0))
+    .unwrap_or_default()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,8 +251,13 @@ fn run_tray_loop(
     tray_hwnd_slot: Arc<AtomicIsize>,
     ready_tx: std::sync::mpsc::SyncSender<Option<isize>>,
 ) {
-    let hinstance = HINSTANCE(hinstance_raw as *mut c_void);
     let main_hwnd = HWND(main_hwnd_raw as *mut c_void);
+    let hinstance_raw = if hinstance_raw != 0 {
+        hinstance_raw
+    } else {
+        unsafe { GetWindowLongPtrW(main_hwnd, GWLP_HINSTANCE) }
+    };
+    let hinstance = HINSTANCE(hinstance_raw as *mut c_void);
     let class_name = wide("IqpiTrayMessageWindow");
 
     // SAFETY: Standard Win32 hidden top-level window and Shell_NotifyIconW lifecycle,
@@ -216,17 +290,7 @@ fn run_tray_loop(
             return;
         };
 
-        // Resource ID 1 is the multi-DPI gold-leaf icon embedded by build.rs (MAKEINTRESOURCEW(1)).
-        let icon = LoadImageW(
-            Some(hinstance),
-            PCWSTR(std::ptr::without_provenance::<u16>(1)),
-            IMAGE_ICON,
-            0,
-            0,
-            LR_DEFAULTSIZE | LR_SHARED,
-        )
-        .map(|handle| HICON(handle.0))
-        .unwrap_or_default();
+        let icon = load_app_icon(hinstance, true);
 
         let taskbar_msg = wide("TaskbarCreated");
         let taskbar_created = RegisterWindowMessageW(PCWSTR(taskbar_msg.as_ptr()));
