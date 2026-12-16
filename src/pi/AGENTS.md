@@ -3,6 +3,7 @@
 
 - `capabilities.rs` 定位 npm 或托管目录。切换发行版本后重新核对协议。
 - `mcp.rs` 读写全局与项目 mcp.json。探测 pi mcp list --json 状态并执行 OAuth 登入手续。
+- `models_file.rs` 读写与校验 models.json 自定义供应商及模型清单，保留 headers 和 compat 等附加字段。
 - `installer.rs` Windows 首次安装共用锁定包。校验并试运行后才登记用户 PATH。
 - `sdk.rs` 校验包与会话文件版本。通过标准输入调用 Pi，按动作核对分享、JSONL 导出、包资源开关与反馈回执。
 - `session_import.rs` 只读校验 JSONL。确认后按快照独占创建会话副本。

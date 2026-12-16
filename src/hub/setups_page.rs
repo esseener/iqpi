@@ -391,6 +391,7 @@ impl HubView {
         self.providers_setup = key;
         self.providers = None;
         self.ensure_providers(cx);
+        self.load_custom_models(cx);
         cx.notify();
     }
 

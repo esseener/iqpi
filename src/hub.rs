@@ -73,6 +73,7 @@ actions!(
 mod closing;
 mod login;
 mod mcp_page;
+mod models_editor;
 mod panels;
 mod pi_engine;
 mod pi_extra;
@@ -347,6 +348,7 @@ struct SettingsPage {
     /// Full Pi CLI settings & package/plugin manager state.
     pub(in crate::hub) pi: pi_settings_page::PiSettingsState,
     pub(in crate::hub) mcp: mcp_page::McpPageState,
+    pub(in crate::hub) custom_models: models_editor::CustomModelsState,
     focus_handle: FocusHandle,
     scroll: ScrollHandle,
 }
@@ -3046,6 +3048,7 @@ impl HubView {
             }
             let pi = pi_settings_page::PiSettingsState::new(self.current_pi_scope(cx), cx);
             let mcp = mcp_page::McpPageState::new(cx);
+            let custom_models = models_editor::CustomModelsState::new(cx);
             self.settings_page = Some(SettingsPage {
                 more_categories: false,
                 wallpaper_detail: None,
@@ -3067,6 +3070,7 @@ impl HubView {
                 wallpaper_controls: wallpaper_controls::WallpaperControls::new(cx),
                 pi,
                 mcp,
+                custom_models,
                 focus_handle: cx.focus_handle(),
                 scroll: ScrollHandle::new(),
             });

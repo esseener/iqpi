@@ -86,6 +86,7 @@ impl HubView {
         if section == Section::Models {
             self.show_providers_of(self.viewed_setup(cx), cx);
             self.ensure_providers(cx);
+            self.load_custom_models(cx);
         } else if load_mcp {
             self.load_mcp_overview(true, cx);
         } else if section == Section::Setups {

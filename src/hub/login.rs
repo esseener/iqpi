@@ -545,18 +545,23 @@ impl HubView {
         };
         let chips = shown.iter().map(|provider| {
             let id = provider.id.clone();
-            div()
+            let issue = matches!(provider.state, AuthState::Invalid) || provider.reason.is_some();
+            let reason_tip = provider
+                .reason
+                .as_ref()
+                .map(|reason| t!("login-auth-reason", reason = reason));
+            h_flex()
                 .id(ElementId::Name(format!("login:{id}").into()))
                 .h(px(24.))
                 .px(px(9.))
-                .flex()
-                .items_center()
+                .gap(px(5.))
                 .rounded(px(5.))
                 .border_1()
                 .border_color(colors.border_variant)
                 .bg(colors.element_background)
                 .text_size(px(12.))
                 .text_color(colors.text)
+                .when_some(reason_tip, |this, tip| this.tooltip(Tooltip::text(tip)))
                 .when(!busy, |this| {
                     this.cursor_pointer()
                         .hover(|style| style.bg(colors.element_hover))
@@ -565,6 +570,7 @@ impl HubView {
                         }))
                 })
                 .when(busy, |this| this.opacity(0.5))
+                .when(issue, |this| this.child(Indicator::dot(Color::Warning)))
                 .child(provider.id.clone())
         });
         let filter_row = h_flex()

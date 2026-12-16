@@ -37,6 +37,8 @@ pub enum AuthState {
 pub struct ProviderStatus {
     pub id: String,
     pub state: AuthState,
+    /// Optional diagnostic reason from `pi auth check --json`.
+    pub reason: Option<String>,
     /// 只有可由 Pi 登录的供应商才提供手动退出入口。
     pub can_logout: bool,
 }
@@ -107,6 +109,7 @@ pub fn providers(installation: &Installation) -> Result<Vec<ProviderStatus>, Str
             .map(|id| ProviderStatus {
                 id,
                 state: AuthState::Invalid,
+                reason: None,
                 can_logout: false,
             })
             .collect()),
@@ -116,21 +119,22 @@ pub fn providers(installation: &Installation) -> Result<Vec<ProviderStatus>, Str
 fn statuses(
     ids: Vec<String>,
     models: &str,
-    check: impl Fn(&str) -> AuthState,
+    check: impl Fn(&str) -> (AuthState, Option<String>),
 ) -> Vec<ProviderStatus> {
     let mut available = available_providers(models);
     let mut list = Vec::with_capacity(ids.len());
     for id in ids {
-        let state = if available.remove(id.as_str()) {
+        let (state, reason) = if available.remove(id.as_str()) {
             check(&id)
         } else {
-            AuthState::NotReady
+            (AuthState::NotReady, None)
         };
         let can_logout =
             matches!(&state, AuthState::Ready(kind) if kind == "oauth" || kind == "api_key");
         list.push(ProviderStatus {
             id,
             state,
+            reason,
             can_logout,
         });
     }
@@ -138,12 +142,13 @@ fn statuses(
     list.extend(available.into_iter().map(|id| ProviderStatus {
         id: id.to_owned(),
         state: AuthState::Ready(String::new()),
+        reason: None,
         can_logout: false,
     }));
     list
 }
 
-fn check(installation: &Installation, provider: &str) -> AuthState {
+fn check(installation: &Installation, provider: &str) -> (AuthState, Option<String>) {
     let Ok(output) = pi::run_captured(
         installation.command().args([
             "auth",
@@ -155,13 +160,21 @@ fn check(installation: &Installation, provider: &str) -> AuthState {
         ]),
         QUERY_TIMEOUT,
     ) else {
-        return AuthState::Invalid;
+        return (AuthState::Invalid, None);
     };
     let result: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+    let reason = result["reason"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     match result["status"].as_str() {
-        Some("ready") => AuthState::Ready(result["authType"].as_str().unwrap_or("").to_string()),
-        Some("not_ready") => AuthState::NotReady,
-        _ => AuthState::Invalid,
+        Some("ready") => (
+            AuthState::Ready(result["authType"].as_str().unwrap_or("").to_string()),
+            None,
+        ),
+        Some("not_ready") => (AuthState::NotReady, reason),
+        _ => (AuthState::Invalid, reason),
     }
 }
 
@@ -508,7 +521,7 @@ mod tests {
             |id| {
                 assert_eq!(id, "a");
                 calls.set(calls.get() + 1);
-                AuthState::Ready("oauth".into())
+                (AuthState::Ready("oauth".into()), None)
             },
         );
         assert_eq!(calls.get(), 1);

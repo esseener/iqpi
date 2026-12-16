@@ -259,6 +259,7 @@ impl HubView {
                 let mut out = Vec::new();
                 out.extend(self.render_providers_setup(cx));
                 out.extend(self.render_providers(cx));
+                out.push(self.render_custom_models_section(page, cx));
                 out
             }
             Section::Appearance | Section::Language => self.render_preferences(page, cx),

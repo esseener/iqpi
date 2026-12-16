@@ -17,6 +17,7 @@
 - `pi_extra.rs` 显示模型轮换、终端选项和本机清单新增的有限显示选项。
 - `pi_packages.rs` 按用户请求搜索安装官方包，在壳内展开扩展/技能/提示/主题资源开关矩阵。
 - `mcp_page.rs` 提供零终端 MCP 服务列表、实时探测、启停、暴露模式切换与 OAuth 登录管理。
+- `models_editor.rs` 提供 models.json 自定义供应商与模型清单的可视化增删改表单。
 - `pi_monitor.rs` 按单调时钟安排版本查询。首次安装期间暂停重复探测。
 - `pi_install.rs` Windows 缺少 Pi 时显示来源、离线导入和安装阶段。
 - `pi_profile.rs` 首页查询所选配置。窗口隐藏或最小化时暂停轮询，恢复时即时校对。
