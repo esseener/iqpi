@@ -61,6 +61,8 @@ const DEFAULT_FILE: &str = r#"// iqpi settings.
   "close_to_tray": false,
   // 可选：iqpi 外壳下载加速镜像前缀（仅 HTTPS，如 "https://ghfast.top"）；留空时优先直连并在失败时自动回退。
   // "app_update_mirror": "https://ghfast.top",
+  // 后台非活跃会话空闲 N 分钟后自动释放 Pi 子进程以节省内存（0 为关闭，默认 10 分钟）。
+  "idle_hibernate_minutes": 10,
 
   // pi setups: a pi of its own for some projects, for example one agent
   // folder (accounts, settings, extensions) per Claude subscription. A
@@ -109,6 +111,8 @@ pub struct Settings {
     pub close_to_tray: bool,
     /// 可选的 iqpi 外壳更新镜像前缀（仅接受 HTTPS URL）。
     pub app_update_mirror: Option<String>,
+    /// 后台空闲会话自动休眠分钟数（0 表示关闭，上限 240 分钟）。
+    pub idle_hibernate_minutes: u64,
     pub ui_font_family: SharedString,
     pub agent_font_size: f32,
     /// Widest the transcript column gets; `None` is the whole window.
@@ -134,6 +138,7 @@ impl Default for Settings {
             tray_icon: true,
             close_to_tray: false,
             app_update_mirror: None,
+            idle_hibernate_minutes: 10,
             ui_font_family: ".SystemUIFont".into(),
             agent_font_size: 14.,
             content_max_width: Some(DEFAULT_CONTENT_WIDTH),
@@ -195,6 +200,10 @@ impl Settings {
                 .map(str::trim)
                 .filter(|mirror| !mirror.is_empty())
                 .map(str::to_string),
+            idle_hibernate_minutes: value["idle_hibernate_minutes"]
+                .as_u64()
+                .map(|minutes| minutes.min(240))
+                .unwrap_or(defaults.idle_hibernate_minutes),
             ui_font_family: text("ui_font_family", defaults.ui_font_family),
             agent_font_size: size("agent_font_size", defaults.agent_font_size),
             content_max_width: match &value["content_max_width"] {
@@ -1110,5 +1119,23 @@ mod tests {
         assert_eq!(value["theme"], "Ayu Dark");
         assert_eq!(value["nested"]["theme"], "x");
         assert!(updated.contains("// note"));
+    }
+
+    #[test]
+    fn idle_hibernate_minutes_defaults_zero_and_clamps() {
+        assert_eq!(Settings::default().idle_hibernate_minutes, 10);
+        assert_eq!(parse("{}").unwrap().idle_hibernate_minutes, 10);
+        assert_eq!(
+            parse(r#"{"idle_hibernate_minutes": 0}"#)
+                .unwrap()
+                .idle_hibernate_minutes,
+            0
+        );
+        assert_eq!(
+            parse(r#"{"idle_hibernate_minutes": 999}"#)
+                .unwrap()
+                .idle_hibernate_minutes,
+            240
+        );
     }
 }

@@ -149,6 +149,50 @@ pub fn hide_window(window: &Window) {
 }
 
 #[cfg(target_os = "windows")]
+static MAIN_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// 登记主窗口句柄，供后台轮询判断是否最小化或隐藏至托盘。
+pub fn register_main_window(window: &Window) {
+    #[cfg(target_os = "windows")]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use std::sync::atomic::Ordering;
+
+        if let Ok(handle) = HasWindowHandle::window_handle(window)
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            MAIN_HWND.store(win32.hwnd.get(), Ordering::SeqCst);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+    }
+}
+
+/// 主窗口当前是否可见且未最小化；隐藏到托盘或最小化时暂停高频后台轮询。
+pub fn main_window_visible() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::sync::atomic::Ordering;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+
+        let raw = MAIN_HWND.load(Ordering::SeqCst);
+        if raw == 0 {
+            return true;
+        }
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
+        // SAFETY: `hwnd` is the registered main window handle; Win32 returns FALSE if invalid.
+        unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
+}
+
+#[cfg(target_os = "windows")]
 pub fn is_window_visible(window: &Window) -> bool {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::Foundation::HWND;

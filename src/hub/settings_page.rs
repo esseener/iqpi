@@ -526,6 +526,37 @@ impl HubView {
             t!("settings-code-size-about").into(),
             stepper("buffer_font_size", current.buffer_font_size, cx),
         ));
+        out.push(group(t!("settings-performance-group").into()).into_any_element());
+        out.push(row(
+            t!("settings-idle-hibernate").into(),
+            t!("settings-idle-hibernate-about").into(),
+            segmented(
+                "idle_hibernate_minutes",
+                vec![
+                    (
+                        json!(0),
+                        t!("settings-hibernate-off"),
+                        current.idle_hibernate_minutes == 0,
+                    ),
+                    (
+                        json!(5),
+                        t!("settings-hibernate-minutes", minutes = 5),
+                        current.idle_hibernate_minutes == 5,
+                    ),
+                    (
+                        json!(10),
+                        t!("settings-hibernate-minutes", minutes = 10),
+                        current.idle_hibernate_minutes == 10,
+                    ),
+                    (
+                        json!(30),
+                        t!("settings-hibernate-minutes", minutes = 30),
+                        current.idle_hibernate_minutes == 30,
+                    ),
+                ],
+                cx,
+            ),
+        ));
         #[cfg(target_os = "windows")]
         {
             out.push(group(t!("settings-tray-group").into()).into_any_element());

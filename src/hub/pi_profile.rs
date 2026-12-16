@@ -43,7 +43,10 @@ impl HubView {
         .detach();
     }
 
-    pub(super) fn poll_visible_profile(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn poll_visible_profile(&mut self, cx: &mut Context<Self>) {
+        if !crate::platform::main_window_visible() {
+            return;
+        }
         if self.pi_updating.is_some() || self.package_job.is_some() || self.providers_busy() {
             return;
         }

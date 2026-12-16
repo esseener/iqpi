@@ -253,6 +253,7 @@ fn main() {
         #[cfg(not(all(debug_assertions, target_os = "macos")))]
         let activate = true;
         let focused = window.update(cx, |view, window, cx| {
+            platform::register_main_window(window);
             window.focus(&view.focus_handle(cx));
             if activate {
                 cx.activate(true);
@@ -313,6 +314,7 @@ fn main() {
                             platform::show_window(window);
                             window.activate_window();
                             cx.activate(true);
+                            view.poll_visible_profile(cx);
                         }
                         platform::tray::TrayCommand::ToggleVisible => {
                             if platform::is_window_visible(window) {
@@ -321,6 +323,7 @@ fn main() {
                                 platform::show_window(window);
                                 window.activate_window();
                                 cx.activate(true);
+                                view.poll_visible_profile(cx);
                             }
                         }
                         platform::tray::TrayCommand::Quit => {
@@ -347,6 +350,7 @@ fn main() {
                     }
                     platform::show_window(window);
                     window.activate_window();
+                    view.poll_visible_profile(cx);
                 });
                 if opened.is_err() {
                     break;

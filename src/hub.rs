@@ -352,6 +352,7 @@ struct OpenChat {
     view: Entity<ChatView>,
     /// Pi 可以提前分配文件名。组内新会话在首次发送前不写入布局。
     group_draft: Option<sidebar::Mark>,
+    last_active: std::time::Instant,
     _subscription: Subscription,
 }
 
@@ -785,6 +786,7 @@ impl HubView {
         }
         this.sidebar = sidebar::Sidebar::load(this.state_path.as_deref());
         this.schedule_wake(cx);
+        this.start_hibernation_sweep(cx);
         if let Some(path) = initial_workspace {
             this.add_workspace(path.clone(), cx);
             this.pending_open = Some((path, None));
@@ -1502,6 +1504,7 @@ impl HubView {
         entry.chats.push(OpenChat {
             view: view.clone(),
             group_draft: None,
+            last_active: std::time::Instant::now(),
             _subscription: subscription,
         });
         self.report_session_state(&view, cx);
@@ -1990,9 +1993,10 @@ impl HubView {
             self._open_task = Task::ready(());
             self.pending_reveal = None;
         }
-        if let Some(previous) = &self.active_chat
-            && previous != &view
+        if let Some(previous) = self.active_chat.clone()
+            && previous != view
         {
+            self.touch_chat(&previous);
             previous.update(cx, |chat, cx| chat.suspend_animation(cx));
             let previous = previous.read(cx);
             if previous.session_activity() == SessionActivity::Waiting
@@ -2004,11 +2008,61 @@ impl HubView {
         }
         self.close_settings(cx);
         self.search_open = false;
+        self.touch_chat(&view);
+        view.update(cx, |chat, cx| chat.wake(cx));
         self.mark_viewed(&view, cx);
         self.active_chat = Some(view);
         self.focus_active_chat = true;
         self.notice = None;
         cx.notify();
+    }
+
+    fn touch_chat(&mut self, view: &Entity<ChatView>) {
+        let now = std::time::Instant::now();
+        for entry in &mut self.workspaces {
+            if let Some(chat) = entry.chats.iter_mut().find(|chat| &chat.view == view) {
+                chat.last_active = now;
+                return;
+            }
+        }
+    }
+
+    fn start_hibernation_sweep(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(60))
+                    .await;
+                let ok = this.update(cx, |this, cx| this.sweep_idle_chats(cx));
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn sweep_idle_chats(&mut self, cx: &mut Context<Self>) {
+        let minutes = Settings::get(cx).idle_hibernate_minutes;
+        if minutes == 0 {
+            return;
+        }
+        let threshold = std::time::Duration::from_secs(minutes * 60);
+        let active = self.active_chat.clone();
+        let mut changed = false;
+        for entry in &self.workspaces {
+            for chat in &entry.chats {
+                if Some(&chat.view) == active.as_ref() {
+                    continue;
+                }
+                if chat.last_active.elapsed() >= threshold && chat.view.read(cx).can_hibernate() {
+                    changed |= chat.view.update(cx, |view, _| view.hibernate());
+                }
+            }
+        }
+        if changed {
+            cx.notify();
+        }
     }
 
     fn on_chat_event(&mut self, chat: Entity<ChatView>, event: &ChatEvent, cx: &mut Context<Self>) {
@@ -2820,7 +2874,11 @@ impl HubView {
             match next {
                 // Closed from its tab while Settings is on screen: Settings
                 // stays, and the neighbour waits behind it.
-                Some(next) if self.showing_settings() => self.active_chat = Some(next),
+                Some(next) if self.showing_settings() => {
+                    self.touch_chat(&next);
+                    next.update(cx, |chat, cx| chat.wake(cx));
+                    self.active_chat = Some(next);
+                }
                 Some(next) => self.activate(next, cx),
                 None => {
                     self.active_chat = None;

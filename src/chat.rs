@@ -230,6 +230,7 @@ fn details_expanded(cx: &App) -> bool {
 
 enum Connection {
     Ready(JsonlProcess),
+    Hibernated,
     Restarting,
     Terminal,
     Failed(String),
@@ -847,6 +848,33 @@ impl ChatView {
         self.connection = Connection::Exited(String::new());
     }
 
+    pub fn can_hibernate(&self) -> bool {
+        matches!(self.connection, Connection::Ready(_))
+            && self.received_state
+            && self.can_modify_session()
+            && self.action_panel.is_none()
+            && self.session_file.is_some()
+            && !self.handing_off()
+    }
+
+    /// 释放空闲后台会话的 Pi 子进程，保留已渲染消息、滚动位置与输入草稿。
+    pub fn hibernate(&mut self) -> bool {
+        if !self.can_hibernate() {
+            return false;
+        }
+        self._events_task = Task::ready(());
+        self.connection = Connection::Hibernated;
+        true
+    }
+
+    /// 切回休眠会话时透明重连 Pi 子进程，不清空已有对话行与输入草稿。
+    pub fn wake(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.connection, Connection::Hibernated) {
+            self.start_process(cx);
+            cx.notify();
+        }
+    }
+
     /// Scrolls to the newest message containing `line` (from session
     /// search), now or once the history has loaded. A line on another branch
     /// of the tree is not in the transcript; then nothing moves.
@@ -1166,7 +1194,9 @@ impl ChatView {
         match self.connection {
             Connection::Terminal | Connection::Restarting => {}
             Connection::Ready(_) => self.handoff(installation, None, cx),
-            Connection::Failed(_) | Connection::Exited(_) => self.resume_rpc(installation, cx),
+            Connection::Hibernated | Connection::Failed(_) | Connection::Exited(_) => {
+                self.resume_rpc(installation, cx)
+            }
         }
     }
 
@@ -2795,7 +2825,7 @@ impl ChatView {
             Connection::Failed(_) | Connection::Exited(_) => ChatStatus::Stopped,
             Connection::Terminal | Connection::Restarting => ChatStatus::Busy,
             Connection::Ready(_) if self.is_running() || self.loading_history => ChatStatus::Busy,
-            Connection::Ready(_) => ChatStatus::Ready,
+            Connection::Ready(_) | Connection::Hibernated => ChatStatus::Ready,
         }
     }
 
@@ -2803,7 +2833,7 @@ impl ChatView {
         let message = match &self.connection {
             Connection::Terminal | Connection::Restarting => return Some(self.handoff_banner(cx)),
             Connection::Failed(message) | Connection::Exited(message) => message.clone(),
-            Connection::Ready(_) => return None,
+            Connection::Ready(_) | Connection::Hibernated => return None,
         };
         let colors = cx.theme().colors.clone();
         Some(
@@ -2931,6 +2961,7 @@ impl Render for ChatView {
                         )
                 }
                 Connection::Ready(_)
+                | Connection::Hibernated
                 | Connection::Failed(_)
                 | Connection::Exited(_)
                 | Connection::Restarting
