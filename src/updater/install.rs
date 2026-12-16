@@ -139,6 +139,7 @@ pub(super) fn stage(
     release: &Release,
     current: Version,
     target: &InstallTarget,
+    mirror: Option<&str>,
 ) -> Result<(), String> {
     let cache = crate::sessions::app_cache_directory()
         .ok_or(t!("update-no-home"))?
@@ -148,8 +149,7 @@ pub(super) fn stage(
     std::fs::create_dir_all(&cache).map_err(|error| error.to_string())?;
     let archive = cache.join("update.archive");
     let result = (|| {
-        release::download_to(&release.url, current, &archive)?;
-        release::verify_archive_checksum(release, &archive, current)?;
+        release::download_and_verify(release, current, &archive, mirror)?;
         let unpacked = cache.join("unpacked");
         #[cfg(target_os = "windows")]
         {

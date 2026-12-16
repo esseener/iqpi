@@ -1521,3 +1521,7 @@ update-portable-hint = Оновлення портативної версії з
 update-checksum-missing = У SHA256SUMS.txt відсутній запис для { $asset }
 update-checksum-mismatch = Невідповідність контрольної суми SHA-256 для { $asset }
 update-source-repo = Джерело оновлень: GitHub · { $repo }
+update-mirror-title = Дзеркало оновлень оболонки
+update-mirror-about = Необов’язковий HTTPS-префікс для завантажень із GitHub (наприклад, https://ghfast.top). Контрольні суми все одно перевіряються напряму.
+update-mirror-clear = Очистити
+update-mirror-https-only = Адреса дзеркала має починатися з https://

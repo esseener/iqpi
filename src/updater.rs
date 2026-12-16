@@ -182,7 +182,11 @@ impl AutoUpdater {
 
         let current = self.current;
         let pi = self.pi;
-        let lookup = cx.background_spawn(async move { release::latest_release(current, pi) });
+        let mirror = crate::settings::Settings::get(cx).app_update_mirror.clone();
+        let lookup =
+            cx.background_spawn(
+                async move { release::latest_release(current, pi, mirror.as_deref()) },
+            );
         self._task = cx.spawn(async move |this, cx| {
             let found = lookup.await;
             this.update(cx, |this, cx| {
@@ -224,12 +228,14 @@ impl AutoUpdater {
         };
         let version = found_release.version;
         let current = self.current;
+        let mirror = crate::settings::Settings::get(cx).app_update_mirror.clone();
         self.manual = true;
         self.status = UpdateStatus::Downloading(version);
         cx.notify();
 
-        let job =
-            cx.background_spawn(async move { install::stage(&found_release, current, &target) });
+        let job = cx.background_spawn(async move {
+            install::stage(&found_release, current, &target, mirror.as_deref())
+        });
         self._task = cx.spawn(async move |this, cx| {
             let result = job.await;
             this.update(cx, |this, cx| match result {
@@ -457,6 +463,252 @@ mod tests {
     }
 
     #[test]
+    fn mirror_candidates_prioritize_custom_https_and_fallback_github_downloads() {
+        let gh = "https://github.com/esseener/iqpi/releases/download/v1.0.1/iqpi-1.0.1-x86_64-windows.zip";
+        let default_chain = release::download_candidates(gh, None);
+        assert_eq!(default_chain[0], gh);
+        assert!(default_chain.len() >= 2);
+        assert!(default_chain[1].ends_with(gh));
+
+        let custom_chain = release::download_candidates(gh, Some("https://mirror.example.com/"));
+        assert_eq!(
+            custom_chain,
+            vec![format!("https://mirror.example.com/{gh}"), gh.to_string()]
+        );
+
+        // 非 HTTPS 镜像会被直接忽略，仍保持官方直连。
+        let insecure = release::download_candidates(gh, Some("http://evil.example.com"));
+        assert_eq!(insecure[0], gh);
+    }
+
+    #[test]
+    fn tampered_mirror_fails_checksum_and_falls_back_to_direct_source() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("iqpi-mirror-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let good_payload = b"GOOD-PORTABLE-ARCHIVE-BYTES";
+        let good_file = root.join("good.zip");
+        std::fs::write(&good_file, good_payload).unwrap();
+        let expected_sha = release::sha256_file(&good_file).unwrap();
+
+        let tampered_payload = b"TAMPERED-MIRROR-HTML";
+        let tampered_file = root.join("tampered.zip");
+        std::fs::write(&tampered_file, tampered_payload).unwrap();
+        let forged_sha = release::sha256_file(&tampered_file).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sums = format!("{expected_sha}  iqpi-1.0.1-x86_64-windows.zip\n");
+        let forged_sums = format!("{forged_sha}  iqpi-1.0.1-x86_64-windows.zip\n");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = Arc::clone(&stop);
+        let visited = Arc::new(Mutex::new(Vec::<String>::new()));
+        let visited_server = Arc::clone(&visited);
+
+        let server = std::thread::spawn(move || {
+            while !stop_server.load(Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if stop_server.load(Ordering::SeqCst) {
+                    break;
+                }
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                visited_server.lock().unwrap().push(path.to_string());
+                let body: Vec<u8> =
+                    if path.starts_with("/mirror/") && path.ends_with("SHA256SUMS.txt") {
+                        forged_sums.as_bytes().to_vec()
+                    } else if path.starts_with("/mirror/") {
+                        tampered_payload.to_vec()
+                    } else if path == "/asset.zip" {
+                        good_payload.to_vec()
+                    } else if path == "/SHA256SUMS.txt" {
+                        sums.as_bytes().to_vec()
+                    } else {
+                        b"404".to_vec()
+                    };
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+
+        let rel = release::Release {
+            version: version("1.0.1"),
+            asset_name: "iqpi-1.0.1-x86_64-windows.zip".into(),
+            url: format!("http://{addr}/asset.zip"),
+            compat_url: None,
+            sha256_url: Some(format!("http://{addr}/SHA256SUMS.txt")),
+            asset_digest: None,
+        };
+        let dest = root.join("downloaded.zip");
+        let outcome = release::download_and_verify(
+            &rel,
+            version("1.0.0"),
+            &dest,
+            Some(&format!("http://{addr}/mirror")),
+        );
+        stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(addr);
+        let _ = server.join();
+
+        outcome.expect("corrupted mirror must fall back to valid primary");
+        assert_eq!(std::fs::read(&dest).unwrap(), good_payload);
+        let paths = visited.lock().unwrap();
+        assert!(
+            !paths
+                .iter()
+                .any(|p| p.starts_with("/mirror/") && p.ends_with("SHA256SUMS.txt")),
+            "checksum file must only be fetched directly: {paths:?}"
+        );
+        assert!(paths.iter().any(|p| p == "/SHA256SUMS.txt"));
+        assert!(
+            paths
+                .iter()
+                .any(|p| p.starts_with("/mirror/") && p.ends_with("/asset.zip"))
+        );
+        assert!(paths.iter().any(|p| p == "/asset.zip"));
+        drop(paths);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unverified_release_never_uses_mirrors() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("iqpi-nomirror-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = Arc::clone(&stop);
+        let visited = Arc::new(Mutex::new(Vec::<String>::new()));
+        let visited_server = Arc::clone(&visited);
+
+        let server = std::thread::spawn(move || {
+            while !stop_server.load(Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if stop_server.load(Ordering::SeqCst) {
+                    break;
+                }
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                visited_server.lock().unwrap().push(path.to_string());
+                let body = if path == "/asset.zip" {
+                    b"DIRECT-ONLY-BYTES".as_slice()
+                } else {
+                    b"FORBIDDEN-MIRROR".as_slice()
+                };
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+
+        let rel = release::Release {
+            version: version("1.0.1"),
+            asset_name: "iqpi-1.0.1-x86_64-windows.zip".into(),
+            url: format!("http://{addr}/asset.zip"),
+            compat_url: None,
+            sha256_url: None,
+            asset_digest: None,
+        };
+        let dest = root.join("downloaded.zip");
+        let outcome = release::download_and_verify(
+            &rel,
+            version("1.0.0"),
+            &dest,
+            Some(&format!("http://{addr}/mirror")),
+        );
+        stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(addr);
+        let _ = server.join();
+
+        outcome.expect("direct download without checksum should succeed");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"DIRECT-ONLY-BYTES");
+        let paths = visited.lock().unwrap();
+        assert_eq!(paths.as_slice(), ["/asset.zip"]);
+        drop(paths);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn newer_releases_extracts_api_sha256_digest() {
+        let hex = "A".repeat(64);
+        let payload = json!([
+            {
+                "tag_name": "v1.2.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {
+                        "name": "iqpi-1.2.0-x86_64-windows.zip",
+                        "browser_download_url": "https://example.com/iqpi-1.2.0.zip",
+                        "digest": format!("SHA256:{hex}"),
+                    }
+                ],
+            },
+            {
+                "tag_name": "v1.1.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {
+                        "name": "iqpi-1.1.0-x86_64-windows.zip",
+                        "browser_download_url": "https://example.com/iqpi-1.1.0.zip",
+                        "digest": "sha256:not-valid-hex",
+                    }
+                ],
+            }
+        ]);
+        let found = newer_releases(&payload, version("1.0.0"), "windows", "x86_64");
+        assert_eq!(found.len(), 2);
+        assert_eq!(
+            found[0].asset_digest.as_deref(),
+            Some(hex.to_ascii_lowercase().as_str())
+        );
+        assert_eq!(found[1].asset_digest, None);
+    }
+
+    #[test]
     fn dev_build_paths_are_excluded_from_self_update() {
         assert!(is_dev_build_path(Path::new(
             "D:/iqpi/src-repo/target/debug/iqpi.exe"
@@ -641,6 +893,7 @@ mod tests {
             &format!("http://{addr}/releases"),
             current,
             Some(version("1.10.0")),
+            None,
         )
         .unwrap()
         .expect("must discover v9.9.9");
@@ -650,7 +903,7 @@ mod tests {
             dir: portable_dir.clone(),
             exe: portable_dir.join("iqpi.exe"),
         };
-        install::stage(&found, current, &target).unwrap();
+        install::stage(&found, current, &target, None).unwrap();
         let _ = server.join();
 
         let staged_dir = portable_dir.join(install::STAGED_DIR_NAME);

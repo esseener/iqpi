@@ -56,6 +56,8 @@ const DEFAULT_FILE: &str = r#"// iqpi settings.
   // 只对本应用中新建或重载的会话追加个人助理口吻。已有自定义提示参数优先。
   "assistant_voice": true,
   "pi_update_reminders": true,
+  // 可选：iqpi 外壳下载加速镜像前缀（仅 HTTPS，如 "https://ghfast.top"）；留空时优先直连并在失败时自动回退。
+  // "app_update_mirror": "https://ghfast.top",
 
   // pi setups: a pi of its own for some projects, for example one agent
   // folder (accounts, settings, extensions) per Claude subscription. A
@@ -98,6 +100,8 @@ pub struct Settings {
     pub language: String,
     pub assistant_voice: bool,
     pub pi_update_reminders: bool,
+    /// 可选的 iqpi 外壳更新镜像前缀（仅接受 HTTPS URL）。
+    pub app_update_mirror: Option<String>,
     pub ui_font_family: SharedString,
     pub agent_font_size: f32,
     /// Widest the transcript column gets; `None` is the whole window.
@@ -120,6 +124,7 @@ impl Default for Settings {
             language: crate::i18n::SYSTEM.to_string(),
             assistant_voice: true,
             pi_update_reminders: true,
+            app_update_mirror: None,
             ui_font_family: ".SystemUIFont".into(),
             agent_font_size: 14.,
             content_max_width: Some(DEFAULT_CONTENT_WIDTH),
@@ -172,6 +177,11 @@ impl Settings {
             pi_update_reminders: value["pi_update_reminders"]
                 .as_bool()
                 .unwrap_or(defaults.pi_update_reminders),
+            app_update_mirror: value["app_update_mirror"]
+                .as_str()
+                .map(str::trim)
+                .filter(|mirror| !mirror.is_empty())
+                .map(str::to_string),
             ui_font_family: text("ui_font_family", defaults.ui_font_family),
             agent_font_size: size("agent_font_size", defaults.agent_font_size),
             content_max_width: match &value["content_max_width"] {

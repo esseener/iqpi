@@ -1520,3 +1520,7 @@ update-portable-hint = Aktualizacja wersji przenośnej zastępuje plik iqpi.exe 
 update-checksum-missing = Plik SHA256SUMS.txt nie zawiera wpisu dla { $asset }
 update-checksum-mismatch = Niezgodność sumy kontrolnej SHA-256 dla { $asset }
 update-source-repo = Źródło aktualizacji: GitHub · { $repo }
+update-mirror-title = Lustro aktualizacji powłoki
+update-mirror-about = Opcjonalny prefiks lustra HTTPS dla pobrań z GitHub (np. https://ghfast.top). Sumy SHA-256 są nadal weryfikowane bezpośrednio.
+update-mirror-clear = Wyczyść
+update-mirror-https-only = Adres lustra musi zaczynać się od https://

@@ -1519,3 +1519,7 @@ update-portable-hint = Portable updates replace iqpi.exe in place and keep your 
 update-checksum-missing = SHA256SUMS.txt does not list { $asset }
 update-checksum-mismatch = checksum mismatch for { $asset }
 update-source-repo = Update source: GitHub · { $repo }
+update-mirror-title = Shell update mirror
+update-mirror-about = Optional HTTPS mirror prefix for GitHub downloads (e.g. https://ghfast.top). Checksums are still verified directly.
+update-mirror-clear = Clear
+update-mirror-https-only = Mirror URL must start with https://

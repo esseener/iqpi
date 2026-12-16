@@ -336,6 +336,7 @@ struct SettingsPage {
     pi_details: bool,
     ui_font: Entity<TextInput>,
     code_font: Entity<TextInput>,
+    pub(in crate::hub) app_update_mirror: Entity<TextInput>,
     /// Text and number fields of plugin settings, by settings.json key.
     plugin_fields: std::collections::HashMap<String, Entity<TextInput>>,
     /// The fields of each setup, by setup name and field.
@@ -2990,6 +2991,15 @@ impl HubView {
                 pi_details: false,
                 ui_font: text_field(settings.ui_font_family.clone(), ".SystemUIFont", cx),
                 code_font: text_field(settings.buffer_font_family.clone(), "JetBrains Mono NL", cx),
+                app_update_mirror: text_field(
+                    settings
+                        .app_update_mirror
+                        .clone()
+                        .unwrap_or_default()
+                        .into(),
+                    "https://ghfast.top",
+                    cx,
+                ),
                 plugin_fields: Default::default(),
                 setup_fields: Default::default(),
                 wallpaper_controls: wallpaper_controls::WallpaperControls::new(cx),
@@ -3109,6 +3119,36 @@ impl HubView {
         if !text.is_empty() && text != current {
             settings::set(cx, key, json!(text));
         }
+    }
+
+    pub(super) fn commit_mirror_field(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = &self.settings_page else {
+            return;
+        };
+        let input = page.app_update_mirror.clone();
+        let text = input.read(cx).text().trim().to_string();
+        let saved = Settings::get(cx).app_update_mirror.clone();
+        if text.is_empty() {
+            if saved.is_some() {
+                settings::set(cx, "app_update_mirror", json!(null));
+            }
+            return;
+        }
+        let normalized = text.trim_end_matches('/').to_string();
+        if normalized.starts_with("https://") && normalized.len() > "https://".len() {
+            if normalized != text {
+                let value = normalized.clone();
+                input.update(cx, |field, cx| field.set_text(value, cx));
+            }
+            if saved.as_deref() != Some(normalized.as_str()) {
+                settings::set(cx, "app_update_mirror", json!(normalized));
+            }
+            return;
+        }
+        let fallback = saved.unwrap_or_default();
+        input.update(cx, |field, cx| field.set_text(fallback, cx));
+        self.notice = Some((t!("update-mirror-https-only"), Color::Warning));
+        cx.notify();
     }
 
     /// The control of one plugin setting: a switch, choices, or a field.

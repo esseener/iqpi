@@ -1,5 +1,5 @@
 //! [INPUT]: 当前启动配置、pi_updates、AutoUpdater、会话、主题弹层和 GPUI 任务。
-//! [OUTPUT]: 侧栏并列标明 Pi 版本和 iqpi 外壳。提供 Pi 内核、模型目录与 iqpi 外壳在线更新入口。
+//! [OUTPUT]: 侧栏并列标明 Pi 版本和 iqpi 外壳。提供 Pi 内核、模型目录、iqpi 外壳更新与镜像配置入口。
 //! [POS]: 所有入口共享同一更新任务，按启动配置隔离内核结果，外壳更新统一经 AutoUpdater 调度。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -483,6 +483,53 @@ impl HubView {
                     .color(Color::Placeholder),
             )
             .into_any_element()
+    }
+
+    pub(super) fn render_app_update_mirror_row(
+        &self,
+        page: &super::SettingsPage,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = &cx.theme().colors;
+        let has_mirror = crate::settings::Settings::get(cx)
+            .app_update_mirror
+            .is_some();
+        let input = page.app_update_mirror.clone();
+        let field = div()
+            .w(px(240.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.editor_background)
+            .key_context(super::SETTINGS_FIELD_CONTEXT)
+            .on_action(cx.listener(|this, _: &crate::chat::Submit, _, cx| {
+                this.commit_mirror_field(cx);
+            }))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.commit_mirror_field(cx);
+            }))
+            .child(input.clone());
+        let control = h_flex()
+            .gap(px(6.))
+            .child(field)
+            .when(has_mirror, |row| {
+                row.child(
+                    Button::new("clear-update-mirror", t!("update-mirror-clear"))
+                        .size(ButtonSize::Compact)
+                        .style(ButtonStyle::Subtle)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            input.update(cx, |field, cx| field.set_text("", cx));
+                            crate::settings::set(cx, "app_update_mirror", serde_json::json!(null));
+                        })),
+                )
+            })
+            .into_any_element();
+        super::wallpaper_page::borderless_row(
+            t!("update-mirror-title"),
+            t!("update-mirror-about"),
+            control,
+        )
+        .into_any_element()
     }
 
     pub(super) fn render_pi_version(

@@ -1448,3 +1448,7 @@ update-portable-hint = 便携版在线更新只替换程序与许可，保留 da
 update-checksum-missing = SHA256SUMS.txt 中缺少 { $asset } 的校验值
 update-checksum-mismatch = { $asset } 的 SHA-256 校验未通过
 update-source-repo = 更新源：GitHub · { $repo }
+update-mirror-title = 外壳更新镜像
+update-mirror-about = 可选 HTTPS 下载镜像前缀（如 https://ghfast.top）。仍从直连校验 SHA-256。
+update-mirror-clear = 清除
+update-mirror-https-only = 镜像地址必须以 https:// 开头

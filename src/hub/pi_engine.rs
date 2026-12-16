@@ -1,5 +1,5 @@
 //! [INPUT]: 设置字段、Pi 配置、Pi 内核更新状态与 iqpi 外壳更新状态。
-//! [OUTPUT]: 直接提供 Pi 内核更新、iqpi 外壳更新与助理口吻，按需展开七组 Pi 选项。
+//! [OUTPUT]: 直接提供 Pi 内核更新、iqpi 外壳更新、HTTPS 镜像设置与助理口吻，按需展开七组 Pi 选项。
 //! [POS]: 复用设置页提交逻辑，按当前分组构造控件。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -28,6 +28,7 @@ impl HubView {
         let mut elements = vec![
             self.render_pi_update_row(cx),
             self.render_app_update_row(cx),
+            self.render_app_update_mirror_row(page, cx),
             self.render_voice_setting(cx),
         ];
 
