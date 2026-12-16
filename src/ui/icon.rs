@@ -356,19 +356,20 @@ mod tests {
                 assert_eq!(bytes[index * 4 + 3], 0, "{side}px 头像四角应透明");
             }
             assert_eq!(bytes[(side / 2) * 4 + 3], 0, "{side}px 顶部中点应透明");
-            // 鼻头居于正中且保持不透明朱红；眼眶大块镂空在大尺寸下应透出背景。
-            let nose = &bytes[((side * 55 / 100) * side + side / 2) * 4..][..4];
-            assert!(
-                nose[3] >= 200 && nose[2] > nose[1].max(nose[0]),
-                "{side}px 鼻头色彩或透明度异常 {nose:?}"
-            );
+            // 下弧中点是不透明暖金；两眼中心和喙部中心镂空，大尺寸下应透出背景。
+            let arc = (side * 70 / 100..=side * 86 / 100).any(|y| {
+                let px = &bytes[(y * side + side / 2) * 4..][..4];
+                px[3] >= 120 && px[2] > 90 && px[2] > px[0]
+            });
+            assert!(arc, "{side}px 中轴下弧缺少不透明暖金");
             if side >= 40 {
-                for eye_x in [side * 28 / 100, side * 72 / 100] {
-                    let eye_alpha = bytes[((side * 34 / 100) * side + eye_x) * 4 + 3];
-                    assert!(eye_alpha < 32, "{side}px 眼眶镂空未透明 {eye_alpha}");
+                for hollow_x in [side * 295 / 1000, side / 2, side * 705 / 1000] {
+                    let y = if hollow_x == side / 2 { 66 } else { 50 };
+                    let alpha = bytes[((side * y / 100) * side + hollow_x) * 4 + 3];
+                    assert!(alpha < 32, "{side}px 镂空未透明 {alpha}");
                 }
             }
-            let mut red = [false; 2];
+            let mut gold = [false; 2];
             let (mut left, mut right, mut top, mut bottom) = (side, 0, side, 0);
             for (i, bgra) in bytes.chunks_exact(4).enumerate() {
                 let (x, y) = (i % side, i / side);
@@ -377,25 +378,21 @@ mod tests {
                     right = right.max(x);
                     top = top.min(y);
                     bottom = bottom.max(y);
-                    if y > side / 2 && bgra[2] > 110 && bgra[2] / 2 > bgra[1].max(bgra[0]) {
-                        red[2 * x / side] = true;
+                    if bgra[2] > 130 && bgra[1] > 90 && bgra[2] > bgra[0].saturating_add(40) {
+                        gold[2 * x / side] = true;
                     }
                 }
             }
-            assert_eq!(red, [true, true], "{side}px 两侧红饰应完整");
+            assert_eq!(gold, [true, true], "{side}px 两侧金箔应完整");
             assert!(right - left > side * 4 / 5);
             let width = right - left + 1;
             let height = bottom - top + 1;
             let ratio = height as f32 / width as f32;
-            let min_ratio = if side >= 32 { 0.88 } else { 0.84 };
-            let max_ratio = if side >= 32 { 0.98 } else { 1.02 };
+            let min_ratio = if side >= 32 { 0.68 } else { 0.64 };
+            let max_ratio = if side >= 32 { 0.79 } else { 0.83 };
             assert!(
                 (min_ratio..=max_ratio).contains(&ratio),
                 "{side}px 比例异常 {ratio} ({height} / {width})"
-            );
-            assert!(
-                (height as f32 - 0.86 * side as f32).abs() <= 2.5,
-                "{side}px 高度异常 {height}"
             );
             assert!(
                 left.abs_diff(side - 1 - right) <= 1,

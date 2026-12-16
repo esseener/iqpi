@@ -1,4 +1,4 @@
-//! [INPUT]: 小丑徽章原图、构建期箔面纹理、brand-frame 轮廓定位。
+//! [INPUT]: 金箔猫头鹰徽章原图、构建期箔面纹理、brand-frame 轮廓定位。
 //! [OUTPUT]: 按 1:1 比例生成桌面图标、站点标记及分享图。校验箔面。
 //! [POS]: 只在维护图标时运行。正常启动直接读取编译好的资源。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -37,7 +37,7 @@ fn encode(source: &brand_frame::LinearLogo, side: u32) -> image::ImageResult<Vec
             .get_pixel(x, y)
             .0
             .map(|v| f32::from(v).sqrt().round() as u8);
-        // 在目标像素网格中计算圆角覆盖率。黑色纸面、金箔笔触和两个红点保留原色。
+        // 在目标像素网格中计算圆角覆盖率。深曜石底座和金箔笔触保留原色。
         let half = side as f32 * 0.5;
         let radius = side as f32 * 0.235;
         let delta = |i: u32| ((i as f32 + 0.5 - half).abs() - (half - radius)).max(0.);
@@ -64,9 +64,9 @@ fn web_foil() -> image::ImageResult<Vec<u8>> {
 }
 
 fn share_card(source: &brand_frame::LinearLogo) -> image::ImageResult<Vec<u8>> {
-    // 站点分享图为 2:1。完整徽章居中缩放至 600px，外围柔和过渡至深灰板岩底色。
+    // 站点分享图为 2:1。完整徽章居中缩放至 600px，外围柔和过渡至深曜石底色。
     let logo = imageops::resize(source, 600, 600, imageops::FilterType::Lanczos3);
-    let backdrop = [30u16 * 30, 31 * 31, 30 * 30];
+    let backdrop = [16u16 * 16, 15 * 15, 14 * 14];
     let card = image::RgbImage::from_fn(1280, 640, |x, y| {
         let u = x.saturating_sub(340).min(599);
         let v = y.saturating_sub(20).min(599);
@@ -147,7 +147,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if source.width().min(source.height()) < 1024 {
         return Err("原图短边至少需要 1024 像素".into());
     }
-    let source = brand_frame::centered(source);
+    let source = brand_frame::centered_on_obsidian(source);
     let mut images = Sizes::new();
     for &side in WINDOWS.iter().chain(&[180, 512, 1024]) {
         images.insert(side, encode(&source, side)?);
@@ -188,6 +188,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
 
+    /// 金箔或暗金描边为前景。曜石底座最亮约 (34, 31, 27)，不会被误判。
+    fn is_foreground([r, g, b]: [u8; 3]) -> bool {
+        let mx = r.max(g).max(b);
+        mx > 56 || (mx > 40 && r > b.saturating_add(14))
+    }
+
     #[test]
     fn check_only_tolerates_windows_line_endings_in_svg() {
         assert!(matches_resource("icon.svg", b"<svg/>\r\n", b"<svg/>\n"));
@@ -196,14 +202,14 @@ mod tests {
     }
 
     #[test]
-    fn square_icon_centers_the_silhouette_not_the_original_black_margins() {
+    fn square_icon_centers_the_owl_with_balanced_margins() {
         let icon = image::load_from_memory(include_bytes!("../resources/linux/pi-gpui.png"))
             .unwrap()
             .into_rgba8();
         let (w, h) = icon.dimensions();
         let (mut left, mut right, mut top, mut bottom) = (w, 0, h, 0);
         for (x, y, pixel) in icon.enumerate_pixels() {
-            if pixel[3] >= 128 && brand_frame::is_foreground([pixel[0], pixel[1], pixel[2]]) {
+            if pixel[3] >= 128 && is_foreground([pixel[0], pixel[1], pixel[2]]) {
                 left = left.min(x);
                 top = top.min(y);
                 right = right.max(x);
@@ -213,10 +219,10 @@ mod tests {
         assert!(right > left && bottom > top);
         assert!(left.abs_diff(w - right - 1) <= 2);
         assert!(top.abs_diff(h - bottom - 1) <= 2);
-        // 保持小丑徽章原本 1:1 比例（约 0.93），四周仅留均衡抗锯齿边距。
+        // 猫头鹰保持原图宽高比（约 0.73），圆角内留出均衡边距。
         let ratio = (bottom - top + 1) as f32 / (right - left + 1) as f32;
-        assert!((0.91..=0.95).contains(&ratio), "图案高宽比 {ratio}");
-        assert!(left < w / 16 && top > h / 20);
+        assert!((0.70..=0.77).contains(&ratio), "图案高宽比 {ratio}");
+        assert!(left >= w / 20 && left <= w / 8 && top >= h / 7);
     }
 
     fn check_png(bytes: &[u8], side: u32) {
@@ -237,26 +243,29 @@ mod tests {
         for half in 0..2 {
             assert!(
                 rgba.enumerate_pixels().any(|(x, y, p)| {
-                    x * 2 / side == half && y > side / 2 && p[0] > 85 && p[0] / 2 > p[1].max(p[2])
+                    x * 2 / side == half
+                        && y > side / 3
+                        && p[0] > 140
+                        && p[1] > 100
+                        && p[0] > p[2].saturating_add(40)
                 }),
-                "{side}px 第 {half} 侧缺少红点"
+                "{side}px 第 {half} 侧缺少金箔"
             );
         }
     }
 
     #[test]
-    fn jester_emblem_keeps_both_round_orbs() {
+    fn owl_emblem_keeps_both_i_dots_and_dark_eye_centers() {
         let icon = image::load_from_memory(include_bytes!("../resources/linux/pi-gpui.png"))
             .unwrap()
             .into_rgb8();
         let (w, h) = icon.dimensions();
-        for (x_min, x_max) in [(0, w / 6), (w * 5 / 6, w)] {
+        for (x_min, x_max) in [(w * 7 / 100, w * 14 / 100), (w * 86 / 100, w * 93 / 100)] {
             let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
             for (x, y, p) in icon.enumerate_pixels() {
                 if (x_min..x_max).contains(&x)
-                    && (h * 48 / 100..h * 58 / 100).contains(&y)
-                    && p[0] > 98
-                    && p[0] / 2 > p[1].max(p[2])
+                    && (h * 30 / 100..h * 37 / 100).contains(&y)
+                    && is_foreground(p.0)
                 {
                     left = left.min(x);
                     top = top.min(y);
@@ -264,16 +273,21 @@ mod tests {
                     bottom = bottom.max(y);
                 }
             }
-            assert!(right > left && bottom > top);
+            assert!(right > left && bottom > top, "缺少 i 点");
             assert!(
-                (right - left).abs_diff(bottom - top) <= 3,
-                "orb aspect mismatch: {}x{}",
+                (right - left).abs_diff(bottom - top) <= 4,
+                "i dot aspect mismatch: {}x{}",
                 right - left + 1,
                 bottom - top + 1
             );
         }
+        // 两只眼眶中心是透明镂空，落在曜石底座上不应被当作前景。
+        for eye_x in [w * 295 / 1000, w * 697 / 1000] {
+            assert!(!is_foreground(icon.get_pixel(eye_x, h / 2).0));
+        }
+        // q 与 p 的下弧在中轴下方合成同一条金箔弧线。
+        assert!((h * 76 / 100..h * 81 / 100).any(|y| is_foreground(icon.get_pixel(w / 2, y).0)));
     }
-
     #[test]
     fn windows_resource_has_all_dpi_sizes_from_the_chosen_logo() {
         let bytes = include_bytes!("../resources/windows/pi-gpui.ico");
@@ -294,7 +308,7 @@ mod tests {
     }
 
     #[test]
-    fn web_assets_match_the_native_texture_and_the_wide_card_keeps_both_dots() {
+    fn web_assets_match_the_native_texture_and_the_wide_card_keeps_both_sides() {
         let texture = image::load_from_memory(include_bytes!("../site/img/gold-leaf.png"))
             .unwrap()
             .into_rgb8();
@@ -307,11 +321,15 @@ mod tests {
             .unwrap()
             .into_rgb8();
         assert_eq!(card.dimensions(), (1280, 640));
-        assert!(!brand_frame::is_foreground(card.get_pixel(640, 4).0));
-        assert!(!brand_frame::is_foreground(card.get_pixel(640, 635).0));
+        assert!(!is_foreground(card.get_pixel(640, 4).0));
+        assert!(!is_foreground(card.get_pixel(640, 635).0));
         for half in 0..2 {
             assert!(card.enumerate_pixels().any(|(x, y, p)| {
-                x / 640 == half && y > 320 && p[0] > 130 && p[0] / 2 > p[1].max(p[2])
+                x / 640 == half
+                    && y > 320
+                    && p[0] > 140
+                    && p[1] > 100
+                    && p[0] > p[2].saturating_add(40)
             }));
         }
     }

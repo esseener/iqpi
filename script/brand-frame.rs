@@ -1,164 +1,85 @@
-//! [INPUT]: 1024 像素以上的方形小丑徽章原图（深灰板岩底面）。
-//! [OUTPUT]: 保持 1:1 比例居中的线性光徽章，以及连通域去背透明通道。
-//! [POS]: 构建头像和导出各平台图标共用同一份前景定位与去背规则。
+//! [INPUT]: 1024 像素方形透明底金箔猫头鹰原图（RGBA）。
+//! [OUTPUT]: 居中的线性光透明徽章（应用头像）与深曜石底座徽章（平台图标）。
+//! [POS]: 构建头像和导出各平台图标共用同一份前景定位。原图自带透明通道，无需去背。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
-use std::collections::VecDeque;
-
-use image::{DynamicImage, ImageBuffer, Rgb};
+use image::{DynamicImage, ImageBuffer, Rgb, Rgba, RgbaImage};
 
 pub type LinearLogo = ImageBuffer<Rgb<u16>, Vec<u16>>;
+pub type LinearRgbaLogo = ImageBuffer<Rgba<u16>, Vec<u16>>;
 
-#[derive(Clone, Copy)]
-struct InkBounds {
-    left: u32,
-    top: u32,
-    right: u32,
-    bottom: u32,
-}
+/// 透明度达到该值才算徽章前景。更低的像素是导出残留。
+const INK_ALPHA: u8 = 16;
+/// 曜石底座中心和边缘的 sRGB 颜色。
+const OBSIDIAN_CENTER: [f32; 3] = [34., 31., 27.];
+const OBSIDIAN_EDGE: [f32; 3] = [16., 15., 14.];
 
-impl InkBounds {
-    fn include(&mut self, x: u32, y: u32) {
-        self.left = self.left.min(x);
-        self.right = self.right.max(x);
-        self.top = self.top.min(y);
-        self.bottom = self.bottom.max(y);
-    }
-}
-
-pub fn is_foreground([r, g, b]: [u8; 3]) -> bool {
-    let mx = r.max(g).max(b);
-    let mn = r.min(g).min(b);
-    mx > 120 || mx - mn > 26
-}
-
-pub fn centered(source: DynamicImage) -> LinearLogo {
-    let source = source.into_rgb8();
-    let mut ink = InkBounds {
-        left: source.width(),
-        top: source.height(),
-        right: 0,
-        bottom: 0,
-    };
+/// 返回前景包围盒 `(left, top, right, bottom)`。
+fn ink_bounds(source: &RgbaImage) -> (u32, u32, u32, u32) {
+    let (mut left, mut top) = (source.width(), source.height());
+    let (mut right, mut bottom) = (0, 0);
     for (x, y, pixel) in source.enumerate_pixels() {
-        if is_foreground(pixel.0) {
-            ink.include(x, y);
+        if pixel[3] >= INK_ALPHA {
+            left = left.min(x);
+            right = right.max(x);
+            top = top.min(y);
+            bottom = bottom.max(y);
         }
     }
-    let InkBounds {
-        left,
-        top,
-        right,
-        bottom,
-    } = ink;
     assert!(right > left && bottom > top, "找不到徽章轮廓");
+    (left, top, right, bottom)
+}
+
+/// 以前景中心取一个 `side` 边长的方形窗口。窗口外的像素为全透明。
+fn framed(source: &RgbaImage, divisor: u32) -> (u32, impl Fn(u32, u32) -> [u8; 4] + '_) {
+    let (left, top, right, bottom) = ink_bounds(source);
     let extent = (right - left + 1).max(bottom - top + 1);
-    let side = extent + 2 * (extent / 24);
-    let start = |lo: u32, hi: u32, span: u32| (i64::from(lo + hi + 1) - i64::from(span)) / 2;
-    let (x0, y0) = (start(left, right, side), start(top, bottom, side));
-    let at = |v: i64, bound: u32| v.clamp(0, i64::from(bound) - 1) as u32;
-    // 深色背景和过渡阴影也以 16 位线性光保存，避免缩放产生暗部色带。
-    LinearLogo::from_fn(side, side, |x, y| {
-        let x = at(x0 + i64::from(x), source.width());
-        let y = at(y0 + i64::from(y), source.height());
-        let pixel = source.get_pixel(x, y);
-        Rgb(pixel.0.map(|v| u16::from(v).pow(2)))
+    let side = extent + 2 * (extent / divisor);
+    let start = |lo: u32, hi: u32| (i64::from(lo + hi + 1) - i64::from(side)) / 2;
+    let (x0, y0) = (start(left, right), start(top, bottom));
+    let sample = move |x: u32, y: u32| {
+        let (sx, sy) = (x0 + i64::from(x), y0 + i64::from(y));
+        if sx < 0 || sy < 0 || sx >= i64::from(source.width()) || sy >= i64::from(source.height()) {
+            return [0; 4];
+        }
+        source.get_pixel(sx as u32, sy as u32).0
+    };
+    (side, sample)
+}
+
+/// 应用内头像：纯透明底，不画底座。颜色以 16 位线性光保存。
+#[allow(dead_code)]
+pub fn centered_transparent(source: DynamicImage) -> LinearRgbaLogo {
+    let source = source.into_rgba8();
+    let (side, sample) = framed(&source, 24);
+    LinearRgbaLogo::from_fn(side, side, |x, y| {
+        let [r, g, b, a] = sample(x, y);
+        let sq = |v: u8| u16::from(v).pow(2);
+        Rgba([sq(r), sq(g), sq(b), u16::from(a)])
     })
 }
 
+/// 平台图标：猫头鹰落在深曜石径向底座上。在线性光中混合，细金丝不会发灰。
 #[allow(dead_code)]
-pub fn cutout_alpha(logo: &LinearLogo) -> Vec<u8> {
-    let (w, h) = (logo.width() as usize, logo.height() as usize);
-    let total = w * h;
-    let mut srgb = Vec::with_capacity(total);
-    let mut slate = Vec::with_capacity(total);
-    for pixel in logo.pixels() {
-        let rgb = pixel
-            .0
-            .map(|v| f32::from(v).sqrt().round().clamp(0., 255.) as u8);
-        let [r, g, b] = rgb;
-        let mx = r.max(g).max(b);
-        let mn = r.min(g).min(b);
-        let is_navy = b > r.saturating_add(20);
-        slate.push(!is_navy && mx <= 116 && mx - mn <= 24);
-        srgb.push(rgb);
-    }
-
-    let mut visited = vec![false; total];
-    let mut bg = vec![false; total];
-    let mut queue = VecDeque::new();
-    let mut component = Vec::new();
-    for start in 0..total {
-        if !slate[start] || visited[start] {
-            continue;
+pub fn centered_on_obsidian(source: DynamicImage) -> LinearLogo {
+    let source = source.into_rgba8();
+    let (side, sample) = framed(&source, 12);
+    let linear = |v: f32| v * v;
+    LinearLogo::from_fn(side, side, |x, y| {
+        let (u, v) = (
+            (x as f32 + 0.5) / side as f32 - 0.5,
+            (y as f32 + 0.5) / side as f32 - 0.48,
+        );
+        let t = (u.hypot(v) / 0.7).clamp(0., 1.);
+        let t = t * t * (3. - 2. * t);
+        let [r, g, b, a] = sample(x, y);
+        let alpha = f32::from(a) / 255.;
+        let mut out = [0u16; 3];
+        for (i, fg) in [r, g, b].into_iter().enumerate() {
+            let bg = linear(OBSIDIAN_CENTER[i] * (1. - t) + OBSIDIAN_EDGE[i] * t);
+            let fg = linear(f32::from(fg));
+            out[i] = (fg * alpha + bg * (1. - alpha)).round() as u16;
         }
-        visited[start] = true;
-        queue.clear();
-        component.clear();
-        queue.push_back(start);
-        let mut touches_border = false;
-        while let Some(cur) = queue.pop_front() {
-            component.push(cur);
-            let (x, y) = (cur % w, cur / w);
-            if x == 0 || y == 0 || x + 1 == w || y + 1 == h {
-                touches_border = true;
-            }
-            for nb in [
-                (x > 0).then(|| cur - 1),
-                (x + 1 < w).then(|| cur + 1),
-                (y > 0).then(|| cur - w),
-                (y + 1 < h).then(|| cur + w),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if slate[nb] && !visited[nb] {
-                    visited[nb] = true;
-                    queue.push_back(nb);
-                }
-            }
-        }
-        // 外围和帽檐/眼眶等大块镂空区域透明，内部深蓝菱形和暗缝保持不透明。
-        if touches_border || component.len() >= 1000 {
-            for &idx in &component {
-                bg[idx] = true;
-            }
-        }
-    }
-
-    let mut alpha = vec![255u8; total];
-    for i in 0..total {
-        if bg[i] {
-            alpha[i] = 0;
-            continue;
-        }
-        let (x, y) = (i % w, i / w);
-        let mut touches_bg = false;
-        for dy in -1isize..=1 {
-            let ny = y as isize + dy;
-            if ny < 0 || ny >= h as isize {
-                continue;
-            }
-            for dx in -1isize..=1 {
-                if dx == 0 && dy == 0 {
-                    continue;
-                }
-                let nx = x as isize + dx;
-                if nx >= 0 && nx < w as isize && bg[ny as usize * w + nx as usize] {
-                    touches_bg = true;
-                    break;
-                }
-            }
-            if touches_bg {
-                break;
-            }
-        }
-        if touches_bg {
-            let [r, g, b] = srgb[i];
-            let mx = r.max(g).max(b);
-            let mn = r.min(g).min(b);
-            alpha[i] = ((i32::from(mx) - 48).max(i32::from(mx - mn) * 4 - 60)).clamp(0, 255) as u8;
-        }
-    }
-    alpha
+        Rgb(out)
+    })
 }

@@ -1,4 +1,4 @@
-//! [INPUT]: 小丑徽章与金箔原图、brand-frame 的居中去背定位及 Windows 图标。
+//! [INPUT]: 金箔猫头鹰徽章与金箔原图、brand-frame 的居中定位及 Windows 图标。
 //! [OUTPUT]: 编译透明头像和金箔纹理。Windows 程序嵌入多尺寸圆角图标。
 //! [POS]: 在构建期缩小原图。头像按线性光预乘透明度，金箔保留原图色阶。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -13,13 +13,13 @@ fn main() {
     println!("cargo:rerun-if-changed=script/brand-frame.rs");
     println!("cargo:rerun-if-changed=assets/gold-leaf.png");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let logo = brand_frame::centered(image::open("assets/iqpi.png").expect("读取助理标志"));
-    // 通过连通域识别外围与大块镂空深灰底面，缩放前生成线性光预乘透明度。
-    let alpha = brand_frame::cutout_alpha(&logo);
-    let width = logo.width() as usize;
+    let logo =
+        brand_frame::centered_transparent(image::open("assets/iqpi.png").expect("读取助理标志"));
+    // 原图自带透明通道。缩放前把线性光颜色预乘透明度。
     let ink = image::RgbaImage::from_fn(logo.width(), logo.height(), |x, y| {
-        let [r, g, b] = logo.get_pixel(x, y).0.map(|v| ((v + 127) / 255) as u8);
-        let a = alpha[y as usize * width + x as usize];
+        let [r, g, b, a] = logo.get_pixel(x, y).0;
+        let [r, g, b] = [r, g, b].map(|v| ((v + 127) / 255) as u8);
+        let a = a as u8;
         let premul = |v: u8| ((u16::from(v) * u16::from(a) + 127) / 255) as u8;
         image::Rgba([premul(b), premul(g), premul(r), a])
     });

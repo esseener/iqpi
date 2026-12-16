@@ -2,7 +2,7 @@
 > L2 | Parent: ../AGENTS.md
 
 - `bench/` 执行应用性能基准。
-- `brand-frame.rs` 小丑徽章 1:1 居中定位与连通域去背通道，供头像与图标共用。
+- `brand-frame.rs` 金箔猫头鹰徽章 1:1 居中定位与深曜石底座合成，供头像与图标共用。
 - `brand-icons.rs` 生成并校验应用图标、站点箔面和分享图。
 - `bundle-linux.sh` 从 iqpi 构建 Linux 包。保留桌面入口与图标名。
 - `bundle-pi-offline.ps1` 校验原始下载，按固定顺序写出离线安装包。
