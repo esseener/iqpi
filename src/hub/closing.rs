@@ -1,5 +1,5 @@
 //! [INPUT]: 打开的 Pi 会话、未发送内容、窗口退出事件、更新重启请求与主题确认框。
-//! [OUTPUT]: 关闭会话、移除项目、退出窗口和重启更新前统一提示。确认后复核受影响的会话。
+//! [OUTPUT]: 关闭会话、移除项目、退出窗口和重启更新前统一提示；Windows 开启托盘关闭隐藏且托盘存活时先隐藏窗口。
 //! [POS]: 只决定是否可以关闭或重启。HubView 与 AutoUpdater 负责执行释放和切换。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -101,6 +101,14 @@ impl HubView {
     pub(super) fn protect_window(window: &Window, cx: &Context<Self>) {
         let hub = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
+            #[cfg(target_os = "windows")]
+            if Settings::get(cx).tray_icon
+                && Settings::get(cx).close_to_tray
+                && crate::platform::tray::is_running()
+            {
+                crate::platform::hide_window(window);
+                return false;
+            }
             hub.update(cx, |hub, cx| hub.can_close_now(&Target::Quit, window, cx))
                 .unwrap_or(true)
         });

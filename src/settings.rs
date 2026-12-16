@@ -56,6 +56,9 @@ const DEFAULT_FILE: &str = r#"// iqpi settings.
   // 只对本应用中新建或重载的会话追加个人助理口吻。已有自定义提示参数优先。
   "assistant_voice": true,
   "pi_update_reminders": true,
+  // Windows 任务栏右下角托盘图标；开启 close_to_tray 后点关闭会最小化到托盘。
+  "tray_icon": true,
+  "close_to_tray": false,
   // 可选：iqpi 外壳下载加速镜像前缀（仅 HTTPS，如 "https://ghfast.top"）；留空时优先直连并在失败时自动回退。
   // "app_update_mirror": "https://ghfast.top",
 
@@ -100,6 +103,10 @@ pub struct Settings {
     pub language: String,
     pub assistant_voice: bool,
     pub pi_update_reminders: bool,
+    /// Windows 任务栏系统托盘小图标开关（默认开启）。
+    pub tray_icon: bool,
+    /// 点击窗口关闭按钮时最小化到系统托盘而非直接退出（默认关闭）。
+    pub close_to_tray: bool,
     /// 可选的 iqpi 外壳更新镜像前缀（仅接受 HTTPS URL）。
     pub app_update_mirror: Option<String>,
     pub ui_font_family: SharedString,
@@ -124,6 +131,8 @@ impl Default for Settings {
             language: crate::i18n::SYSTEM.to_string(),
             assistant_voice: true,
             pi_update_reminders: true,
+            tray_icon: true,
+            close_to_tray: false,
             app_update_mirror: None,
             ui_font_family: ".SystemUIFont".into(),
             agent_font_size: 14.,
@@ -177,6 +186,10 @@ impl Settings {
             pi_update_reminders: value["pi_update_reminders"]
                 .as_bool()
                 .unwrap_or(defaults.pi_update_reminders),
+            tray_icon: value["tray_icon"].as_bool().unwrap_or(defaults.tray_icon),
+            close_to_tray: value["close_to_tray"]
+                .as_bool()
+                .unwrap_or(defaults.close_to_tray),
             app_update_mirror: value["app_update_mirror"]
                 .as_str()
                 .map(str::trim)

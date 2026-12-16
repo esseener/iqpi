@@ -1,5 +1,5 @@
 //! [INPUT]: HubView、主题、项目的 Pi 配置、壁纸滑轨状态和各分类渲染器。
-//! [OUTPUT]: 提供分类切换及壳内的助理口吻、外观和语言控件。
+//! [OUTPUT]: 提供分类切换及壳内的助理口吻、外观、Windows 托盘开关和语言控件。
 //! [POS]: 每次只构建当前分类，保持会话原位。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -526,6 +526,36 @@ impl HubView {
             t!("settings-code-size-about").into(),
             stepper("buffer_font_size", current.buffer_font_size, cx),
         ));
+        #[cfg(target_os = "windows")]
+        {
+            out.push(group(t!("settings-tray-group").into()).into_any_element());
+            out.push(row(
+                t!("settings-tray-icon").into(),
+                t!("settings-tray-icon-about").into(),
+                segmented(
+                    "tray_icon",
+                    vec![
+                        (json!(true), t!("wallpaper-on"), current.tray_icon),
+                        (json!(false), t!("wallpaper-off"), !current.tray_icon),
+                    ],
+                    cx,
+                ),
+            ));
+            if current.tray_icon {
+                out.push(row(
+                    t!("settings-close-to-tray").into(),
+                    t!("settings-close-to-tray-about").into(),
+                    segmented(
+                        "close_to_tray",
+                        vec![
+                            (json!(true), t!("wallpaper-on"), current.close_to_tray),
+                            (json!(false), t!("wallpaper-off"), !current.close_to_tray),
+                        ],
+                        cx,
+                    ),
+                ));
+            }
+        }
         out
     }
 }

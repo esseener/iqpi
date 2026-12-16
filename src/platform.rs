@@ -12,6 +12,8 @@
 use gpui::Window;
 
 pub(crate) mod clipboard;
+#[cfg(target_os = "windows")]
+pub(crate) mod tray;
 
 /// Starts dragging the window from our custom title bar.
 ///
@@ -92,6 +94,75 @@ pub fn start_window_drag(window: &Window) {
             lparam,
         );
     }
+}
+
+/// 将已隐藏或最小化的主窗口恢复并置顶显示（供托盘与单实例激活共用）。
+pub fn show_window(window: &Window) {
+    #[cfg(target_os = "windows")]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+        };
+
+        let Ok(handle) = HasWindowHandle::window_handle(window) else {
+            return;
+        };
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+            return;
+        };
+        let hwnd = HWND(win32.hwnd.get() as *mut std::ffi::c_void);
+        // SAFETY: `hwnd` is this window's live Win32 handle on the UI thread.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+    }
+}
+
+/// 将主窗口隐藏到任务栏系统托盘（不退出进程）。
+#[cfg(target_os = "windows")]
+pub fn hide_window(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(win32.hwnd.get() as *mut std::ffi::c_void);
+    // SAFETY: `hwnd` is this window's live Win32 handle on the UI thread.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn is_window_visible(window: &Window) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return true;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return true;
+    };
+    let hwnd = HWND(win32.hwnd.get() as *mut std::ffi::c_void);
+    // SAFETY: `hwnd` is this window's live Win32 handle on the UI thread.
+    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
 }
 
 /// Tells macOS whether the app looks dark or light, so system-drawn parts

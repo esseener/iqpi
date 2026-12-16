@@ -66,6 +66,21 @@ actions!(
     [Quit, CheckForUpdates, About, Hide, HideOthers, ShowAll]
 );
 
+#[cfg(target_os = "windows")]
+struct GlobalTray(Option<platform::tray::TrayIcon>);
+
+#[cfg(target_os = "windows")]
+impl gpui::Global for GlobalTray {}
+
+#[cfg(target_os = "windows")]
+fn tray_labels() -> platform::tray::TrayLabels {
+    platform::tray::TrayLabels {
+        show: t!("tray-show"),
+        hide: t!("tray-hide"),
+        quit: t!("tray-quit"),
+    }
+}
+
 fn main() {
     #[cfg(target_os = "macos")]
     migrate_data_directory();
@@ -167,10 +182,30 @@ fn main() {
         updater::AutoUpdater::init(cx);
         cx.set_menus(app_menus());
         // The menus are in the language of the interface.
-        cx.observe_global::<i18n::UserLanguages>(|cx| cx.set_menus(app_menus()))
-            .detach();
+        cx.observe_global::<i18n::UserLanguages>(|cx| {
+            cx.set_menus(app_menus());
+            #[cfg(target_os = "windows")]
+            if cx.has_global::<GlobalTray>()
+                && let Some(tray) = &cx.global::<GlobalTray>().0
+            {
+                tray.set_labels(tray_labels());
+            }
+        })
+        .detach();
+        #[cfg(target_os = "windows")]
+        cx.on_app_quit(|cx| {
+            if cx.has_global::<GlobalTray>() {
+                cx.global_mut::<GlobalTray>().0 = None;
+            }
+            async {}
+        })
+        .detach();
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
+                #[cfg(target_os = "windows")]
+                if cx.has_global::<GlobalTray>() {
+                    cx.global_mut::<GlobalTray>().0 = None;
+                }
                 cx.quit();
             }
         })
@@ -229,6 +264,80 @@ fn main() {
         #[cfg(all(debug_assertions, target_os = "macos"))]
         automation::start(window.into(), cx);
 
+        #[cfg(target_os = "windows")]
+        {
+            let tray_target = window
+                .update(cx, |_, window, _| {
+                    platform::tray::TrayTarget::from_window(window)
+                })
+                .ok()
+                .flatten();
+            let (tray_tx, mut tray_rx) =
+                futures::channel::mpsc::unbounded::<platform::tray::TrayCommand>();
+            let initial_tray = if settings::Settings::get(cx).tray_icon {
+                tray_target.and_then(|target| {
+                    platform::tray::TrayIcon::spawn(target, tray_labels(), tray_tx.clone())
+                })
+            } else {
+                None
+            };
+            cx.set_global(GlobalTray(initial_tray));
+            cx.observe_global::<settings::Settings>(move |cx| {
+                let want = settings::Settings::get(cx).tray_icon;
+                let has = cx.has_global::<GlobalTray>() && cx.global::<GlobalTray>().0.is_some();
+                if want && !has {
+                    let spawned = tray_target.and_then(|target| {
+                        platform::tray::TrayIcon::spawn(target, tray_labels(), tray_tx.clone())
+                    });
+                    if cx.has_global::<GlobalTray>() {
+                        cx.global_mut::<GlobalTray>().0 = spawned;
+                    }
+                } else if !want && has {
+                    cx.global_mut::<GlobalTray>().0 = None;
+                    cx.defer(move |cx| {
+                        window
+                            .update(cx, |_, window, cx| {
+                                platform::show_window(window);
+                                window.activate_window();
+                                cx.activate(true);
+                            })
+                            .ok();
+                    });
+                }
+            })
+            .detach();
+            cx.spawn(async move |cx| {
+                while let Some(command) = tray_rx.next().await {
+                    let keep = window.update(cx, |view, window, cx| match command {
+                        platform::tray::TrayCommand::Show => {
+                            platform::show_window(window);
+                            window.activate_window();
+                            cx.activate(true);
+                        }
+                        platform::tray::TrayCommand::ToggleVisible => {
+                            if platform::is_window_visible(window) {
+                                platform::hide_window(window);
+                            } else {
+                                platform::show_window(window);
+                                window.activate_window();
+                                cx.activate(true);
+                            }
+                        }
+                        platform::tray::TrayCommand::Quit => {
+                            platform::show_window(window);
+                            window.activate_window();
+                            cx.activate(true);
+                            view.request_quit(window, cx);
+                        }
+                    });
+                    if keep.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
         cx.spawn(async move |cx| {
             while let Some(urls) = url_receiver.next().await {
                 let opened = window.update(cx, |view, window, cx| {
@@ -236,6 +345,7 @@ fn main() {
                     for url in urls.iter().filter(|url| url.as_str() != "activate") {
                         view.open_url(url, cx);
                     }
+                    platform::show_window(window);
                     window.activate_window();
                 });
                 if opened.is_err() {
