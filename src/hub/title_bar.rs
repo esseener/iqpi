@@ -548,9 +548,21 @@ impl HubView {
         )
     }
 
-    /// Zed-style: quiet while downloading, a button once the update is ready.
+    /// Zed-style: quiet while downloading, a button once an update is available or ready.
     fn render_update_chip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         match AutoUpdater::global(cx).read(cx).status().clone() {
+            UpdateStatus::Available(version) => Some(
+                titlebar_control(
+                    Button::new("title-app-update", format!("iqpi → {version}"))
+                        .size(ButtonSize::Compact)
+                        .style(ButtonStyle::Tinted(TintColor::Accent))
+                        .tooltip(Tooltip::text(t!("update-available", version = version)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_settings_at(super::Section::Engine, window, cx)
+                        })),
+                )
+                .into_any_element(),
+            ),
             UpdateStatus::Downloading(version) => Some(
                 h_flex()
                     .flex_none()
@@ -564,12 +576,16 @@ impl HubView {
                     .into_any_element(),
             ),
             UpdateStatus::Ready(version) => Some(
-                Button::new("restart-to-update", t!("titlebar-restart-to-update"))
-                    .icon(IconName::Refresh)
-                    .style(ButtonStyle::Tinted(TintColor::Accent))
-                    .tooltip(Tooltip::text(t!("titlebar-downloaded", version = version)))
-                    .on_click(cx.listener(|this, _, window, cx| this.restart_to_update(window, cx)))
-                    .into_any_element(),
+                titlebar_control(
+                    Button::new("restart-to-update", t!("titlebar-restart-to-update"))
+                        .icon(IconName::Refresh)
+                        .style(ButtonStyle::Tinted(TintColor::Accent))
+                        .tooltip(Tooltip::text(t!("titlebar-downloaded", version = version)))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.restart_to_update(window, cx)),
+                        ),
+                )
+                .into_any_element(),
             ),
             _ if self.docks.visible_width(DockSide::Left).is_none() => {
                 self.pi_updates(cx).pi.available().map(|version| {

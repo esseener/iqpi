@@ -1510,3 +1510,14 @@ pi-pkg-tag-popular = Popular
 pi-pkg-tag-web = Web Search
 pi-pkg-tag-subagent = Subagents
 pi-pkg-tag-memory = Memory
+
+hub-update-available = Доступна версія iqpi { $version }. Оновіть у Налаштуваннях.
+hub-restart-drafts-question = Перезапустити для оновлення iqpi?
+update-check-app = Перевірити оновлення оболонки
+update-checking = Перевірка оновлень iqpi…
+update-download-now = Оновити iqpi
+update-available = Версія iqpi { $version } доступна на GitHub Releases.
+update-portable-hint = Оновлення портативної версії замінює iqpi.exe та зберігає теку data.
+update-checksum-missing = У SHA256SUMS.txt відсутній запис для { $asset }
+update-checksum-mismatch = Невідповідність контрольної суми SHA-256 для { $asset }
+update-source-repo = Джерело оновлень: GitHub · { $repo }

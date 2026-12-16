@@ -1,6 +1,6 @@
-//! [INPUT]: 当前启动配置、pi_updates、会话、主题弹层和 GPUI 任务。
-//! [OUTPUT]: 侧栏并列标明 Pi 版本和 iqpi 外壳。提供内核和模型目录更新。
-//! [POS]: 所有入口共享同一更新任务，按启动配置隔离结果。
+//! [INPUT]: 当前启动配置、pi_updates、AutoUpdater、会话、主题弹层和 GPUI 任务。
+//! [OUTPUT]: 侧栏并列标明 Pi 版本和 iqpi 外壳。提供 Pi 内核、模型目录与 iqpi 外壳在线更新入口。
+//! [POS]: 所有入口共享同一更新任务，按启动配置隔离内核结果，外壳更新统一经 AutoUpdater 调度。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 use gpui::{
@@ -61,6 +61,7 @@ impl HubView {
     ) {
         self.open_settings_at(Section::Engine, window, cx);
         self.request_pi_check(cx);
+        crate::updater::AutoUpdater::global(cx).update(cx, |updater, cx| updater.check(true, cx));
     }
 
     fn request_pi_check(&mut self, cx: &mut Context<Self>) {
@@ -361,6 +362,126 @@ impl HubView {
             .when_some(current, |row, install| {
                 row.child(self.render_pi_sync(&setup, install, disabled, cx))
             })
+            .into_any_element()
+    }
+
+    pub(super) fn render_app_update_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::updater::{AutoUpdater, REPOSITORY, UpdateStatus};
+
+        let colors = &cx.theme().colors;
+        let updater = AutoUpdater::global(cx);
+        let state = updater.read(cx);
+        let current = state.current_version();
+        let status = state.status().clone();
+        let can_update = state.can_update();
+        let pending = state.pending_version();
+
+        let checking = matches!(status, UpdateStatus::Checking);
+        let downloading = matches!(status, UpdateStatus::Downloading(_));
+        let busy = checking || downloading;
+        let next_version = match &status {
+            UpdateStatus::Available(v) | UpdateStatus::Downloading(v) | UpdateStatus::Ready(v) => {
+                Some(*v)
+            }
+            UpdateStatus::Failed(_) => pending,
+            _ => None,
+        };
+        let can_download = can_update
+            && !busy
+            && matches!(
+                status,
+                UpdateStatus::Available(_) | UpdateStatus::Failed(_) if pending.is_some()
+            );
+        let is_ready = matches!(status, UpdateStatus::Ready(_));
+
+        let (message, color) = match &status {
+            UpdateStatus::Checking => (t!("update-checking"), Color::Muted),
+            UpdateStatus::Available(version) => {
+                (t!("update-available", version = version), Color::Accent)
+            }
+            UpdateStatus::Downloading(version) => {
+                (t!("titlebar-downloading", version = version), Color::Accent)
+            }
+            UpdateStatus::Ready(version) => {
+                (t!("hub-update-ready", version = version), Color::Success)
+            }
+            UpdateStatus::UpToDate => (t!("hub-up-to-date", version = current), Color::Success),
+            UpdateStatus::Failed(reason) => (reason.clone(), Color::Warning),
+            UpdateStatus::Idle if !can_update => (t!("update-not-in-dev-build"), Color::Muted),
+            UpdateStatus::Idle => (t!("update-portable-hint"), Color::Muted),
+        };
+
+        v_flex()
+            .flex_none()
+            .w_full()
+            .gap(px(8.))
+            .when(colors.is_wallpaper_mode(), |row| row.py(px(6.)))
+            .when(!colors.is_wallpaper_mode(), |row| {
+                row.p(px(12.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(colors.border)
+            })
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(8.))
+                    .flex_wrap()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w(px(160.))
+                            .gap(px(8.))
+                            .child(assistant_avatar(16., cx))
+                            .child(
+                                Label::new(format!("iqpi {current}")).weight(FontWeight::SEMIBOLD),
+                            )
+                            .when_some(next_version, |row, latest| {
+                                row.child(Label::new(format!("→ {latest}")).color(Color::Accent))
+                            }),
+                    )
+                    .child(
+                        Button::new("app-check-update", t!("update-check-app"))
+                            .icon(IconName::Refresh)
+                            .size(ButtonSize::Compact)
+                            .loading(checking)
+                            .disabled(busy)
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                AutoUpdater::global(cx)
+                                    .update(cx, |updater, cx| updater.check(true, cx));
+                            })),
+                    )
+                    .when(can_download, |row| {
+                        row.child(
+                            Button::new("app-download-update", t!("update-download-now"))
+                                .size(ButtonSize::Compact)
+                                .style(ButtonStyle::Tinted(TintColor::Accent))
+                                .loading(downloading)
+                                .disabled(busy)
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    AutoUpdater::global(cx)
+                                        .update(cx, |updater, cx| updater.download_update(cx));
+                                })),
+                        )
+                    })
+                    .when(is_ready, |row| {
+                        row.child(
+                            Button::new("app-restart-update", t!("titlebar-restart-to-update"))
+                                .icon(IconName::Refresh)
+                                .size(ButtonSize::Compact)
+                                .style(ButtonStyle::Tinted(TintColor::Accent))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.restart_to_update(window, cx)
+                                })),
+                        )
+                    }),
+            )
+            .child(Label::new(message).size(LabelSize::Small).color(color))
+            .child(
+                Label::new(t!("update-source-repo", repo = REPOSITORY))
+                    .size(LabelSize::XSmall)
+                    .color(Color::Placeholder),
+            )
             .into_any_element()
     }
 

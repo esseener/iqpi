@@ -1508,3 +1508,14 @@ pi-pkg-tag-popular = Popular
 pi-pkg-tag-web = Web Search
 pi-pkg-tag-subagent = Subagents
 pi-pkg-tag-memory = Memory
+
+hub-update-available = iqpi { $version } is available. Update in Settings → Kernel & Shell.
+hub-restart-drafts-question = Restart to update iqpi?
+update-check-app = Check shell updates
+update-checking = Checking for iqpi updates…
+update-download-now = Update iqpi
+update-available = iqpi { $version } is available on GitHub Releases.
+update-portable-hint = Portable updates replace iqpi.exe in place and keep your data folder.
+update-checksum-missing = SHA256SUMS.txt does not list { $asset }
+update-checksum-mismatch = checksum mismatch for { $asset }
+update-source-repo = Update source: GitHub · { $repo }

@@ -184,6 +184,10 @@ impl HubView {
         if self.pi_updating.is_some() || self.package_job.is_some() || !self.reloading.is_empty() {
             return;
         }
+        if Settings::get(cx).pi_update_reminders {
+            crate::updater::AutoUpdater::global(cx)
+                .update(cx, |updater, cx| updater.check_if_due(cx));
+        }
         for key in self.setups.keys().cloned().collect::<Vec<_>>() {
             let Some(setup) = self.setups.get_mut(&key) else {
                 continue;

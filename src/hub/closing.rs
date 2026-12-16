@@ -1,6 +1,6 @@
-//! [INPUT]: 打开的 Pi 会话、未发送内容、窗口退出事件与主题确认框。
-//! [OUTPUT]: 关闭会话、移除项目和退出窗口前统一提示。确认后复核受影响的会话。
-//! [POS]: 只决定是否可以关闭。HubView 负责释放会话和保存项目列表。
+//! [INPUT]: 打开的 Pi 会话、未发送内容、窗口退出事件、更新重启请求与主题确认框。
+//! [OUTPUT]: 关闭会话、移除项目、退出窗口和重启更新前统一提示。确认后复核受影响的会话。
+//! [POS]: 只决定是否可以关闭或重启。HubView 与 AutoUpdater 负责执行释放和切换。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 use super::*;
@@ -11,6 +11,7 @@ enum Target {
     All,
     Project(PathBuf),
     Quit,
+    RestartToUpdate,
 }
 
 #[derive(Default)]
@@ -70,6 +71,14 @@ impl Pending {
             ),
             Target::Project(_) => (t!("hub-remove-drafts-question"), t!("hub-remove-project")),
             Target::Quit => (t!("hub-quit-question"), t!("hub-quit")),
+            Target::RestartToUpdate => (
+                if self.running.is_empty() {
+                    t!("hub-restart-drafts-question")
+                } else {
+                    t!("hub-restart-question")
+                },
+                t!("hub-restart"),
+            ),
         };
         let mut detail = Vec::new();
         if !self.drafts.is_empty() {
@@ -78,6 +87,8 @@ impl Pending {
         if !self.running.is_empty() {
             detail.push(if matches!(target, Target::Session(_)) {
                 t!("hub-close-about")
+            } else if matches!(target, Target::RestartToUpdate) {
+                t!("hub-restart-about")
             } else {
                 t!("hub-close-all-about")
             });
@@ -97,6 +108,14 @@ impl HubView {
 
     pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.request_close(Target::Quit, window, cx);
+    }
+
+    pub(super) fn confirm_restart_to_update(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.request_close(Target::RestartToUpdate, window, cx);
     }
 
     pub(super) fn confirm_remove(
@@ -138,7 +157,7 @@ impl HubView {
             return false;
         }
         let pending = Pending::collect(target, self, cx);
-        if pending.terminal && !matches!(target, Target::Quit) {
+        if pending.terminal && !matches!(target, Target::Quit | Target::RestartToUpdate) {
             self.notice = Some((t!("terminal-in-use"), Color::Warning));
             cx.notify();
             return false;
@@ -186,6 +205,10 @@ impl HubView {
             }
             Target::Project(path) => self.remove_workspace(&path, cx),
             Target::Quit => cx.quit(),
+            Target::RestartToUpdate => {
+                crate::updater::AutoUpdater::global(cx)
+                    .update(cx, |updater, cx| updater.restart_to_update(cx));
+            }
         }
     }
 }

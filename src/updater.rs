@@ -1,39 +1,34 @@
-//! [INPUT]: 外壳构建版本与上游发布信息。
-//! [OUTPUT]: 为外壳和插件提供版本查询状态。
-//! [POS]: 定制版停用上游轮询。Pi 内核由 pi_updates 更新。
+//! [INPUT]: 外壳构建版本、已安装 Pi 版本、GitHub Releases（esseener/iqpi）与当前安装目标。
+//! [OUTPUT]: 管理外壳检查、按需下载校验、便携版原子替换与重启，向外提供 UpdateStatus。
+//! [POS]: 唯一负责 iqpi 外壳自身更新的状态机。Pi 内核更新仍由 pi_updates 独立处理。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
-//!
-//! Updates, as in Zed: check GitHub Releases in the background, download and
-//! stage the new app, then offer "Restart to update" in the title bar.
-//!
-//! Each release carries `pi-compat.json` (from `pi-gpui --pi-compat`) with
-//! the pi versions it supports. The updater offers the newest release that
-//! supports the installed pi; pi itself is never updated by the app.
-//!
-//! Network and file work runs in background threads through tools that are
-//! always present (`curl`, plus `ditto` and `plutil` on macOS, `tar` on
-//! Linux), so no HTTP stack is linked. Updates only run from an installed app
-//! (`Pi GPUI.app` on macOS, `pi-gpui.app/` from the tarball on Linux);
-//! development builds never check.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod install;
+mod release;
+
+use std::time::{Duration, Instant};
 
 use futures::channel::oneshot;
 use gpui::{App, AppContext as _, Context, Entity, Global, Task};
-use serde_json::Value;
 
 use crate::pi::Version;
 
-pub const REPOSITORY: &str = "bytesbay/pi-gpui";
-const BUNDLE_ID: &str = "dev.pi-gpui.app";
+use install::InstallTarget;
+use release::Release;
+
+pub use release::REPOSITORY;
+
+const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const RETRY_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum UpdateStatus {
     Idle,
     Checking,
+    /// 检测到兼容的新版本，等待用户显式点击下载更新。
+    Available(Version),
     Downloading(Version),
-    /// Staged next to the running app; a restart swaps them.
+    /// 已校验并暂存到应用同卷，重启后完成原子替换。
     Ready(Version),
     UpToDate,
     Failed(String),
@@ -42,19 +37,22 @@ pub enum UpdateStatus {
 pub struct AutoUpdater {
     status: UpdateStatus,
     current: Version,
-    /// The installed pi's version: releases that do not support it are skipped.
+    /// 已安装 Pi 的版本；不兼容它的外壳发布会被跳过。
     pi: Option<Version>,
-    /// The running `.app`, `None` for development builds.
-    bundle: Option<PathBuf>,
-    /// The result of a check the user asked for, shown once by the hub.
+    /// 可更新的发行版目标（开发构建为 `None`）。
+    target: Option<InstallTarget>,
+    /// 最近一次检查发现、等待用户下载的发行元数据。
+    pending: Option<Release>,
+    /// 最近一次完成检查的时间，用于 6 小时定期提醒节流。
+    last_check: Option<Instant>,
+    /// 用户主动触发检查或下载的结果，由主窗口提示一次。
     manual_result: Option<UpdateStatus>,
     manual: bool,
-    /// Version before this launch, when the app was just updated.
+    /// 若本次启动刚完成版本更新，记录更新前的版本号。
     updated_from: Option<String>,
-    /// Plugins waiting for the result of a check (`app.checkUpdates`).
+    /// 等待 `app.checkUpdates` 结果的插件通道。
     waiters: Vec<oneshot::Sender<UpdateStatus>>,
-    _poll: Task<()>,
-    _check: Task<()>,
+    _task: Task<()>,
 }
 
 struct GlobalUpdater(Entity<AutoUpdater>);
@@ -64,19 +62,22 @@ impl Global for GlobalUpdater {}
 impl AutoUpdater {
     pub fn init(cx: &mut App) {
         let updater = cx.new(|_cx| {
-            let bundle = running_bundle();
-            // 定制版不能被上游 pi-gpui 自动替换。
+            let target = InstallTarget::detect();
+            if let Some(target) = &target {
+                target.cleanup_stale_backup();
+            }
             Self {
                 status: UpdateStatus::Idle,
                 current: pretend_version().unwrap_or_else(Version::app),
                 pi: None,
-                bundle,
+                target,
+                pending: None,
+                last_check: None,
                 manual_result: None,
                 manual: false,
                 updated_from: remember_version(),
                 waiters: Vec::new(),
-                _poll: Task::ready(()),
-                _check: Task::ready(()),
+                _task: Task::ready(()),
             }
         });
         cx.set_global(GlobalUpdater(updater));
@@ -90,11 +91,20 @@ impl AutoUpdater {
         &self.status
     }
 
+    pub fn can_update(&self) -> bool {
+        self.target.is_some()
+    }
+
     pub fn current_version(&self) -> Version {
         self.current
     }
 
-    /// The result of a "Check for Updates" the user asked for, once.
+    /// 供设置页判断是否存在可重试下载的待安装版本。
+    pub fn pending_version(&self) -> Option<Version> {
+        self.pending.as_ref().map(|release| release.version)
+    }
+
+    /// 取出一次用户主动检查或下载的结果。
     pub fn take_manual_result(&mut self) -> Option<UpdateStatus> {
         self.manual_result.take()
     }
@@ -107,8 +117,7 @@ impl AutoUpdater {
         self.pi = Some(version);
     }
 
-    /// A check whose result comes back through the receiver (and shows in
-    /// the window like "Check for Updates…").
+    /// 供插件 `app.checkUpdates` 调用并等待本次检查结束。
     pub fn check_and_wait(&mut self, cx: &mut Context<Self>) -> oneshot::Receiver<UpdateStatus> {
         let (sender, receiver) = oneshot::channel();
         self.waiters.push(sender);
@@ -116,8 +125,6 @@ impl AutoUpdater {
         receiver
     }
 
-    /// The result of a check someone asked for: the hub shows it once and
-    /// waiting plugins get it.
     fn report(&mut self, status: UpdateStatus, cx: &mut Context<Self>) {
         for waiter in self.waiters.drain(..) {
             waiter.send(status.clone()).ok();
@@ -126,18 +133,34 @@ impl AutoUpdater {
         cx.notify();
     }
 
-    pub fn check(&mut self, manual: bool, cx: &mut Context<Self>) {
-        // 定制版没有外壳发布源，不能把未检查报告为已是最新版。
-        if manual {
-            self.report(UpdateStatus::Idle, cx);
+    /// 开启定期提醒时由轮询触发：只检查新版本并提示，绝不静默下载。
+    pub fn check_if_due(&mut self, cx: &mut Context<Self>) {
+        if self.target.is_none() || env_disables_automatic_check() {
+            return;
         }
-        return;
-        #[allow(unreachable_code)]
+        let delay = match &self.status {
+            UpdateStatus::Checking
+            | UpdateStatus::Available(_)
+            | UpdateStatus::Downloading(_)
+            | UpdateStatus::Ready(_) => return,
+            UpdateStatus::Failed(_) => RETRY_INTERVAL,
+            UpdateStatus::Idle | UpdateStatus::UpToDate => CHECK_INTERVAL,
+        };
+        if self
+            .last_check
+            .is_some_and(|checked| checked.elapsed() < delay)
+        {
+            return;
+        }
+        self.check(false, cx);
+    }
+
+    /// 查询 `esseener/iqpi` 的 GitHub Releases。发现新版后停在 `Available`，由用户确认下载。
+    pub fn check(&mut self, manual: bool, cx: &mut Context<Self>) {
         if matches!(
             self.status,
             UpdateStatus::Checking | UpdateStatus::Downloading(_)
         ) {
-            // The running check reports when it ends.
             self.manual |= manual;
             return;
         }
@@ -147,49 +170,71 @@ impl AutoUpdater {
             }
             return;
         }
-        let Some(bundle) = self.bundle.clone() else {
+        if self.target.is_none() {
             if manual {
                 self.report(UpdateStatus::Failed(t!("update-not-in-dev-build")), cx);
             }
             return;
-        };
+        }
         self.manual = manual;
         self.status = UpdateStatus::Checking;
         cx.notify();
 
         let current = self.current;
         let pi = self.pi;
-        let lookup = cx.background_spawn(async move { latest_release(current, pi) });
-        self._check = cx.spawn(async move |this, cx| {
+        let lookup = cx.background_spawn(async move { release::latest_release(current, pi) });
+        self._task = cx.spawn(async move |this, cx| {
             let found = lookup.await;
-            let release = match found {
-                Ok(Some(release)) => release,
-                Ok(None) => {
-                    this.update(cx, |this, cx| this.finish(UpdateStatus::UpToDate, cx))
-                        .ok();
-                    return;
-                }
-                Err(error) => {
-                    this.update(cx, |this, cx| this.finish(UpdateStatus::Failed(error), cx))
-                        .ok();
-                    return;
-                }
-            };
-            let version = release.version;
             this.update(cx, |this, cx| {
-                this.status = UpdateStatus::Downloading(version);
-                cx.notify();
+                this.last_check = Some(Instant::now());
+                match found {
+                    Ok(Some(found_release)) => {
+                        let version = found_release.version;
+                        this.pending = Some(found_release);
+                        this.finish(UpdateStatus::Available(version), cx);
+                    }
+                    Ok(None) => {
+                        this.pending = None;
+                        this.finish(UpdateStatus::UpToDate, cx);
+                    }
+                    Err(error) => {
+                        this.finish(UpdateStatus::Failed(error), cx);
+                    }
+                }
             })
             .ok();
-            let staged = cx
-                .background_spawn(async move { stage(&release, &bundle) })
-                .await;
-            this.update(cx, |this, cx| {
-                let status = match staged {
-                    Ok(()) => UpdateStatus::Ready(version),
-                    Err(error) => UpdateStatus::Failed(error),
-                };
-                this.finish(status, cx)
+        });
+    }
+
+    /// 用户点击「更新外壳」后，下载、核验 SHA-256 与自报版本并暂存到应用同卷。
+    pub fn download_update(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.status,
+            UpdateStatus::Checking | UpdateStatus::Downloading(_) | UpdateStatus::Ready(_)
+        ) {
+            return;
+        }
+        let Some(target) = self.target.clone() else {
+            self.report(UpdateStatus::Failed(t!("update-not-in-dev-build")), cx);
+            return;
+        };
+        let Some(found_release) = self.pending.clone() else {
+            self.check(true, cx);
+            return;
+        };
+        let version = found_release.version;
+        let current = self.current;
+        self.manual = true;
+        self.status = UpdateStatus::Downloading(version);
+        cx.notify();
+
+        let job =
+            cx.background_spawn(async move { install::stage(&found_release, current, &target) });
+        self._task = cx.spawn(async move |this, cx| {
+            let result = job.await;
+            this.update(cx, |this, cx| match result {
+                Ok(()) => this.finish(UpdateStatus::Ready(version), cx),
+                Err(error) => this.finish(UpdateStatus::Failed(error), cx),
             })
             .ok();
         });
@@ -199,185 +244,39 @@ impl AutoUpdater {
         if let UpdateStatus::Failed(error) = &status {
             eprintln!("iqpi: update check failed: {error}");
         }
-        if std::mem::take(&mut self.manual) {
+        let was_manual = std::mem::take(&mut self.manual);
+        if was_manual {
             self.report(status.clone(), cx);
         }
-        // A failed background check is retried later; it is not shown.
         self.status = match status {
-            UpdateStatus::Failed(_) | UpdateStatus::UpToDate => UpdateStatus::Idle,
+            UpdateStatus::Failed(_) if !was_manual => UpdateStatus::Idle,
             status => status,
         };
         cx.notify();
     }
 
-    /// Swaps the staged app in, relaunches it once this process has exited,
-    /// and quits. The running process keeps working from the old files
-    /// until it exits, as macOS allows.
+    /// 退出当前进程，由平台脚本原子替换旧版并启动新版。
     pub fn restart_to_update(&mut self, cx: &mut Context<Self>) {
-        let Some(bundle) = self.bundle.clone() else {
+        let Some(target) = self.target.clone() else {
             return;
         };
-        #[cfg(target_os = "windows")]
-        self.restart_to_update_after_exit(&bundle, cx);
-        #[cfg(not(target_os = "windows"))]
-        match swap_in_staged(&bundle) {
-            Ok(old) => {
-                let cleanup = format!("rm -rf {}; ", shell_quote(&old));
-                self.relaunch_after_exit(cleanup, cx);
-            }
-            Err(error) => {
-                self.status = UpdateStatus::Idle;
-                self.manual_result = Some(UpdateStatus::Failed(error));
-                cx.notify();
-            }
+        if let Err(error) = install::apply_and_relaunch(&target) {
+            self.status = UpdateStatus::Failed(error.clone());
+            self.manual_result = Some(UpdateStatus::Failed(error));
+            cx.notify();
+            return;
         }
+        cx.quit();
     }
 
-    /// Quits and starts the app again, applying a staged update if there is
-    /// one. Development builds start the same binary again.
+    /// 重启应用；若已有暂存更新则顺便完成切换。
     pub fn restart(&mut self, cx: &mut Context<Self>) {
-        if self.bundle.is_some() && matches!(self.status, UpdateStatus::Ready(_)) {
+        if self.target.is_some() && matches!(self.status, UpdateStatus::Ready(_)) {
             self.restart_to_update(cx);
-        } else {
-            self.relaunch_after_exit(String::new(), cx);
-        }
-    }
-
-    /// Windows keeps the running `.exe` locked, so the swap happens in a
-    /// detached PowerShell process that waits for this one to exit.
-    #[cfg(target_os = "windows")]
-    fn restart_to_update_after_exit(&mut self, bundle: &Path, cx: &mut Context<Self>) {
-        let staged = match staged_path(bundle) {
-            Ok(staged) if staged.is_dir() => staged,
-            Ok(_) => {
-                self.status = UpdateStatus::Idle;
-                self.manual_result = Some(UpdateStatus::Failed(t!("update-download-gone")));
-                cx.notify();
-                return;
-            }
-            Err(error) => {
-                self.status = UpdateStatus::Idle;
-                self.manual_result = Some(UpdateStatus::Failed(error));
-                cx.notify();
-                return;
-            }
-        };
-        let old = bundle.with_file_name(format!(
-            ".{}.old",
-            bundle
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("app")
-        ));
-        let launch = bundle.join("bin/pi-gpui.exe");
-        // The old folder moves aside first; Windows may hold it for a moment
-        // after the app exits (a virus scanner, Explorer), so that is tried
-        // for a few seconds. If the new folder then cannot take its place,
-        // the old one goes back, and either way the app starts again.
-        let script = format!(
-            "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; \
-             Remove-Item -LiteralPath {old} -Recurse -Force -ErrorAction SilentlyContinue; \
-             $moved = $false; \
-             foreach ($attempt in 1..20) {{ \
-               try {{ Move-Item -LiteralPath {bundle} -Destination {old} -ErrorAction Stop; \
-                     $moved = $true; break }} \
-               catch {{ Start-Sleep -Milliseconds 250 }} }}; \
-             if ($moved) {{ \
-               try {{ Move-Item -LiteralPath {staged} -Destination {bundle} -ErrorAction Stop }} \
-               catch {{ Move-Item -LiteralPath {old} -Destination {bundle} }} }}; \
-             Start-Process -FilePath {launch}; \
-             Start-Sleep -Milliseconds 500; \
-             Remove-Item -LiteralPath {old} -Recurse -Force -ErrorAction SilentlyContinue",
-            pid = std::process::id(),
-            old = powershell_quote(&old),
-            bundle = powershell_quote(bundle),
-            staged = powershell_quote(&staged),
-            launch = powershell_quote(&launch),
-        );
-        if let Err(error) = run_powershell(&script) {
-            self.status = UpdateStatus::Idle;
-            self.manual_result = Some(UpdateStatus::Failed(t!(
-                "update-could-not-restart",
-                error = error
-            )));
-            cx.notify();
             return;
         }
-        cx.quit();
-    }
-
-    /// A shell waits for this process to exit, runs `cleanup`, then launches
-    /// the app; this process quits.
-    #[cfg(not(target_os = "windows"))]
-    fn relaunch_after_exit(&mut self, cleanup: String, cx: &mut Context<Self>) {
-        let launch = match &self.bundle {
-            Some(bundle) if cfg!(target_os = "macos") => format!("open {}", shell_quote(bundle)),
-            Some(bundle) => format!("exec {}", shell_quote(&bundle.join("bin/pi-gpui"))),
-            None => match std::env::current_exe() {
-                Ok(executable) => format!("exec {}", shell_quote(&executable)),
-                Err(error) => {
-                    self.manual_result = Some(UpdateStatus::Failed(t!(
-                        "update-app-not-found",
-                        error = error
-                    )));
-                    cx.notify();
-                    return;
-                }
-            },
-        };
-        let script = format!(
-            "while kill -0 {pid} 2>/dev/null; do sleep 0.1; done; {cleanup}{launch}",
-            pid = std::process::id(),
-        );
-        let spawned = Command::new("/bin/sh")
-            .arg("-c")
-            .arg(script)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        if let Err(error) = spawned {
-            self.status = UpdateStatus::Idle;
-            self.manual_result = Some(UpdateStatus::Failed(t!(
-                "update-could-not-relaunch",
-                error = error
-            )));
-            cx.notify();
-            return;
-        }
-        cx.quit();
-    }
-
-    /// Windows: a detached PowerShell waits for this process, then starts the
-    /// app again (the running `.exe` stays locked until then).
-    #[cfg(target_os = "windows")]
-    fn relaunch_after_exit(&mut self, _cleanup: String, cx: &mut Context<Self>) {
-        let launch = match &self.bundle {
-            Some(bundle) => bundle.join("bin/pi-gpui.exe"),
-            None => match std::env::current_exe() {
-                Ok(executable) => executable,
-                Err(error) => {
-                    self.manual_result = Some(UpdateStatus::Failed(t!(
-                        "update-app-not-found",
-                        error = error
-                    )));
-                    cx.notify();
-                    return;
-                }
-            },
-        };
-        let script = format!(
-            "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; \
-             Start-Process -FilePath {launch}",
-            pid = std::process::id(),
-            launch = powershell_quote(&launch),
-        );
-        if let Err(error) = run_powershell(&script) {
-            self.status = UpdateStatus::Idle;
-            self.manual_result = Some(UpdateStatus::Failed(t!(
-                "update-could-not-relaunch",
-                error = error
-            )));
+        if let Err(error) = install::relaunch_only(self.target.as_ref()) {
+            self.manual_result = Some(UpdateStatus::Failed(error));
             cx.notify();
             return;
         }
@@ -385,384 +284,20 @@ impl AutoUpdater {
     }
 }
 
-struct Release {
-    version: Version,
-    url: String,
-    /// `pi-compat.json`, when the release has one.
-    compat_url: Option<String>,
+fn env_disables_automatic_check() -> bool {
+    ["PI_OFFLINE", "PI_SKIP_VERSION_CHECK"].iter().any(|key| {
+        std::env::var(key)
+            .ok()
+            .is_some_and(|val| !val.is_empty() && val != "0" && !val.eq_ignore_ascii_case("false"))
+    })
 }
 
-/// How many newer releases are tried, newest first, to find one that
-/// supports the installed pi.
-const RELEASES_TRIED: usize = 5;
-
-/// The newest release that is newer than `current` and supports `pi`.
-fn latest_release(current: Version, pi: Option<Version>) -> Result<Option<Release>, String> {
-    let url = format!("https://api.github.com/repos/{REPOSITORY}/releases?per_page=30");
-    let releases: Value = serde_json::from_slice(&fetch(&url, current)?)
-        .map_err(|error| t!("update-unexpected-answer", error = error))?;
-    for release in newer_releases(&releases, current, &asset_suffix(std::env::consts::ARCH))
-        .into_iter()
-        .take(RELEASES_TRIED)
-    {
-        let (Some(pi), Some(compat_url)) = (pi, &release.compat_url) else {
-            return Ok(Some(release));
-        };
-        let compat: Value = match fetch(compat_url, current)
-            .and_then(|body| serde_json::from_slice(&body).map_err(|error| error.to_string()))
-        {
-            Ok(compat) => compat,
-            Err(error) => {
-                eprintln!("iqpi: skipping {} ({error})", release.version);
-                continue;
-            }
-        };
-        if release_supports(&compat, pi) {
-            return Ok(Some(release));
-        }
-    }
-    Ok(None)
-}
-
-fn fetch(url: &str, current: Version) -> Result<Vec<u8>, String> {
-    let mut command = Command::new("curl");
-    command
-        .args(["-fsSL", "--max-time", "30"])
-        .args(["-H", "Accept: application/vnd.github+json"])
-        .args(["-H", &format!("User-Agent: pi-gpui/{current}")])
-        .arg(url);
-    crate::platform::hide_console(&mut command);
-    let output = command
-        .output()
-        .map_err(|error| t!("update-could-not-run-curl", error = error))?;
-    if output.status.success() {
-        Ok(output.stdout)
-    } else {
-        Err(t!(
-            "update-github-did-not-answer",
-            error = String::from_utf8_lossy(&output.stderr).trim()
-        ))
-    }
-}
-
-/// The end of this platform's release asset name.
-fn asset_suffix(arch: &str) -> String {
-    asset_suffix_for(std::env::consts::OS, arch)
-}
-
-/// `Pi-GPUI-1.2.3-aarch64.zip` on macOS, `pi-gpui-1.2.3-linux-x86_64.tar.gz`
-/// on Linux, `pi-gpui-1.2.3-x86_64-windows.zip` on Windows. Released apps
-/// keep looking for their suffix, so no system's name may end in another's:
-/// that is why "windows" comes after the architecture.
-fn asset_suffix_for(os: &str, arch: &str) -> String {
-    match os {
-        "macos" => format!("-{arch}.zip"),
-        "windows" => format!("-{arch}-windows.zip"),
-        _ => format!("-linux-{arch}.tar.gz"),
-    }
-}
-
-/// Published releases newer than `current` with an asset ending in `suffix`,
-/// newest first.
-fn newer_releases(releases: &Value, current: Version, suffix: &str) -> Vec<Release> {
-    let mut found: Vec<Release> = releases
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|release| {
-            release["draft"].as_bool() != Some(true)
-                && release["prerelease"].as_bool() != Some(true)
-        })
-        .filter_map(|release| {
-            let version = Version::find_in(release["tag_name"].as_str()?)?;
-            if version <= current {
-                return None;
-            }
-            let assets = release["assets"].as_array()?;
-            let asset_url = |wanted: &dyn Fn(&str) -> bool| {
-                assets
-                    .iter()
-                    .find(|asset| asset["name"].as_str().is_some_and(wanted))
-                    .and_then(|asset| asset["browser_download_url"].as_str())
-                    .map(str::to_string)
-            };
-            Some(Release {
-                version,
-                url: asset_url(&|name| name.ends_with(suffix))?,
-                compat_url: asset_url(&|name| name == "pi-compat.json"),
-            })
-        })
-        .collect();
-    found.sort_by(|left, right| right.version.cmp(&left.version));
-    found
-}
-
-/// Whether a release's `pi-compat.json` covers `pi`: at least `min`, same major.
-fn release_supports(compat: &Value, pi: Version) -> bool {
-    let min = compat["pi"]["min"].as_str().and_then(Version::find_in);
-    let major = compat["pi"]["major"].as_u64();
-    match (min, major) {
-        (Some(min), Some(major)) => pi >= min && pi.major == major,
-        // An unreadable file does not block updates.
-        _ => true,
-    }
-}
-
-/// Downloads and unpacks the release, checks it, and copies it next to the
-/// running app (same volume, so the restart is two renames).
-fn stage(release: &Release, bundle: &Path) -> Result<(), String> {
-    let cache = crate::sessions::app_cache_directory()
-        .ok_or(t!("update-no-home"))?
-        .join("updates")
-        .join(release.version.to_string());
-    let _ = std::fs::remove_dir_all(&cache);
-    std::fs::create_dir_all(&cache).map_err(|error| error.to_string())?;
-    let archive = cache.join("update.archive");
-    run(Command::new("curl")
-        .args(["-fsSL", "--max-time", "900", "-o"])
-        .arg(&archive)
-        .arg(&release.url))?;
-    let unpacked = cache.join("unpacked");
-    if cfg!(target_os = "windows") {
-        return stage_windows(release, bundle, &archive, &unpacked, &cache);
-    }
-    if !cfg!(target_os = "macos") {
-        return stage_linux(release, bundle, &archive, &unpacked, &cache);
-    }
-    run(Command::new("ditto")
-        .arg("-x")
-        .arg("-k")
-        .arg(&archive)
-        .arg(&unpacked))?;
-    let app = std::fs::read_dir(&unpacked)
-        .map_err(|error| error.to_string())?
-        .flatten()
-        .map(|entry| entry.path())
-        .find(|path| path.extension().is_some_and(|extension| extension == "app"))
-        .ok_or(t!("update-no-app-inside"))?;
-
-    let plist = app.join("Contents/Info.plist");
-    let identifier = plist_value(&plist, "CFBundleIdentifier")?;
-    let version = plist_value(&plist, "CFBundleShortVersionString")?;
-    if identifier != BUNDLE_ID || Version::find_in(&version) != Some(release.version) {
-        return Err(t!(
-            "update-wrong-app",
-            version = release.version,
-            identifier = identifier,
-            found = version
-        ));
-    }
-
-    let staged = staged_path(bundle)?;
-    let _ = std::fs::remove_dir_all(&staged);
-    run(Command::new("ditto").arg(&app).arg(&staged)).map_err(|error| {
-        t!(
-            "update-cannot-write-move",
-            folder = bundle
-                .parent()
-                .map_or_else(String::new, |parent| parent.display().to_string()),
-            error = error
-        )
-    })?;
-    let _ = std::fs::remove_dir_all(&cache);
-    Ok(())
-}
-
-/// Linux: the tarball holds `pi-gpui.app/` (`bin/`, `share/`). The new
-/// binary must report the expected version before it is staged.
-fn stage_linux(
-    release: &Release,
-    bundle: &Path,
-    archive: &Path,
-    unpacked: &Path,
-    cache: &Path,
-) -> Result<(), String> {
-    std::fs::create_dir_all(unpacked).map_err(|error| error.to_string())?;
-    run(Command::new("tar")
-        .arg("-xzf")
-        .arg(archive)
-        .arg("-C")
-        .arg(unpacked))?;
-    let app = unpacked.join("pi-gpui.app");
-    let binary = app.join("bin/pi-gpui");
-    let output = Command::new(&binary)
-        .arg("--version")
-        .output()
-        .map_err(|error| t!("update-app-does-not-run", error = error))?;
-    let reported = String::from_utf8_lossy(&output.stdout);
-    if Version::find_in(&reported) != Some(release.version) {
-        return Err(t!(
-            "update-wrong-version",
-            version = release.version,
-            found = reported.trim()
-        ));
-    }
-    let staged = staged_path(bundle)?;
-    let _ = std::fs::remove_dir_all(&staged);
-    run(Command::new("cp").arg("-a").arg(&app).arg(&staged)).map_err(|error| {
-        t!(
-            "update-cannot-write",
-            folder = bundle
-                .parent()
-                .map_or_else(String::new, |parent| parent.display().to_string()),
-            error = error
-        )
-    })?;
-    let _ = std::fs::remove_dir_all(cache);
-    Ok(())
-}
-
-/// Windows: the zip holds `pi-gpui.app/` (`bin/`, `share/`); `tar` (bsdtar)
-/// unpacks zip files too. The new binary must report the expected version
-/// before it is staged.
-fn stage_windows(
-    release: &Release,
-    bundle: &Path,
-    archive: &Path,
-    unpacked: &Path,
-    cache: &Path,
-) -> Result<(), String> {
-    std::fs::create_dir_all(unpacked).map_err(|error| error.to_string())?;
-    run(Command::new("tar")
-        .arg("-xf")
-        .arg(archive)
-        .arg("-C")
-        .arg(unpacked))?;
-    let app = unpacked.join("pi-gpui.app");
-    let binary = app.join("bin/pi-gpui.exe");
-    let output = Command::new(&binary)
-        .arg("--version")
-        .output()
-        .map_err(|error| t!("update-app-does-not-run", error = error))?;
-    let reported = String::from_utf8_lossy(&output.stdout);
-    if Version::find_in(&reported) != Some(release.version) {
-        return Err(t!(
-            "update-wrong-version",
-            version = release.version,
-            found = reported.trim()
-        ));
-    }
-    let staged = staged_path(bundle)?;
-    let _ = std::fs::remove_dir_all(&staged);
-    copy_directory(&app, &staged).map_err(|error| {
-        t!(
-            "update-cannot-write",
-            folder = bundle
-                .parent()
-                .map_or_else(String::new, |parent| parent.display().to_string()),
-            error = error
-        )
-    })?;
-    let _ = std::fs::remove_dir_all(cache);
-    Ok(())
-}
-
-/// A recursive copy; `cp -a` is not on Windows.
-fn copy_directory(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let destination = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_directory(&entry.path(), &destination)?;
-        } else {
-            std::fs::copy(entry.path(), destination)?;
-        }
-    }
-    Ok(())
-}
-
-/// Moves the running app aside and the staged one into its place. Returns
-/// where the old app went (removed after the relaunch). Windows swaps after
-/// the process exits instead.
-#[cfg(not(target_os = "windows"))]
-fn swap_in_staged(bundle: &Path) -> Result<PathBuf, String> {
-    let staged = staged_path(bundle)?;
-    if !staged.is_dir() {
-        return Err(t!("update-download-gone"));
-    }
-    let old = bundle.with_file_name(format!(
-        ".{}.old",
-        bundle
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("app")
-    ));
-    let _ = std::fs::remove_dir_all(&old);
-    std::fs::rename(bundle, &old).map_err(|error| t!("update-could-not-replace", error = error))?;
-    if let Err(error) = std::fs::rename(&staged, bundle) {
-        let _ = std::fs::rename(&old, bundle);
-        return Err(t!("update-could-not-install", error = error));
-    }
-    Ok(old)
-}
-
-fn staged_path(bundle: &Path) -> Result<PathBuf, String> {
-    let name = bundle
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or(t!("update-app-has-no-name"))?;
-    Ok(bundle.with_file_name(format!(".{name}.update")))
-}
-
-fn plist_value(plist: &Path, key: &str) -> Result<String, String> {
-    let output = Command::new("plutil")
-        .args(["-extract", key, "raw", "-o", "-"])
-        .arg(plist)
-        .output()
-        .map_err(|error| error.to_string())?;
-    if !output.status.success() {
-        return Err(t!("update-missing-key", key = key));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
-fn run(command: &mut Command) -> Result<(), String> {
-    crate::platform::hide_console(command);
-    let output = command.output().map_err(|error| error.to_string())?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
-    }
-}
-
-/// `…/Pi GPUI.app` when running from a bundle; on Linux and Windows the
-/// install folder from the release archive (`…/pi-gpui.app/bin/pi-gpui`). A
-/// binary a distro package put in `/usr/bin` is not one: its package manager
-/// updates it.
-fn running_bundle() -> Option<PathBuf> {
-    // Without Windows' verbatim prefix, which PowerShell's `Move-Item` and
-    // `cmd.exe` do not take.
-    bundle_of(&crate::platform::canonical(&std::env::current_exe().ok()?).ok()?)
-}
-
-/// The bundle `executable` belongs to, if it is one the app updates.
-fn bundle_of(executable: &Path) -> Option<PathBuf> {
-    if !cfg!(target_os = "macos") {
-        let bin = executable.parent()?;
-        let prefix = bin.parent()?;
-        return (bin.file_name()? == "bin" && prefix.extension()? == "app")
-            .then(|| prefix.to_path_buf());
-    }
-    let contents = executable.parent()?.parent()?;
-    let bundle = contents.parent()?;
-    if contents.file_name()? != "Contents" || bundle.extension()? != "app" {
-        return None;
-    }
-    // A local build is another app ("Pi GPUI Dev", see script/bundle.sh): a
-    // release put in its place would be the release under the wrong name.
-    let identifier = plist_value(&contents.join("Info.plist"), "CFBundleIdentifier").ok()?;
-    (identifier == BUNDLE_ID).then(|| bundle.to_path_buf())
-}
-
-/// Testing aid: `PI_GPUI_PRETEND_VERSION=1.4.0` makes the app believe it is
-/// that version, so the update flow can be tried against a real release.
+/// 测试辅助：`IQPI_PRETEND_VERSION=0.9.0` 让应用按该版本号比对远端发布。
 fn pretend_version() -> Option<Version> {
-    Version::find_in(&std::env::var("PI_GPUI_PRETEND_VERSION").ok()?)
+    Version::find_in(&std::env::var("IQPI_PRETEND_VERSION").ok()?)
 }
 
-/// Stores this launch's version; returns the previous one if it differs.
+/// 记录本次启动的版本号；若与上次不同则返回旧版本号用于展示更新提示。
 fn remember_version() -> Option<String> {
     let path = crate::sessions::app_data_directory()?.join("last-version");
     let current = env!("CARGO_PKG_VERSION");
@@ -778,65 +313,32 @@ fn remember_version() -> Option<String> {
         .filter(|previous| previous != current)
 }
 
-/// A PowerShell single-quoted string: paths may contain spaces and quotes.
-#[cfg(target_os = "windows")]
-fn powershell_quote(path: &Path) -> String {
-    format!("'{}'", path.display().to_string().replace('\'', "''"))
-}
-
-/// Starts a PowerShell command and leaves it running, without a console
-/// window. The scripts wait for this process to exit, so waiting for them
-/// here would never end; they outlive the app, which Windows allows.
-#[cfg(target_os = "windows")]
-fn run_powershell(script: &str) -> Result<(), String> {
-    use std::os::windows::process::CommandExt as _;
-    use std::process::Stdio;
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            script,
-        ])
-        // Not inside the app folder, which is about to be moved.
-        .current_dir(std::env::temp_dir())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map(drop)
-        .map_err(|error| error.to_string())
-}
-
-#[cfg(not(target_os = "windows"))]
-fn shell_quote(path: &Path) -> String {
-    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use install::{InstallTarget, is_dev_build_path, target_of};
+    use release::{asset_matches, newer_releases, parse_sha256sums, release_supports};
     use serde_json::json;
+    use std::path::Path;
 
     fn version(text: &str) -> Version {
         Version::find_in(text).unwrap()
     }
 
-    fn releases() -> Value {
-        let release = |tag: &str, prerelease: bool| {
+    fn sample_releases() -> serde_json::Value {
+        let release = |tag: &str, prerelease: bool, prefix: &str| {
             json!({
                 "tag_name": tag,
                 "draft": false,
                 "prerelease": prerelease,
                 "assets": [
                     {
-                        "name": format!("Pi-GPUI-{}-aarch64.zip", &tag[1..]),
-                        "browser_download_url": format!("https://example.com/{tag}.zip"),
+                        "name": format!("{prefix}-{}-x86_64-windows.zip", &tag[1..]),
+                        "browser_download_url": format!("https://example.com/{prefix}-{tag}.zip"),
+                    },
+                    {
+                        "name": "SHA256SUMS.txt",
+                        "browser_download_url": format!("https://example.com/{tag}-SHA256SUMS.txt"),
                     },
                     {
                         "name": "pi-compat.json",
@@ -846,37 +348,368 @@ mod tests {
             })
         };
         json!([
-            release("v0.3.0", true),
-            release("v0.2.1", false),
-            release("v0.1.0", false),
-            release("v0.2.0", false),
+            release("v1.3.0", true, "iqpi"),
+            release("v1.2.1", false, "pi-gpui"),
+            release("v1.2.0", false, "iqpi"),
+            release("v1.0.0", false, "iqpi"),
+            release("v1.1.0", false, "iqpi"),
         ])
     }
 
+    /// 机械护栏：iqpi 外壳更新源必须固定为自有仓库，绝不回退到上游仓库。
     #[test]
-    fn no_system_takes_another_systems_download() {
+    fn update_source_is_pinned_to_iqpi_repository() {
+        assert_eq!(REPOSITORY, "esseener/iqpi");
+        assert!(!REPOSITORY.contains("bytesbay"));
+        assert!(!REPOSITORY.contains("pi-gpui"));
+    }
+
+    #[test]
+    fn no_system_takes_another_systems_or_upstream_download() {
         let names = [
-            ("macos", "Pi-GPUI-1.2.3-x86_64.zip"),
-            ("linux", "pi-gpui-1.2.3-linux-x86_64.tar.gz"),
-            ("windows", "pi-gpui-1.2.3-x86_64-windows.zip"),
+            ("macos", "iqpi-1.2.3-x86_64.zip"),
+            ("linux", "iqpi-1.2.3-linux-x86_64.tar.gz"),
+            ("windows", "iqpi-1.2.3-x86_64-windows.zip"),
         ];
         for (os, _) in names {
-            let suffix = asset_suffix_for(os, "x86_64");
             let taken: Vec<&str> = names
                 .iter()
-                .filter(|(_, name)| name.ends_with(&suffix))
+                .filter(|(_, name)| asset_matches(os, "x86_64", name))
                 .map(|(owner, _)| *owner)
                 .collect();
             assert_eq!(taken, [os]);
+            // 上游命名资产必须全部拒绝。
+            assert!(!asset_matches(os, "x86_64", "Pi-GPUI-1.2.3-x86_64.zip"));
+            assert!(!asset_matches(
+                os,
+                "x86_64",
+                "pi-gpui-1.2.3-x86_64-windows.zip"
+            ));
+            assert!(!asset_matches(
+                os,
+                "x86_64",
+                "pi-gpui-1.2.3-linux-x86_64.tar.gz"
+            ));
         }
     }
 
-    /// Only the release bundle updates itself; a local "Pi GPUI Dev" build
-    /// and a bare binary do not.
+    #[test]
+    fn newer_published_releases_newest_first_and_only_iqpi_assets() {
+        let found = newer_releases(&sample_releases(), version("1.0.0"), "windows", "x86_64");
+        let versions: Vec<String> = found
+            .iter()
+            .map(|release| release.version.to_string())
+            .collect();
+        // v1.3.0 为预发布版，v1.2.1 为上游命名的资产，均被跳过。
+        assert_eq!(versions, ["1.2.0", "1.1.0"]);
+        assert_eq!(found[0].asset_name, "iqpi-1.2.0-x86_64-windows.zip");
+        assert_eq!(
+            found[0].sha256_url.as_deref(),
+            Some("https://example.com/v1.2.0-SHA256SUMS.txt")
+        );
+        assert_eq!(
+            found[0].compat_url.as_deref(),
+            Some("https://example.com/v1.2.0.json")
+        );
+        assert!(newer_releases(&sample_releases(), version("1.0.0"), "macos", "x86_64").is_empty());
+        assert!(
+            newer_releases(&sample_releases(), version("1.2.0"), "windows", "x86_64").is_empty()
+        );
+    }
+
+    #[test]
+    fn compat_file_decides_whether_a_release_fits_pi() {
+        let compat =
+            json!({ "app": "1.1.0", "pi": { "min": "1.5.0", "major": 1, "tested": "1.10" } });
+        assert!(release_supports(&compat, version("1.5.2")));
+        assert!(release_supports(&compat, version("1.10.0")));
+        assert!(!release_supports(&compat, version("1.4.9")));
+        assert!(!release_supports(&compat, version("2.0.0")));
+        assert!(release_supports(&json!({}), version("1.4.0")));
+    }
+
+    #[test]
+    fn sha256sums_parser_matches_standard_and_path_prefixed_entries() {
+        let hash = "d746c16a4d29887e3257e9511ef915c7f800bf4b4cf3d2eba08222694ab7e9cb";
+        let upper = hash.to_ascii_uppercase();
+        let text = format!(
+            "# comment\n\
+             {upper}  iqpi-1.0.1-x86_64-windows.zip\n\
+             {hash} *target/release/iqpi-1.0.2-x86_64-windows.zip\n\
+             not-a-hash  iqpi-1.0.3-x86_64-windows.zip\n"
+        );
+        assert_eq!(
+            parse_sha256sums(&text, "iqpi-1.0.1-x86_64-windows.zip").as_deref(),
+            Some(hash)
+        );
+        assert_eq!(
+            parse_sha256sums(&text, "iqpi-1.0.2-x86_64-windows.zip").as_deref(),
+            Some(hash)
+        );
+        assert_eq!(
+            parse_sha256sums(&text, "iqpi-1.0.3-x86_64-windows.zip"),
+            None
+        );
+        assert_eq!(
+            parse_sha256sums(&text, "iqpi-9.9.9-x86_64-windows.zip"),
+            None
+        );
+    }
+
+    #[test]
+    fn dev_build_paths_are_excluded_from_self_update() {
+        assert!(is_dev_build_path(Path::new(
+            "D:/iqpi/src-repo/target/debug/iqpi.exe"
+        )));
+        assert!(is_dev_build_path(Path::new(
+            "D:/iqpi/src-repo/target/release/iqpi.exe"
+        )));
+        assert!(is_dev_build_path(Path::new(
+            "D:/iqpi/src-repo/target/x86_64-pc-windows-msvc/release/iqpi.exe"
+        )));
+        assert!(!is_dev_build_path(Path::new("D:/iqpi/iqpi.exe")));
+        assert!(!is_dev_build_path(Path::new(
+            "C:/Users/Alice/AppData/Local/iqpi/iqpi.exe"
+        )));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_portable_install_target_accepts_portable_and_rejects_dev() {
+        let portable = Path::new(r"D:\iqpi\iqpi.exe");
+        assert_eq!(
+            target_of(portable),
+            Some(InstallTarget::PortableWindows {
+                dir: Path::new(r"D:\iqpi").to_path_buf(),
+                exe: portable.to_path_buf(),
+            })
+        );
+        assert_eq!(
+            target_of(Path::new(r"D:\iqpi\src-repo\target\debug\iqpi.exe")),
+            None
+        );
+        assert_eq!(
+            target_of(Path::new(r"D:\iqpi\src-repo\target\release\iqpi.exe")),
+            None
+        );
+        assert_eq!(target_of(Path::new(r"D:\iqpi\pi-gpui.exe")), None);
+    }
+
+    /// Windows 端到端实测：本地 HTTP 模拟 Release → SHA-256 校验 → 暂存 →
+    /// 运行真实 PowerShell 便携版替换脚本 → 验证旧 exe 被替换、data 与用户目录毫发无伤。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_portable_self_update_swaps_exe_and_preserves_user_data() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::process::Command;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("iqpi-upd-e2e-{}-{nonce}", std::process::id()));
+        let portable_dir = root.join("portable");
+        let build_dir = root.join("pkg");
+        std::fs::create_dir_all(portable_dir.join("data")).unwrap();
+        std::fs::create_dir_all(portable_dir.join("日常助理")).unwrap();
+        std::fs::create_dir_all(build_dir.join("iqpi").join("data")).unwrap();
+
+        // 模拟老便携版与用户私有数据。
+        std::fs::write(portable_dir.join("iqpi.exe"), b"OLD-IQPI-BINARY").unwrap();
+        std::fs::write(portable_dir.join("LICENSE"), b"OLD-LICENSE").unwrap();
+        std::fs::write(
+            portable_dir.join("data").join("settings.json"),
+            br#"{"wallpaper":"gold-leaf.png"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            portable_dir.join("日常助理").join("note.txt"),
+            "请勿覆盖我的个人笔记",
+        )
+        .unwrap();
+
+        // 编译一个极小的模拟新版 iqpi.exe（仅响应 --version 输出 "iqpi 9.9.9"）。
+        let stub_rs = build_dir.join("stub.rs");
+        let new_exe = build_dir.join("iqpi").join("iqpi.exe");
+        std::fs::write(&stub_rs, r#"fn main() { println!("iqpi 9.9.9"); }"#).unwrap();
+        let compile = Command::new("rustc")
+            .arg(&stub_rs)
+            .arg("-o")
+            .arg(&new_exe)
+            .output()
+            .expect("rustc must be available for test");
+        assert!(
+            compile.status.success(),
+            "rustc failed: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let expected_new_bytes = std::fs::read(&new_exe).unwrap();
+        std::fs::write(build_dir.join("iqpi").join("LICENSE"), b"NEW-MIT-LICENSE").unwrap();
+        // 压缩包中的 data/ 含一个探针文件，验证更新逻辑绝不触碰或覆盖用户 data/。
+        std::fs::write(
+            build_dir
+                .join("iqpi")
+                .join("data")
+                .join("should-not-copy.txt"),
+            b"poison",
+        )
+        .unwrap();
+
+        let asset_name = "iqpi-9.9.9-x86_64-windows.zip";
+        let zip_path = build_dir.join(asset_name);
+        let pack = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "Compress-Archive -Path '{}' -DestinationPath '{}'",
+                    build_dir.join("iqpi").display(),
+                    zip_path.display()
+                ),
+            ])
+            .output()
+            .unwrap();
+        assert!(pack.status.success(), "Compress-Archive failed");
+
+        let zip_bytes = std::fs::read(&zip_path).unwrap();
+        let zip_sha = release::sha256_file(&zip_path).unwrap();
+        let sums_body = format!("{zip_sha}  {asset_name}\n");
+        let compat_body = r#"{"app":"9.9.9","pi":{"min":"1.4.0","major":1,"tested":"1.10"}}"#;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let releases_body = json!([{
+            "tag_name": "v9.9.9",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {
+                    "name": asset_name,
+                    "browser_download_url": format!("http://{addr}/asset.zip"),
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": format!("http://{addr}/SHA256SUMS.txt"),
+                },
+                {
+                    "name": "pi-compat.json",
+                    "browser_download_url": format!("http://{addr}/pi-compat.json"),
+                },
+            ]
+        }])
+        .to_string();
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (content_type, body): (&str, Vec<u8>) = match path {
+                    "/releases" => ("application/json", releases_body.as_bytes().to_vec()),
+                    "/pi-compat.json" => ("application/json", compat_body.as_bytes().to_vec()),
+                    "/SHA256SUMS.txt" => ("text/plain", sums_body.as_bytes().to_vec()),
+                    "/asset.zip" => ("application/zip", zip_bytes.clone()),
+                    _ => ("text/plain", b"not found".to_vec()),
+                };
+                let status = if path == "/" {
+                    "404 Not Found"
+                } else {
+                    "200 OK"
+                };
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+
+        let current = version("1.0.0");
+        let found = release::latest_release_from(
+            &format!("http://{addr}/releases"),
+            current,
+            Some(version("1.10.0")),
+        )
+        .unwrap()
+        .expect("must discover v9.9.9");
+        assert_eq!(found.version, version("9.9.9"));
+
+        let target = InstallTarget::PortableWindows {
+            dir: portable_dir.clone(),
+            exe: portable_dir.join("iqpi.exe"),
+        };
+        install::stage(&found, current, &target).unwrap();
+        let _ = server.join();
+
+        let staged_dir = portable_dir.join(install::STAGED_DIR_NAME);
+        assert!(staged_dir.join("iqpi.exe").is_file());
+        assert!(!staged_dir.join("data").exists());
+
+        // 运行真实的便携版替换脚本（测试中跳过 relaunch，只验证文件替换与清理）。
+        let script = install::build_windows_swap_script(
+            999_999,
+            &portable_dir,
+            &portable_dir.join("iqpi.exe"),
+            &staged_dir,
+            &portable_dir.join(install::BACKUP_EXE_NAME),
+            false,
+        );
+        let swap = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .current_dir(std::env::temp_dir())
+            .output()
+            .unwrap();
+        assert!(
+            swap.status.success(),
+            "swap script failed: {}",
+            String::from_utf8_lossy(&swap.stderr)
+        );
+
+        // 验证结果：新 exe 到位、许可更新、临时目录与旧备份清空、用户 data 与同级目录毫发无伤。
+        assert_eq!(
+            std::fs::read(portable_dir.join("iqpi.exe")).unwrap(),
+            expected_new_bytes
+        );
+        assert_eq!(
+            std::fs::read(portable_dir.join("LICENSE")).unwrap(),
+            b"NEW-MIT-LICENSE"
+        );
+        assert!(!staged_dir.exists());
+        assert!(!portable_dir.join(install::BACKUP_EXE_NAME).exists());
+        assert_eq!(
+            std::fs::read(portable_dir.join("data").join("settings.json")).unwrap(),
+            br#"{"wallpaper":"gold-leaf.png"}"#
+        );
+        assert!(
+            !portable_dir
+                .join("data")
+                .join("should-not-copy.txt")
+                .exists()
+        );
+        assert_eq!(
+            std::fs::read_to_string(portable_dir.join("日常助理").join("note.txt")).unwrap(),
+            "请勿覆盖我的个人笔记"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn only_the_release_bundle_is_updated() {
-        let root = std::env::temp_dir().join(format!("pi-gpui-bundles-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("iqpi-bundles-{}", std::process::id()));
         let bundle = |name: &str, identifier: Option<&str>| {
             let contents = root.join(name).join("Contents");
             std::fs::create_dir_all(contents.join("MacOS")).unwrap();
@@ -890,46 +723,30 @@ mod tests {
                 )
                 .unwrap();
             }
-            contents.join("MacOS/pi-gpui")
+            contents.join("MacOS/iqpi")
         };
         assert_eq!(
-            bundle_of(&bundle("Pi GPUI.app", Some(BUNDLE_ID))),
-            Some(root.join("Pi GPUI.app"))
+            target_of(&bundle("IQPI.app", Some(install::BUNDLE_ID))),
+            Some(InstallTarget::Bundle(root.join("IQPI.app")))
         );
         assert_eq!(
-            bundle_of(&bundle("Pi GPUI Dev.app", Some("dev.pi-gpui.dev"))),
+            target_of(&bundle("IQPI Dev.app", Some("dev.iqpi.dev"))),
             None
         );
-        assert_eq!(bundle_of(&bundle("Broken.app", None)), None);
-        assert_eq!(bundle_of(&root.join("target/release/pi-gpui")), None);
+        assert_eq!(target_of(&bundle("Broken.app", None)), None);
+        assert_eq!(target_of(&root.join("target/release/iqpi")), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     #[test]
-    fn newer_published_releases_newest_first() {
-        let found = newer_releases(&releases(), version("0.1.0"), "-aarch64.zip");
-        let versions: Vec<String> = found
-            .iter()
-            .map(|release| release.version.to_string())
-            .collect();
-        // 0.3.0 is a prerelease.
-        assert_eq!(versions, ["0.2.1", "0.2.0"]);
+    fn linux_only_updates_app_bundle() {
         assert_eq!(
-            found[0].compat_url.as_deref(),
-            Some("https://example.com/v0.2.1.json")
+            target_of(Path::new("/opt/iqpi.app/bin/iqpi")),
+            Some(InstallTarget::Bundle(
+                Path::new("/opt/iqpi.app").to_path_buf()
+            ))
         );
-        assert!(newer_releases(&releases(), version("0.1.0"), "-x86_64.zip").is_empty());
-        assert!(newer_releases(&releases(), version("0.2.1"), "-aarch64.zip").is_empty());
-    }
-
-    #[test]
-    fn compat_file_decides_whether_a_release_fits_pi() {
-        let compat =
-            json!({ "app": "0.2.1", "pi": { "min": "1.5.0", "major": 1, "tested": "1.5" } });
-        assert!(release_supports(&compat, version("1.5.2")));
-        assert!(release_supports(&compat, version("1.7.0")));
-        assert!(!release_supports(&compat, version("1.4.9")));
-        assert!(!release_supports(&compat, version("2.0.0")));
-        assert!(release_supports(&json!({}), version("1.4.0")));
+        assert_eq!(target_of(Path::new("/usr/bin/iqpi")), None);
     }
 }

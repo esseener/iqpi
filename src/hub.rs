@@ -649,6 +649,9 @@ impl HubView {
                         UpdateStatus::UpToDate | UpdateStatus::Idle => {
                             Some((t!("hub-up-to-date", version = current), Color::Default))
                         }
+                        UpdateStatus::Available(version) => {
+                            Some((t!("hub-update-available", version = version), Color::Accent))
+                        }
                         UpdateStatus::Ready(version) => {
                             Some((t!("hub-update-ready", version = version), Color::Default))
                         }
@@ -813,31 +816,7 @@ impl HubView {
     }
 
     fn restart_to_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let running = self
-            .workspaces
-            .iter()
-            .filter(|entry| entry.has_running_chat(cx))
-            .count();
-        let updater = AutoUpdater::global(cx);
-        if running == 0 {
-            updater.update(cx, |updater, cx| updater.restart_to_update(cx));
-            return;
-        }
-        let answer = window.prompt(
-            gpui::PromptLevel::Warning,
-            &t!("hub-restart-question"),
-            Some(&t!("hub-restart-about")),
-            &crate::ui::prompt::confirm_actions(t!("hub-restart")),
-            cx,
-        );
-        cx.spawn(async move |_, cx| {
-            if answer.await.ok() == Some(0) {
-                updater
-                    .update(cx, |updater, cx| updater.restart_to_update(cx))
-                    .ok();
-            }
-        })
-        .detach();
+        self.confirm_restart_to_update(window, cx);
     }
 
     fn open_chats(&self) -> Vec<Entity<ChatView>> {
@@ -1001,7 +980,13 @@ impl HubView {
             })
             .min();
         if let Some(version) = oldest {
-            AutoUpdater::global(cx).update(cx, |updater, _| updater.set_pi_version(version));
+            let remind = Settings::get(cx).pi_update_reminders;
+            AutoUpdater::global(cx).update(cx, |updater, cx| {
+                updater.set_pi_version(version);
+                if remind {
+                    updater.check_if_due(cx);
+                }
+            });
         }
     }
 
@@ -1728,6 +1713,10 @@ impl HubView {
             this.update(cx, |this, cx| {
                 let mut app = json!({ "version": current.to_string() });
                 match status {
+                    UpdateStatus::Available(version) => {
+                        app["status"] = json!("available");
+                        app["available"] = json!(version.to_string());
+                    }
                     UpdateStatus::Ready(version) => {
                         app["status"] = json!("ready");
                         app["available"] = json!(version.to_string());
@@ -1736,7 +1725,7 @@ impl HubView {
                         app["status"] = json!("failed");
                         app["error"] = json!(error);
                     }
-                    UpdateStatus::Idle => app["status"] = json!("disabled"),
+                    UpdateStatus::Idle => app["status"] = json!("idle"),
                     UpdateStatus::UpToDate => app["status"] = json!("upToDate"),
                     _ => app["status"] = json!("checking"),
                 }

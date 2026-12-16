@@ -43,7 +43,8 @@
 - `window_frame.rs` 绘制自定义窗口边框并支持缩放。
 - `single_instance.rs` 将后续启动请求转给当前实例。
 - `open_url.rs` 解析项目和会话链接，供单实例入口使用。
-- `updater.rs` 提供外壳版本状态。定制版停用上游自动替换。
+- `updater.rs` 管理 iqpi 外壳自有更新状态机，触发按需下载与便携版重启切换。
+- `updater/` 查询 esseener/iqpi 发布、核验 SHA-256 与自报版本，原地替换程序并保留 data 目录。
 - `automation.rs` 仅供 macOS 调试构建驱动窗口检查。
 
 [PROTOCOL]: Update this header on change, then check AGENTS.md

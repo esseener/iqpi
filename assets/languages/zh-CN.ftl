@@ -1437,3 +1437,14 @@ pi-pkg-tag-popular = 热门插件
 pi-pkg-tag-web = 联网搜索
 pi-pkg-tag-subagent = 子智能体
 pi-pkg-tag-memory = 记忆增强
+
+hub-update-available = 发现新版 iqpi { $version }，可在设置中一键更新。
+hub-restart-drafts-question = 仍要重启以更新 iqpi 吗？
+update-check-app = 检查外壳更新
+update-checking = 正在检查 iqpi 外壳更新…
+update-download-now = 更新外壳
+update-available = GitHub Releases 已有新版 iqpi { $version }。
+update-portable-hint = 便携版在线更新只替换程序与许可，保留 data 目录和同级资料。
+update-checksum-missing = SHA256SUMS.txt 中缺少 { $asset } 的校验值
+update-checksum-mismatch = { $asset } 的 SHA-256 校验未通过
+update-source-repo = 更新源：GitHub · { $repo }
