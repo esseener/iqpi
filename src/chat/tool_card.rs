@@ -328,7 +328,12 @@ pub(super) fn classify_tool(
     ToolKind::Generic
 }
 
-fn kind_icon(kind: &ToolKind) -> IconName {
+fn kind_icon(kind: &ToolKind, name: &str) -> IconName {
+    match name {
+        "ask_user_question" => return IconName::Message,
+        "request_secret" => return IconName::EyeOff,
+        _ => {}
+    }
     match kind {
         ToolKind::Subagent { .. } => IconName::Sparkle,
         ToolKind::FileEdit { .. } => IconName::Diff,
@@ -626,7 +631,7 @@ impl ChatView {
             })
             .child(status_icon(*status))
             .child(
-                Icon::new(kind_icon(&kind))
+                Icon::new(kind_icon(&kind, name))
                     .size(IconSize::XSmall)
                     .color(if subagent { Color::Brand } else { Color::Muted }),
             )

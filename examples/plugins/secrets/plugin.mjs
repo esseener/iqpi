@@ -21,14 +21,14 @@ const send = (method, params = {}) => process.stdout.write(`${JSON.stringify({ m
 
 function privateDir(path) {
 	mkdirSync(path, { recursive: true, mode: 0o700 });
-	chmodSync(path, 0o700);
+	try { chmodSync(path, 0o700); } catch {} // Windows has no POSIX modes.
 }
 
 /** Writes a 0600 file in one step, so the reader never sees half of it. */
 function writePrivate(path, text) {
 	const temporary = `${path}.${process.pid}.tmp`;
 	writeFileSync(temporary, text, { mode: 0o600 });
-	chmodSync(temporary, 0o600);
+	try { chmodSync(temporary, 0o600); } catch {} // Windows has no POSIX modes.
 	renameSync(temporary, path);
 }
 

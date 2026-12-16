@@ -24,6 +24,7 @@ use gpui::{
 };
 use serde_json::{Value, json};
 
+mod builtin;
 mod form;
 mod settings;
 
@@ -279,28 +280,13 @@ impl PluginRegistry {
 
     fn register(
         &mut self,
-        found: Vec<Result<(PathBuf, ParsedManifest), String>>,
+        found: Vec<Discovered>,
         key_context: &'static str,
         cx: &mut Context<Self>,
     ) {
-        let mut errors = Vec::new();
+        let (found, errors) = dedupe(found);
         let mut bindings = Vec::new();
-        for result in found {
-            let (plugin_dir, parsed) = match result {
-                Ok(found) => found,
-                Err(error) => {
-                    errors.push(error);
-                    continue;
-                }
-            };
-            if self.plugins.iter().any(|plugin| plugin.id == parsed.id) {
-                errors.push(t!(
-                    "plugin-already-loaded",
-                    id = parsed.id,
-                    folder = plugin_dir.display()
-                ));
-                continue;
-            }
+        for (plugin_dir, parsed) in found {
             for command in &parsed.commands {
                 if let Some(keys) = &command.keybinding {
                     bindings.push(KeyBinding::new(
@@ -1186,10 +1172,45 @@ async fn pump_plugin(
     }
 }
 
+/// One manifest found on disk. `builtin` plugins ship inside the app; a user
+/// plugin with the same id replaces them without a warning.
+struct Discovered {
+    builtin: bool,
+    result: Result<(PathBuf, ParsedManifest), String>,
+}
+
+/// Keeps the first plugin of each id (user folders are scanned first). A clash
+/// between two user plugins is reported; a user plugin shadowing a built-in is not.
+fn dedupe(found: Vec<Discovered>) -> (Vec<(PathBuf, ParsedManifest)>, Vec<String>) {
+    let mut plugins: Vec<(PathBuf, ParsedManifest)> = Vec::new();
+    let mut errors = Vec::new();
+    for Discovered { builtin, result } in found {
+        let (plugin_dir, parsed) = match result {
+            Ok(found) => found,
+            Err(error) => {
+                errors.push(error);
+                continue;
+            }
+        };
+        if plugins.iter().any(|(_, plugin)| plugin.id == parsed.id) {
+            if !builtin {
+                errors.push(t!(
+                    "plugin-already-loaded",
+                    id = parsed.id,
+                    folder = plugin_dir.display()
+                ));
+            }
+            continue;
+        }
+        plugins.push((plugin_dir, parsed));
+    }
+    (plugins, errors)
+}
+
 /// Reads every manifest. Blocking; runs on a background thread.
-fn discover_plugins() -> Vec<Result<(PathBuf, ParsedManifest), String>> {
+fn discover_plugins() -> Vec<Discovered> {
     let mut found = Vec::new();
-    for directory in plugin_directories() {
+    for (directory, builtin) in plugin_directories() {
         let Ok(entries) = fs::read_dir(&directory) else {
             continue;
         };
@@ -1200,23 +1221,28 @@ fn discover_plugins() -> Vec<Result<(PathBuf, ParsedManifest), String>> {
             .collect();
         plugin_dirs.sort();
         for plugin_dir in plugin_dirs {
-            found.push(
-                parse_manifest(&plugin_dir)
+            found.push(Discovered {
+                builtin,
+                result: parse_manifest(&plugin_dir)
                     .map(|parsed| (plugin_dir.clone(), parsed))
                     .map_err(|error| format!("{}: {error}", plugin_dir.display())),
-            );
+            });
         }
     }
     found
 }
 
-/// User plugins first, then built-in ones: `Contents/Resources/plugins` in
-/// the macOS app bundle, `share/pi-gpui/plugins` next to `bin/` in a Linux
-/// install, or the repository's `plugins/` when run from a build.
-fn plugin_directories() -> Vec<PathBuf> {
+/// User plugins first, then the ones inside the app: `ask` and `secrets` are
+/// written from the executable itself (`builtin.rs`), so a portable `iqpi.exe`
+/// needs no extra files. Installed bundles may add `Contents/Resources/plugins`
+/// (macOS) or `share/pi-gpui/plugins` (Linux).
+fn plugin_directories() -> Vec<(PathBuf, bool)> {
     let mut directories = Vec::new();
     if let Some(data) = sessions::app_data_directory() {
-        directories.push(data.join("plugins"));
+        directories.push((data.join("plugins"), false));
+        if let Some(embedded) = builtin::materialize(&data) {
+            directories.push((embedded, true));
+        }
     }
     let bundled = std::env::current_exe().ok().and_then(|executable| {
         let contents = executable.parent()?.parent()?;
@@ -1228,9 +1254,9 @@ fn plugin_directories() -> Vec<PathBuf> {
             share.is_dir().then_some(share)
         }
     });
-    directories.push(
-        bundled.unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/plugins"))),
-    );
+    if let Some(bundled) = bundled {
+        directories.push((bundled, true));
+    }
     directories
 }
 
@@ -1527,6 +1553,38 @@ mod tests {
         );
         assert!(parse_manifest(&bad_activation).is_err());
 
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_user_plugin_replaces_a_built_in_one_without_a_warning() {
+        let root = std::env::temp_dir().join(format!("iqpi-shadow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let user = root.join("user/ask");
+        write_manifest(
+            &user,
+            json!({ "id": "ask", "name": "Mine", "protocol": PROTOCOL_VERSION }),
+        );
+        let embedded = builtin::materialize(&root).expect("built-in plugins");
+        let discovered = |builtin: bool, dir: PathBuf| Discovered {
+            builtin,
+            result: parse_manifest(&dir).map(|parsed| (dir.clone(), parsed)),
+        };
+        let (plugins, errors) = dedupe(vec![
+            discovered(false, user.clone()),
+            discovered(true, embedded.join("ask")),
+            discovered(true, embedded.join("secrets")),
+        ]);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(plugins.len(), 2);
+        assert_eq!(plugins[0].0, user);
+        assert_eq!(plugins[0].1.name.as_ref(), "Mine");
+
+        let (_, clash) = dedupe(vec![
+            discovered(false, user.clone()),
+            discovered(false, user.clone()),
+        ]);
+        assert_eq!(clash.len(), 1);
         fs::remove_dir_all(&root).ok();
     }
 

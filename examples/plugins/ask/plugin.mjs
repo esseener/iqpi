@@ -22,7 +22,7 @@ const answerPath = (callId) => join(ANSWERS_DIR, `${callId.replace(/[^A-Za-z0-9_
 /** Writes the file in one step, so the tool never reads half of it. */
 function answer(callId, result) {
 	mkdirSync(ANSWERS_DIR, { recursive: true, mode: 0o700 });
-	chmodSync(ANSWERS_DIR, 0o700);
+	try { chmodSync(ANSWERS_DIR, 0o700); } catch {} // Windows has no POSIX modes.
 	const path = answerPath(callId);
 	const temporary = `${path}.${process.pid}.tmp`;
 	writeFileSync(temporary, JSON.stringify(result), { mode: 0o600 });
@@ -44,7 +44,7 @@ function ask(callId, args) {
 		return; // The tool rejects the call itself.
 	}
 	pending.add(callId);
-	send("prompt.form", { id: callId, callId, questions, submitLabel: "Send answers" });
+	send("prompt.form", { id: callId, callId, questions });
 }
 
 function finish(params) {
