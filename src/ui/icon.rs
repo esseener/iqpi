@@ -356,17 +356,23 @@ mod tests {
                 assert_eq!(bytes[index * 4 + 3], 0, "{side}px 头像四角应透明");
             }
             assert_eq!(bytes[(side / 2) * 4 + 3], 0, "{side}px 顶部中点应透明");
-            // 下弧中点是不透明暖金；两眼中心和喙部中心镂空，大尺寸下应透出背景。
+            // 下弧和竖直鼻梁中轴是不透明暖金；两眼中心镂空，大尺寸下应透出背景。
             let arc = (side * 70 / 100..=side * 86 / 100).any(|y| {
                 let px = &bytes[(y * side + side / 2) * 4..][..4];
                 px[3] >= 120 && px[2] > 90 && px[2] > px[0]
             });
             assert!(arc, "{side}px 中轴下弧缺少不透明暖金");
+            if side >= 32 {
+                let nose = (side * 52 / 100..=side * 60 / 100).any(|y| {
+                    let px = &bytes[(y * side + side / 2) * 4..][..4];
+                    px[3] >= 180 && px[2] > 90 && px[2] > px[0]
+                });
+                assert!(nose, "{side}px 中轴鼻梁缺少不透明暖金");
+            }
             if side >= 40 {
-                for hollow_x in [side * 295 / 1000, side / 2, side * 705 / 1000] {
-                    let y = if hollow_x == side / 2 { 66 } else { 50 };
-                    let alpha = bytes[((side * y / 100) * side + hollow_x) * 4 + 3];
-                    assert!(alpha < 32, "{side}px 镂空未透明 {alpha}");
+                for eye_x in [side * 295 / 1000, side * 705 / 1000] {
+                    let alpha = bytes[((side * 50 / 100) * side + eye_x) * 4 + 3];
+                    assert!(alpha < 32, "{side}px 眼眶镂空未透明 {alpha}");
                 }
             }
             let mut gold = [false; 2];
