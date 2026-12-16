@@ -475,7 +475,7 @@ fn gutter_cell(cell: Gutter, color: Hsla) -> AnyElement {
     .into_any_element()
 }
 
-fn hint(keys: &'static str, label: String) -> AnyElement {
+pub(super) fn hint(keys: &'static str, label: String) -> AnyElement {
     h_flex()
         .gap(px(4.))
         .child(KeyHint::new(keys))

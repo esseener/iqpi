@@ -308,6 +308,8 @@ impl ChatView {
         let slash_matches = self.slash_matches(cx);
         let slash_menu =
             (!slash_matches.is_empty()).then(|| self.render_slash_menu(&slash_matches, cx));
+        let mention_menu = self.render_mention_menu(cx);
+        let snippets_popover = self.render_snippets_popover(cx);
         let draft = self.composer.read(cx).text();
         let narrow = self.narrow_composer;
         let expanded = self.editing.is_some()
@@ -481,6 +483,22 @@ impl ChatView {
                     })),
             )
             .child(
+                IconButton::new("prompt-snippets", IconName::Sparkle)
+                    .circular()
+                    .icon_size(IconSize::Small)
+                    .size(if narrow {
+                        ButtonSize::Default
+                    } else {
+                        ButtonSize::Medium
+                    })
+                    .toggle_state(self.snippets_popover.is_some())
+                    .tooltip(Tooltip::text(t!("snippets-title")))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_snippets_popover(cx);
+                        cx.stop_propagation();
+                    })),
+            )
+            .child(
                 div()
                     .flex_1()
                     .min_w(px(if expanded {
@@ -546,7 +564,9 @@ impl ChatView {
                 }),
             )
             .when(!ready, |this| this.opacity(0.6))
-            .when(slash_menu.is_some(), |this| this.key_context(SLASH_CONTEXT))
+            .when(slash_menu.is_some() || mention_menu.is_some(), |this| {
+                this.key_context(SLASH_CONTEXT)
+            })
             .on_drop(
                 cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
                     let paths = paths.paths().to_vec();
@@ -564,6 +584,8 @@ impl ChatView {
                 move |style, _, _, _| style.border_color(border)
             })
             .children(slash_menu)
+            .children(mention_menu)
+            .children(snippets_popover)
             .children(self.render_model_popover(window, cx))
             .children(self.render_edit_header(cx))
             .when(expanded, |bar| bar.child(self.composer.clone()))

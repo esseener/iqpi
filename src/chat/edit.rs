@@ -88,6 +88,33 @@ fn is_command(text: &str) -> bool {
 }
 
 impl ChatView {
+    pub(super) fn turn_user_row(&self, row: usize) -> Option<usize> {
+        if let Some(turn) = self.timeline.turn(row)
+            && matches!(self.rows.get(turn.start), Some(Row::User { .. }))
+        {
+            return Some(turn.start);
+        }
+        (0..row)
+            .rev()
+            .find(|&idx| matches!(self.rows.get(idx), Some(Row::User { .. })))
+    }
+
+    pub(super) fn regenerate_answer(
+        &mut self,
+        assistant_row: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(user_row) = self.turn_user_row(assistant_row) else {
+            return;
+        };
+        if !self.can_edit_message(user_row, cx) {
+            return;
+        }
+        self.start_edit(user_row, window, cx);
+        self.submit_revision(cx);
+    }
+
     pub(super) fn can_edit_message(&self, row: usize, cx: &App) -> bool {
         self.can_modify_session()
             && self.received_state

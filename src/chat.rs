@@ -13,6 +13,7 @@ mod edit;
 mod history;
 mod log_viewer;
 mod markdown_cache;
+mod mentions;
 mod message_actions;
 mod model_picker;
 mod model_sync;
@@ -25,6 +26,7 @@ mod remote;
 mod runtime;
 mod selection_menu;
 mod slash;
+mod snippets;
 mod stream;
 mod submission;
 mod terminal;
@@ -549,6 +551,8 @@ pub struct ChatView {
     /// Composer text at which the user closed the menu with Esc.
     slash_dismissed: Option<SharedString>,
     slash_scroll: ScrollHandle,
+    mentions: mentions::MentionState,
+    snippets_popover: Option<snippets::SnippetsPopover>,
     compacting: bool,
     tree: Option<TreeView>,
     /// The full output of one tool call (the row's log button).
@@ -638,7 +642,10 @@ impl ChatView {
         // The send button's state depends on the composer text.
         let composer_subscription = cx.observe(&composer, |this, composer, cx| {
             this.slash_highlight = 0;
-            let menu_open = !this.slash_matches(cx).is_empty();
+            this.mentions.highlight = 0;
+            this.maybe_refresh_mentions(cx);
+            let menu_open =
+                !this.slash_matches(cx).is_empty() || !this.mention_matches(cx).is_empty();
             composer.update(cx, |composer, _| {
                 composer.set_vertical_passthrough(menu_open)
             });
@@ -735,6 +742,8 @@ impl ChatView {
             slash_highlight: 0,
             slash_dismissed: None,
             slash_scroll: ScrollHandle::new(),
+            mentions: mentions::MentionState::default(),
+            snippets_popover: None,
             compacting: false,
             tree: None,
             log_viewer: None,
@@ -1180,7 +1189,7 @@ impl ChatView {
 
     pub fn close_popovers(&mut self, cx: &mut Context<Self>) {
         self.close_usage(cx);
-        if self.model_picker.take().is_some() {
+        if self.model_picker.take().is_some() || self.snippets_popover.take().is_some() {
             cx.notify();
         }
     }
@@ -1959,14 +1968,22 @@ impl ChatView {
 
     fn move_slash_highlight(&mut self, delta: isize, cx: &mut Context<Self>) {
         let count = self.slash_matches(cx).len();
-        if count == 0 {
-            cx.propagate();
+        if count > 0 {
+            self.slash_highlight =
+                (self.slash_highlight as isize + delta).rem_euclid(count as isize) as usize;
+            self.slash_scroll.scroll_to_item(self.slash_highlight);
+            cx.notify();
             return;
         }
-        self.slash_highlight =
-            (self.slash_highlight as isize + delta).rem_euclid(count as isize) as usize;
-        self.slash_scroll.scroll_to_item(self.slash_highlight);
-        cx.notify();
+        let mention_count = self.mention_matches(cx).len();
+        if mention_count > 0 {
+            self.mentions.highlight = (self.mentions.highlight as isize + delta)
+                .rem_euclid(mention_count as isize) as usize;
+            self.mentions.scroll.scroll_to_item(self.mentions.highlight);
+            cx.notify();
+            return;
+        }
+        cx.propagate();
     }
 
     fn slash_up(&mut self, _: &SlashUp, _: &mut Window, cx: &mut Context<Self>) {
@@ -1978,21 +1995,31 @@ impl ChatView {
     }
 
     fn slash_complete(&mut self, _: &SlashComplete, window: &mut Window, cx: &mut Context<Self>) {
-        match self.slash_matches(cx).get(self.slash_highlight) {
-            Some(&index) => self.accept_slash(index, false, window, cx),
-            None => cx.propagate(),
+        if let Some(&index) = self.slash_matches(cx).get(self.slash_highlight) {
+            self.accept_slash(index, false, window, cx);
+        } else if let Some(&file_idx) = self.mention_matches(cx).get(self.mentions.highlight) {
+            self.accept_mention(file_idx, cx);
+        } else {
+            cx.propagate();
         }
     }
 
     fn slash_dismiss(&mut self, _: &SlashDismiss, _: &mut Window, cx: &mut Context<Self>) {
-        if self.slash_matches(cx).is_empty() {
-            cx.propagate();
+        if !self.slash_matches(cx).is_empty() {
+            self.slash_dismissed = Some(self.composer.read(cx).text());
+            self.composer
+                .update(cx, |composer, _| composer.set_vertical_passthrough(false));
+            cx.notify();
             return;
         }
-        self.slash_dismissed = Some(self.composer.read(cx).text());
-        self.composer
-            .update(cx, |composer, _| composer.set_vertical_passthrough(false));
-        cx.notify();
+        if self.mention_typed(cx).is_some() {
+            self.mentions.dismissed = Some(self.composer.read(cx).text().to_string());
+            self.composer
+                .update(cx, |composer, _| composer.set_vertical_passthrough(false));
+            cx.notify();
+            return;
+        }
+        cx.propagate();
     }
 
     /// Enter on a menu entry runs app commands whose arguments are optional;
@@ -2997,7 +3024,10 @@ impl Render for ChatView {
                 .child(content)
                 .into_any_element()
         } else {
+            let scrolled_up = !self.rows.is_empty()
+                && self.list_state.logical_scroll_top().item_ix < self.list_state.item_count();
             div()
+                .relative()
                 .flex_1()
                 .min_h(px(0.))
                 .child(
@@ -3007,6 +3037,45 @@ impl Render for ChatView {
                     )
                     .size_full(),
                 )
+                .when(scrolled_up, |container| {
+                    let jump_bg = colors.elevated_surface_background.opacity(0.92);
+                    container.child(
+                        h_flex()
+                            .id("jump-to-bottom")
+                            .absolute()
+                            .bottom(px(12.))
+                            .right(px(18.))
+                            .gap(px(5.))
+                            .px(px(10.))
+                            .py(px(5.))
+                            .rounded(px(999.))
+                            .border_1()
+                            .border_color(colors.border)
+                            .bg(jump_bg)
+                            .occlude()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(colors.element_hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.list_state.scroll_to(gpui::ListOffset {
+                                    item_ix: this.list_state.item_count(),
+                                    offset_in_item: px(0.),
+                                });
+                                cx.notify();
+                            }))
+                            .child(if self.running {
+                                Spinner::new()
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Brand)
+                                    .into_any_element()
+                            } else {
+                                Icon::new(IconName::ChevronDown)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted)
+                                    .into_any_element()
+                            })
+                            .child(Label::new(t!("chat-jump-bottom")).size(LabelSize::XSmall)),
+                    )
+                })
                 .into_any_element()
         };
 

@@ -12,6 +12,7 @@
 
 mod animation;
 mod button;
+pub(crate) mod code_block;
 pub(crate) mod foil;
 pub(crate) mod glass;
 mod icon;

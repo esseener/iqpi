@@ -198,6 +198,10 @@ impl ChatView {
         let copied = self.copied.as_ref().is_some_and(|c| c.row == index);
         // 回退和另开会话会改写输入栏。有草稿时仍可用铅笔安全地编辑。
         let can_fork = self.can_fork() && self.composer.read(cx).text().is_empty();
+        let can_regen = !user
+            && self
+                .turn_user_row(index)
+                .is_some_and(|u| self.can_edit_message(u, cx));
         let turn = self
             .timeline
             .turn(index)
@@ -304,6 +308,17 @@ impl ChatView {
                         }))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.start_edit(index, window, cx)
+                        })),
+                )
+            })
+            .when(can_regen, |bar| {
+                bar.child(
+                    IconButton::new(("regen-message", index), IconName::Refresh)
+                        .icon_size(IconSize::Small)
+                        .icon_color(Color::Muted)
+                        .tooltip(Tooltip::text(t!("chat-regenerate")))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.regenerate_answer(index, window, cx)
                         })),
                 )
             })

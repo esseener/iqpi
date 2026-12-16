@@ -15,16 +15,18 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Element, ElementId, Entity, FontWeight,
-    GlobalElementId, Hsla, LayoutId, Pixels, ScrollHandle, SharedString, TextRun, Window, div, px,
+    AnyElement, App, Bounds, Element, ElementId, Entity, FontWeight, GlobalElementId, Hsla,
+    LayoutId, Pixels, ScrollHandle, SharedString, TextRun, Window, div, px,
 };
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 use crate::selectable::{SelectableText, SpanStyle, TextSelection};
 use crate::settings::Settings;
+use crate::ui::code_block::{self, CodeBlockCard};
 use crate::ui::lightbox::LightboxItem;
 use crate::ui::media::{self, InlineMediaCard};
 use crate::ui::prelude::*;
+use crate::ui::toast;
 
 /// Text plus styled byte ranges (sorted, not overlapping).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -611,8 +613,7 @@ impl Renderer<'_> {
         }
     }
 
-    /// Zed's default code block: editor background, thin border, horizontal
-    /// scrolling, and a copy button that appears on hover.
+    /// 代码块卡片：带语言与行数顶栏、换行/折叠/另存/预览开关，及 SVG 原地预览。
     fn code_block(
         &self,
         key: &str,
@@ -638,53 +639,19 @@ impl Renderer<'_> {
                         .collect()
                 })
                 .unwrap_or_default();
-        let code = text.to_string();
-        let group = SharedString::from(format!("{key}:code"));
-        let scroller = HorizontalScroll::new(
-            ElementId::Name(format!("{key}:scroll").into()),
-            SelectableText::new(key.to_string(), text.to_string(), self.selection)
-                .spans(spans)
-                .text_size(px(self.code), px(self.code_line))
-                .font_family(self.code_font.clone())
-                .no_wrap(),
-            colors.text.opacity(0.3),
-        );
-
-        div()
-            .group(group.clone())
-            .relative()
-            .w_full()
-            .min_w(px(0.))
-            .mt(if edges.first { px(0.) } else { px(8.) })
-            .mb(if edges.last { px(0.) } else { px(12.) })
-            .p(px(8.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(colors.border_variant)
-            .bg(colors.code_block_background)
-            .child(scroller)
-            .child(
-                h_flex()
-                    .absolute()
-                    .top(px(4.))
-                    .right(px(4.))
-                    .bg(colors.elevated_surface_background)
-                    .rounded(px(4.))
-                    .opacity(0.)
-                    .group_hover(group, |style| style.opacity(1.))
-                    .child(
-                        IconButton::new(
-                            ElementId::Name(format!("{key}:copy").into()),
-                            IconName::Copy,
-                        )
-                        .icon_size(IconSize::XSmall)
-                        .tooltip(Tooltip::text(t!("chat-copy-code")))
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(code.clone()))
-                        }),
-                    ),
-            )
-            .into_any_element()
+        CodeBlockCard::new(
+            key.to_string(),
+            text.to_string(),
+            language.map(str::to_string),
+            spans,
+            self.selection.clone(),
+            self.code,
+            self.code_line,
+            self.code_font.clone(),
+            if edges.first { 0. } else { 8. },
+            if edges.last { 0. } else { 12. },
+        )
+        .into_any_element()
     }
 
     /// Zed's visualization-only checkbox: a 16 px box in a 20 px slot,
@@ -824,13 +791,67 @@ impl Renderer<'_> {
                     }))
             }));
 
+        let table_group = SharedString::from(format!("{key}:tbl-group"));
+        let md_table = code_block::table_as_markdown(rows, header);
+        let tsv_table = code_block::table_as_tsv(rows);
+
         div()
+            .id(ElementId::Name(format!("{key}:tbl-wrap").into()))
+            .group(table_group.clone())
+            .relative()
             .mb(if edges.last { px(0.) } else { px(8.) })
             .child(HorizontalScroll::new(
                 ElementId::Name(format!("{key}:table").into()),
                 table,
                 colors.text.opacity(0.3),
             ))
+            .when(!md_table.is_empty(), |box_el| {
+                box_el.child(
+                    h_flex()
+                        .absolute()
+                        .top(px(4.))
+                        .right(px(4.))
+                        .gap(px(2.))
+                        .px(px(4.))
+                        .py(px(2.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(colors.border_variant)
+                        .bg(colors.elevated_surface_background.opacity(0.94))
+                        .opacity(0.)
+                        .group_hover(table_group, |s| s.opacity(1.))
+                        .child(
+                            Button::new(
+                                SharedString::from(format!("{key}:tbl-md")),
+                                t!("table-copy-md"),
+                            )
+                            .size(ButtonSize::Compact)
+                            .style(ButtonStyle::Subtle)
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    md_table.clone(),
+                                ));
+                                toast::success(t!("toast-copied"), cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(
+                            Button::new(
+                                SharedString::from(format!("{key}:tbl-tsv")),
+                                t!("table-copy-tsv"),
+                            )
+                            .size(ButtonSize::Compact)
+                            .style(ButtonStyle::Subtle)
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    tsv_table.clone(),
+                                ));
+                                toast::success(t!("toast-copied"), cx);
+                                cx.stop_propagation();
+                            }),
+                        ),
+                )
+            })
             .into_any_element()
     }
 }
@@ -848,14 +869,14 @@ fn narrowest_column(natural: Pixels, longest_word: Pixels, font_size: f32) -> Pi
 
 /// A box that scrolls its content sideways and shows a thumb under it while
 /// the content is wider than the box, so cut-off content is never a guess.
-struct HorizontalScroll {
+pub(crate) struct HorizontalScroll {
     id: ElementId,
     content: Option<AnyElement>,
     thumb: Hsla,
 }
 
 impl HorizontalScroll {
-    fn new(id: ElementId, content: impl IntoElement, thumb: Hsla) -> Self {
+    pub(crate) fn new(id: ElementId, content: impl IntoElement, thumb: Hsla) -> Self {
         Self {
             id,
             content: Some(content.into_any_element()),

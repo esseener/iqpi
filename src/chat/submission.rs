@@ -141,6 +141,10 @@ impl ChatView {
             self.accept_slash(index, true, window, cx);
             return;
         }
+        if let Some(&file_idx) = self.mention_matches(cx).get(self.mentions.highlight) {
+            self.accept_mention(file_idx, cx);
+            return;
+        }
         // 只在发送时展开附件。失败恢复时仍然使用编辑器里的标签。
         let text = self.composer.read(cx).submit_text();
         let message = text.trim();

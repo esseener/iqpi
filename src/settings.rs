@@ -124,6 +124,12 @@ pub struct WakeHotkeyStatus {
 
 impl Global for WakeHotkeyStatus {}
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptSnippet {
+    pub name: String,
+    pub content: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub theme: String,
@@ -156,6 +162,8 @@ pub struct Settings {
     pub pi_setups: Vec<PiSetup>,
     /// What is wrong with entries of `pi_setups`.
     pub pi_setup_problems: Vec<String>,
+    /// 用户保存的可复用提示词片段（便携保存在应用 settings JSONC）。
+    pub prompt_snippets: Vec<PromptSnippet>,
 }
 
 impl Default for Settings {
@@ -179,6 +187,7 @@ impl Default for Settings {
             plugin_values: serde_json::Map::new(),
             pi_setups: Vec::new(),
             pi_setup_problems: Vec::new(),
+            prompt_snippets: Vec::new(),
         }
     }
 }
@@ -285,6 +294,17 @@ impl Settings {
                 .collect(),
             pi_setups,
             pi_setup_problems,
+            prompt_snippets: value["prompt_snippets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| {
+                    let name = item["name"].as_str()?.trim().to_string();
+                    let content = item["content"].as_str()?.trim().to_string();
+                    (!name.is_empty() && !content.is_empty())
+                        .then_some(PromptSnippet { name, content })
+                })
+                .collect(),
         }
     }
 
@@ -703,6 +723,17 @@ pub fn set(cx: &mut App, key: &str, value: Value) {
     }
     cx.global_mut::<SettingsFile>().modified = None;
     reload_if_changed(cx);
+}
+
+pub fn set_prompt_snippets(snippets: &[PromptSnippet], cx: &mut App) {
+    let json = Value::Array(
+        snippets
+            .iter()
+            .filter(|s| !s.name.trim().is_empty() && !s.content.trim().is_empty())
+            .map(|s| serde_json::json!({ "name": s.name.trim(), "content": s.content }))
+            .collect(),
+    );
+    set(cx, "prompt_snippets", json);
 }
 
 fn write_setting(path: &Path, key: &str, value: &Value) -> Result<(), String> {
@@ -1225,6 +1256,25 @@ mod tests {
                 .unwrap()
                 .idle_hibernate_minutes,
             240
+        );
+    }
+
+    #[test]
+    fn prompt_snippets_round_trip_and_skip_incomplete_entries() {
+        let raw = r#"{
+            "prompt_snippets": [
+                { "name": "Code Review", "content": "Review for bugs and edge cases." },
+                { "name": "   ", "content": "ignored" },
+                { "name": "EmptyBody", "content": "" }
+            ]
+        }"#;
+        let settings = parse(raw).unwrap();
+        assert_eq!(
+            settings.prompt_snippets,
+            vec![PromptSnippet {
+                name: "Code Review".into(),
+                content: "Review for bugs and edge cases.".into(),
+            }]
         );
     }
 }
