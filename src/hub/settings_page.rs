@@ -14,7 +14,10 @@ use super::{
 };
 use crate::platform;
 use crate::sessions;
-use crate::settings::{self, BuiltinTheme, Settings, ThemeChoice, ThemeMode, VoiceMode};
+use crate::settings::{
+    self, BuiltinTheme, CloseBehavior, Settings, ThemeChoice, ThemeMode, VoiceMode,
+    WakeHotkeyStatus,
+};
 use crate::text_input::TextInput;
 use crate::ui::{pi_gui_theme, prelude::*};
 
@@ -202,6 +205,8 @@ impl HubView {
         };
         self.settings_section = section;
         page.more_categories |= section.is_secondary();
+        page.recording_hotkey = false;
+        page.hotkey_hint = None;
         page.scroll.set_offset(point(px(0.), px(0.)));
         page.wallpaper_controls.stop_drag();
         window.focus(&page.focus_handle);
@@ -703,19 +708,236 @@ impl HubView {
             ));
             if current.tray_icon {
                 out.push(row(
-                    t!("settings-close-to-tray").into(),
-                    t!("settings-close-to-tray-about").into(),
+                    t!("settings-close-behavior").into(),
+                    t!("settings-close-behavior-about").into(),
                     segmented(
-                        "close_to_tray",
+                        "close_behavior",
                         vec![
-                            (json!(true), t!("wallpaper-on"), current.close_to_tray),
-                            (json!(false), t!("wallpaper-off"), !current.close_to_tray),
+                            (
+                                json!("ask"),
+                                t!("settings-close-ask"),
+                                current.close_behavior == CloseBehavior::Ask,
+                            ),
+                            (
+                                json!("tray"),
+                                t!("settings-close-tray"),
+                                current.close_behavior == CloseBehavior::Tray,
+                            ),
+                            (
+                                json!("quit"),
+                                t!("settings-close-quit"),
+                                current.close_behavior == CloseBehavior::Quit,
+                            ),
                         ],
                         cx,
                     ),
                 ));
             }
+            out.push(self.render_wake_hotkey_row(page, &current, cx));
         }
         out
+    }
+
+    pub fn is_recording_hotkey(&self) -> bool {
+        self.settings_page
+            .as_ref()
+            .is_some_and(|p| p.recording_hotkey)
+    }
+
+    pub(super) fn capture_wake_hotkey(
+        &mut self,
+        keystroke: &gpui::Keystroke,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(page) = &mut self.settings_page else {
+            return;
+        };
+        if !page.recording_hotkey {
+            return;
+        }
+        let mods = keystroke.modifiers;
+        let plain = !mods.control && !mods.alt && !mods.shift && !mods.platform;
+        if plain && keystroke.key == "escape" {
+            page.recording_hotkey = false;
+            page.hotkey_hint = None;
+            cx.notify();
+            return;
+        }
+        if plain && matches!(keystroke.key.as_str(), "backspace" | "delete") {
+            page.recording_hotkey = false;
+            page.hotkey_hint = None;
+            page.wake_hotkey_input
+                .update(cx, |i, cx| i.set_text("", cx));
+            settings::set(cx, "wake_hotkey", json!(null));
+            cx.notify();
+            return;
+        }
+        let Some(candidate) = crate::platform::hotkey::format_gpui_keystroke(keystroke) else {
+            return;
+        };
+        match crate::platform::hotkey::parse_hotkey(&candidate) {
+            Ok(spec) => {
+                let canonical = crate::platform::hotkey::format_hotkey(spec);
+                page.recording_hotkey = false;
+                page.hotkey_hint = None;
+                page.wake_hotkey_input
+                    .update(cx, |i, cx| i.set_text(canonical.clone(), cx));
+                settings::set(cx, "wake_hotkey", json!(canonical));
+            }
+            Err(err) => {
+                page.hotkey_hint = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    #[cfg(target_os = "windows")]
+    fn commit_wake_hotkey_field(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = &mut self.settings_page else {
+            return;
+        };
+        let raw = page.wake_hotkey_input.read(cx).text().trim().to_string();
+        if raw.is_empty() {
+            page.hotkey_hint = None;
+            if Settings::get(cx).wake_hotkey.is_some() {
+                settings::set(cx, "wake_hotkey", json!(null));
+            }
+            cx.notify();
+            return;
+        }
+        match crate::platform::hotkey::parse_hotkey(&raw) {
+            Ok(spec) => {
+                let canonical = crate::platform::hotkey::format_hotkey(spec);
+                page.hotkey_hint = None;
+                page.wake_hotkey_input
+                    .update(cx, |i, cx| i.set_text(canonical.clone(), cx));
+                if Settings::get(cx).wake_hotkey.as_deref() != Some(canonical.as_str()) {
+                    settings::set(cx, "wake_hotkey", json!(canonical));
+                }
+            }
+            Err(err) => {
+                page.hotkey_hint = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    #[cfg(target_os = "windows")]
+    fn render_wake_hotkey_row(
+        &self,
+        page: &SettingsPage,
+        current: &Settings,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors.clone();
+        let status = cx.global::<WakeHotkeyStatus>().clone();
+        let input = page.wake_hotkey_input.clone();
+        let recording = page.recording_hotkey;
+
+        let controls = h_flex()
+            .flex_wrap()
+            .justify_end()
+            .gap(px(6.))
+            .child(
+                div()
+                    .w(px(164.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(if recording {
+                        colors.border_focused
+                    } else {
+                        colors.border
+                    })
+                    .bg(colors.editor_background)
+                    .key_context(SETTINGS_FIELD_CONTEXT)
+                    .on_action(cx.listener(|this, _: &crate::chat::Submit, _, cx| {
+                        this.commit_wake_hotkey_field(cx);
+                    }))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.commit_wake_hotkey_field(cx);
+                    }))
+                    .child(input.clone()),
+            )
+            .child(
+                Button::new(
+                    "wake-hotkey-record",
+                    if recording {
+                        t!("settings-hotkey-recording")
+                    } else {
+                        t!("settings-hotkey-record")
+                    },
+                )
+                .size(ButtonSize::Compact)
+                .style(if recording {
+                    ButtonStyle::Filled
+                } else {
+                    ButtonStyle::Subtle
+                })
+                .toggle_state(recording)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if let Some(page) = &mut this.settings_page {
+                        page.recording_hotkey = !page.recording_hotkey;
+                        page.hotkey_hint = None;
+                        if page.recording_hotkey {
+                            window.focus(&page.focus_handle);
+                        }
+                        cx.notify();
+                    }
+                })),
+            )
+            .when(current.wake_hotkey.is_some(), |row| {
+                row.child(
+                    Button::new("wake-hotkey-clear", t!("settings-hotkey-clear"))
+                        .size(ButtonSize::Compact)
+                        .style(ButtonStyle::Subtle)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(page) = &mut this.settings_page {
+                                page.recording_hotkey = false;
+                                page.hotkey_hint = None;
+                            }
+                            input.update(cx, |i, cx| i.set_text("", cx));
+                            settings::set(cx, "wake_hotkey", json!(null));
+                            cx.notify();
+                        })),
+                )
+            });
+
+        let note = if let Some(hint) = &page.hotkey_hint {
+            Some(
+                Label::new(hint.clone())
+                    .size(LabelSize::XSmall)
+                    .color(Color::Warning)
+                    .into_any_element(),
+            )
+        } else if let Some(err) = &status.error {
+            Some(
+                Label::new(err.clone())
+                    .size(LabelSize::XSmall)
+                    .color(Color::Error)
+                    .into_any_element(),
+            )
+        } else {
+            status.registered.as_ref().map(|key| {
+                h_flex()
+                    .gap(px(6.))
+                    .child(Indicator::dot(Color::Success))
+                    .child(
+                        Label::new(t!("settings-hotkey-active", key = key))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .into_any_element()
+            })
+        };
+
+        v_flex()
+            .gap(px(4.))
+            .child(super::wallpaper_page::borderless_row(
+                t!("settings-wake-hotkey"),
+                t!("settings-wake-hotkey-about"),
+                controls.into_any_element(),
+            ))
+            .children(note)
+            .into_any_element()
     }
 }

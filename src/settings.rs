@@ -56,9 +56,11 @@ const DEFAULT_FILE: &str = r#"// iqpi settings.
   // 只对本应用中新建或重载的会话追加个人助理口吻。已有自定义提示参数优先。
   "assistant_voice": true,
   "pi_update_reminders": true,
-  // Windows 任务栏右下角托盘图标；开启 close_to_tray 后点关闭会最小化到托盘。
+  // Windows 任务栏右下角托盘图标；close_behavior 可选 "ask"（每次询问）/"tray"（直接最小化到托盘）/"quit"（直接退出）。
   "tray_icon": true,
-  "close_to_tray": false,
+  "close_behavior": "ask",
+  // 可选：Windows 全局唤醒/隐藏窗口快捷键（如 "F3"、"Ctrl+X"、"Alt+Space"）。
+  // "wake_hotkey": "Alt+Space",
   // 可选：iqpi 外壳下载加速镜像前缀（仅 HTTPS，如 "https://ghfast.top"）；留空时优先直连并在失败时自动回退。
   // "app_update_mirror": "https://ghfast.top",
   // 后台非活跃会话空闲 N 分钟后自动释放 Pi 子进程以节省内存（0 为关闭，默认 10 分钟）。
@@ -106,6 +108,22 @@ pub enum VoiceMode {
     Custom,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CloseBehavior {
+    #[default]
+    Ask,
+    Tray,
+    Quit,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WakeHotkeyStatus {
+    pub registered: Option<String>,
+    pub error: Option<String>,
+}
+
+impl Global for WakeHotkeyStatus {}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub theme: String,
@@ -117,8 +135,10 @@ pub struct Settings {
     pub pi_update_reminders: bool,
     /// Windows 任务栏系统托盘小图标开关（默认开启）。
     pub tray_icon: bool,
-    /// 点击窗口关闭按钮时最小化到系统托盘而非直接退出（默认关闭）。
-    pub close_to_tray: bool,
+    /// Windows 点击窗口关闭按钮时的行为：每次询问、最小化到托盘或直接退出。
+    pub close_behavior: CloseBehavior,
+    /// Windows 全局唤醒/隐藏快捷键（如 `"F3"`、`"Ctrl+Alt+P"`）。
+    pub wake_hotkey: Option<String>,
     /// 可选的 iqpi 外壳更新镜像前缀（仅接受 HTTPS URL）。
     pub app_update_mirror: Option<String>,
     /// 后台空闲会话自动休眠分钟数（0 表示关闭，上限 240 分钟）。
@@ -147,7 +167,8 @@ impl Default for Settings {
             assistant_prompt: String::new(),
             pi_update_reminders: true,
             tray_icon: true,
-            close_to_tray: false,
+            close_behavior: CloseBehavior::Ask,
+            wake_hotkey: None,
             app_update_mirror: None,
             idle_hibernate_minutes: 10,
             ui_font_family: ".SystemUIFont".into(),
@@ -221,9 +242,18 @@ impl Settings {
                 .as_bool()
                 .unwrap_or(defaults.pi_update_reminders),
             tray_icon: value["tray_icon"].as_bool().unwrap_or(defaults.tray_icon),
-            close_to_tray: value["close_to_tray"]
-                .as_bool()
-                .unwrap_or(defaults.close_to_tray),
+            close_behavior: match value["close_behavior"].as_str().map(str::trim) {
+                Some(s) if s.eq_ignore_ascii_case("tray") => CloseBehavior::Tray,
+                Some(s) if s.eq_ignore_ascii_case("quit") => CloseBehavior::Quit,
+                Some(s) if s.eq_ignore_ascii_case("ask") => CloseBehavior::Ask,
+                _ if value["close_to_tray"].as_bool() == Some(true) => CloseBehavior::Tray,
+                _ => defaults.close_behavior,
+            },
+            wake_hotkey: value["wake_hotkey"]
+                .as_str()
+                .map(str::trim)
+                .filter(|key| !key.is_empty())
+                .map(str::to_string),
             app_update_mirror: value["app_update_mirror"]
                 .as_str()
                 .map(str::trim)
@@ -926,6 +956,28 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&with_prompt).unwrap()["custom"],
             "keep"
+        );
+    }
+
+    #[test]
+    fn close_behavior_and_wake_hotkey_round_trip() {
+        assert_eq!(parse("{}").unwrap().close_behavior, CloseBehavior::Ask);
+        assert_eq!(
+            parse(r#"{"close_to_tray": true}"#).unwrap().close_behavior,
+            CloseBehavior::Tray
+        );
+        assert_eq!(
+            parse(r#"{"close_behavior": "quit", "wake_hotkey": " F3 "}"#)
+                .unwrap()
+                .close_behavior,
+            CloseBehavior::Quit
+        );
+        assert_eq!(
+            parse(r#"{"wake_hotkey": " F3 "}"#)
+                .unwrap()
+                .wake_hotkey
+                .as_deref(),
+            Some("F3")
         );
     }
 

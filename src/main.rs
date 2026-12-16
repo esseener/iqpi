@@ -73,6 +73,66 @@ struct GlobalTray(Option<platform::tray::TrayIcon>);
 impl gpui::Global for GlobalTray {}
 
 #[cfg(target_os = "windows")]
+#[derive(Default)]
+struct GlobalWakeHotkey {
+    initialized: bool,
+    current: Option<String>,
+    handle: Option<platform::hotkey::GlobalHotkey>,
+}
+
+#[cfg(target_os = "windows")]
+impl gpui::Global for GlobalWakeHotkey {}
+
+#[cfg(target_os = "windows")]
+fn sync_wake_hotkey(
+    desired: Option<String>,
+    tx: &futures::channel::mpsc::UnboundedSender<platform::hotkey::HotkeyCommand>,
+    cx: &mut App,
+) {
+    if !cx.has_global::<GlobalWakeHotkey>() {
+        return;
+    }
+    {
+        let state = cx.global::<GlobalWakeHotkey>();
+        if state.initialized && state.current == desired {
+            return;
+        }
+    }
+    cx.global_mut::<GlobalWakeHotkey>().handle = None;
+    let status = match desired.as_deref() {
+        None => settings::WakeHotkeyStatus::default(),
+        Some(raw) => match platform::hotkey::parse_hotkey(raw) {
+            Err(error) => settings::WakeHotkeyStatus {
+                registered: None,
+                error: Some(error),
+            },
+            Ok(spec) => {
+                let canonical = platform::hotkey::format_hotkey(spec);
+                match platform::hotkey::GlobalHotkey::spawn(spec, tx.clone()) {
+                    Ok(handle) => {
+                        cx.global_mut::<GlobalWakeHotkey>().handle = Some(handle);
+                        settings::WakeHotkeyStatus {
+                            registered: Some(canonical),
+                            error: None,
+                        }
+                    }
+                    Err(error) => settings::WakeHotkeyStatus {
+                        registered: None,
+                        error: Some(error),
+                    },
+                }
+            }
+        },
+    };
+    {
+        let state = cx.global_mut::<GlobalWakeHotkey>();
+        state.initialized = true;
+        state.current = desired;
+    }
+    cx.set_global(status);
+}
+
+#[cfg(target_os = "windows")]
 fn tray_labels() -> platform::tray::TrayLabels {
     platform::tray::TrayLabels {
         show: t!("tray-show"),
@@ -180,6 +240,7 @@ fn main() {
             });
         });
         updater::AutoUpdater::init(cx);
+        cx.set_global(settings::WakeHotkeyStatus::default());
         cx.set_menus(app_menus());
         // The menus are in the language of the interface.
         cx.observe_global::<i18n::UserLanguages>(|cx| {
@@ -197,6 +258,9 @@ fn main() {
             if cx.has_global::<GlobalTray>() {
                 cx.global_mut::<GlobalTray>().0 = None;
             }
+            if cx.has_global::<GlobalWakeHotkey>() {
+                cx.global_mut::<GlobalWakeHotkey>().handle = None;
+            }
             async {}
         })
         .detach();
@@ -205,6 +269,10 @@ fn main() {
                 #[cfg(target_os = "windows")]
                 if cx.has_global::<GlobalTray>() {
                     cx.global_mut::<GlobalTray>().0 = None;
+                }
+                #[cfg(target_os = "windows")]
+                if cx.has_global::<GlobalWakeHotkey>() {
+                    cx.global_mut::<GlobalWakeHotkey>().handle = None;
                 }
                 cx.quit();
             }
@@ -283,7 +351,17 @@ fn main() {
                 None
             };
             cx.set_global(GlobalTray(initial_tray));
+            let (hotkey_tx, mut hotkey_rx) =
+                futures::channel::mpsc::unbounded::<platform::hotkey::HotkeyCommand>();
+            cx.set_global(GlobalWakeHotkey::default());
+            sync_wake_hotkey(
+                settings::Settings::get(cx).wake_hotkey.clone(),
+                &hotkey_tx,
+                cx,
+            );
             cx.observe_global::<settings::Settings>(move |cx| {
+                let want_hotkey = settings::Settings::get(cx).wake_hotkey.clone();
+                sync_wake_hotkey(want_hotkey, &hotkey_tx, cx);
                 let want = settings::Settings::get(cx).tray_icon;
                 let has = cx.has_global::<GlobalTray>() && cx.global::<GlobalTray>().0.is_some();
                 if want && !has {
@@ -331,6 +409,35 @@ fn main() {
                             window.activate_window();
                             cx.activate(true);
                             view.request_quit(window, cx);
+                        }
+                    });
+                    if keep.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            cx.spawn(async move |cx| {
+                while let Some(command) = hotkey_rx.next().await {
+                    let keep = window.update(cx, |view, window, cx| match command {
+                        platform::hotkey::HotkeyCommand::ToggleWindow => {
+                            if view.is_recording_hotkey() {
+                                return;
+                            }
+                            if platform::is_window_visible(window) && window.is_window_active() {
+                                if settings::Settings::get(cx).tray_icon
+                                    && platform::tray::is_running()
+                                {
+                                    platform::hide_window(window);
+                                } else {
+                                    window.minimize_window();
+                                }
+                            } else {
+                                platform::show_window(window);
+                                window.activate_window();
+                                cx.activate(true);
+                                view.poll_visible_profile(cx);
+                            }
                         }
                     });
                     if keep.is_err() {

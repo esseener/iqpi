@@ -12,6 +12,7 @@
 use gpui::Window;
 
 pub(crate) mod clipboard;
+pub(crate) mod hotkey;
 #[cfg(target_os = "windows")]
 pub(crate) mod tray;
 

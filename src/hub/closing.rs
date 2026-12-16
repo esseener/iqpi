@@ -102,16 +102,64 @@ impl HubView {
         let hub = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             #[cfg(target_os = "windows")]
-            if Settings::get(cx).tray_icon
-                && Settings::get(cx).close_to_tray
-                && crate::platform::tray::is_running()
-            {
-                crate::platform::hide_window(window);
-                return false;
+            if Settings::get(cx).tray_icon && crate::platform::tray::is_running() {
+                match Settings::get(cx).close_behavior {
+                    crate::settings::CloseBehavior::Tray => {
+                        crate::platform::hide_window(window);
+                        return false;
+                    }
+                    crate::settings::CloseBehavior::Ask => {
+                        hub.update(cx, |hub, cx| hub.prompt_close_to_tray(window, cx))
+                            .ok();
+                        return false;
+                    }
+                    crate::settings::CloseBehavior::Quit => {}
+                }
             }
             hub.update(cx, |hub, cx| hub.can_close_now(&Target::Quit, window, cx))
                 .unwrap_or(true)
         });
+    }
+
+    #[cfg(target_os = "windows")]
+    fn prompt_close_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirming_close || crate::ui::prompt::is_active(&window.context_stack()) {
+            return;
+        }
+        self.confirming_close = true;
+        let actions = [
+            gpui::PromptButton::ok(t!("close-tray-hide")),
+            gpui::PromptButton::new(t!("close-tray-always-hide")),
+            gpui::PromptButton::new(t!("close-tray-quit")),
+            gpui::PromptButton::cancel(t!("hub-cancel")),
+        ];
+        let answer = window.prompt(
+            gpui::PromptLevel::Info,
+            &t!("close-tray-prompt-title"),
+            Some(&t!("close-tray-prompt-about")),
+            &actions,
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let choice = answer.await.ok();
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.confirming_close = false;
+                match choice {
+                    Some(0) => {
+                        crate::platform::hide_window(window);
+                    }
+                    Some(1) => {
+                        crate::settings::set(cx, "close_behavior", serde_json::json!("tray"));
+                        crate::platform::hide_window(window);
+                    }
+                    Some(2) => {
+                        this.request_quit(window, cx);
+                    }
+                    _ => cx.notify(),
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {

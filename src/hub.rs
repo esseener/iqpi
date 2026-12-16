@@ -142,6 +142,12 @@ pub fn bind_keys(cx: &mut App) {
         let Some(Some(hub)) = window.root::<HubView>() else {
             return;
         };
+        if hub.read(cx).is_recording_hotkey() {
+            window.prevent_default();
+            cx.stop_propagation();
+            hub.update(cx, |hub, cx| hub.capture_wake_hotkey(&event.keystroke, cx));
+            return;
+        }
         if hub.read(cx).sidebar.accepts_undo()
             && hub.update(cx, |hub, cx| {
                 hub.sidebar_undo_keys(&event.keystroke, window, cx)
@@ -343,6 +349,9 @@ struct SettingsPage {
     code_font: Entity<TextInput>,
     pub(in crate::hub) app_update_mirror: Entity<TextInput>,
     pub(in crate::hub) assistant_prompt: Entity<TextInput>,
+    pub(in crate::hub) wake_hotkey_input: Entity<TextInput>,
+    pub(in crate::hub) recording_hotkey: bool,
+    pub(in crate::hub) hotkey_hint: Option<String>,
     /// Text and number fields of plugin settings, by settings.json key.
     plugin_fields: std::collections::HashMap<String, Entity<TextInput>>,
     /// The fields of each setup, by setup name and field.
@@ -589,6 +598,10 @@ impl HubView {
                     (
                         page.assistant_prompt.clone(),
                         settings.assistant_prompt.clone().into(),
+                    ),
+                    (
+                        page.wake_hotkey_input.clone(),
+                        settings.wake_hotkey.clone().unwrap_or_default().into(),
                     ),
                 ] {
                     input.update(cx, |input, cx| {
@@ -3079,6 +3092,13 @@ impl HubView {
                     input.set_text(settings.assistant_prompt.clone(), cx);
                     input
                 }),
+                wake_hotkey_input: cx.new(|cx| {
+                    let mut input = TextInput::single_line("F3 / Ctrl+X / Alt+Space", cx);
+                    input.set_text(settings.wake_hotkey.clone().unwrap_or_default(), cx);
+                    input
+                }),
+                recording_hotkey: false,
+                hotkey_hint: None,
                 plugin_fields: Default::default(),
                 setup_fields: Default::default(),
                 wallpaper_controls: wallpaper_controls::WallpaperControls::new(cx),
