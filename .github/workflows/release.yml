@@ -43,13 +43,21 @@ jobs:
 
       - name: Build Windows portable zip and release metadata
         shell: pwsh
+        env:
+          WINDOWS_SIGN_CERT_PFX: ${{ secrets.WINDOWS_SIGN_CERT_PFX }}
+          WINDOWS_SIGN_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGN_CERT_PASSWORD }}
+          WINDOWS_SIGN_TIMESTAMP_URL: ${{ secrets.WINDOWS_SIGN_TIMESTAMP_URL }}
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_CERT_PFX)) {
+            Write-Output "Notice: WINDOWS_SIGN_CERT_PFX secret not set; publishing unsigned portable build."
+          }
           pwsh -File script/bundle-windows.ps1
           $zip = Get-Item "target/release/iqpi-$($env:VERSION)-*-windows.zip" | Select-Object -First 1
           if (-not $zip) { throw "Windows portable zip not found" }
           $hash = (Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $($zip.Name)" | Set-Content -LiteralPath "target/release/SHA256SUMS.txt" -Encoding ascii
           & "target/release/iqpi.exe" --pi-compat | Set-Content -LiteralPath "target/release/pi-compat.json" -Encoding utf8
+          Copy-Item -LiteralPath "script/install-windows.ps1" -Destination "target/release/install-iqpi.ps1" -Force
           "ASSET=$($zip.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Publish GitHub Release
@@ -63,9 +71,9 @@ jobs:
           gh release view $tag *> $null
           if ($LASTEXITCODE -ne 0) { $exists = $false }
           if ($exists) {
-            gh release upload $tag $env:ASSET target/release/SHA256SUMS.txt target/release/pi-compat.json --clobber
+            gh release upload $tag $env:ASSET target/release/SHA256SUMS.txt target/release/pi-compat.json target/release/install-iqpi.ps1 --clobber
           } else {
-            gh release create $tag $env:ASSET target/release/SHA256SUMS.txt target/release/pi-compat.json `
+            gh release create $tag $env:ASSET target/release/SHA256SUMS.txt target/release/pi-compat.json target/release/install-iqpi.ps1 `
               --title "iqpi $($env:VERSION)" `
               --generate-notes
           }

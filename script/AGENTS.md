@@ -6,7 +6,8 @@
 - `brand-icons.rs` 生成并校验应用图标、站点箔面和分享图。
 - `bundle-linux.sh` 从 iqpi 构建 Linux 包。保留桌面入口与图标名。
 - `bundle-pi-offline.ps1` 校验原始下载，按固定顺序写出离线安装包。
-- `bundle-windows.ps1` 只归档程序、许可和空 data 目录。沿用终端 Pi。
+- `bundle-windows.ps1` 只归档程序、许可和空 data 目录。配置证书环境变量时打包前自动 Authenticode 签名。
+- `install-windows.ps1` 免管理员轻量安装到用户目录，创建桌面与开始菜单图标及系统卸载项，保留 data 目录。
 - `bundle.sh` 从 iqpi 构建 macOS 应用。保留包内程序名。
 - `changelog-template.html` 提供更新日志页面布局。
 - `changelog.py` 从提交信息提取发行变更。
