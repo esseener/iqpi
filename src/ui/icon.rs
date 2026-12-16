@@ -355,14 +355,19 @@ mod tests {
             for index in [0, side - 1, (side - 1) * side, side * side - 1] {
                 assert_eq!(bytes[index * 4 + 3], 0, "{side}px 头像四角应透明");
             }
-            // 两笔中间和外面都应透出玻璃。黑圆底会遮住中间的空白。
-            let gap = bytes[((side / 2) * side + side / 2) * 4 + 3];
-            // 20px 时左右两笔之间只剩约 1px，边缘在中缝有部分覆盖。
+            assert_eq!(bytes[(side / 2) * 4 + 3], 0, "{side}px 顶部中点应透明");
+            // 鼻头居于正中且保持不透明朱红；眼眶大块镂空在大尺寸下应透出背景。
+            let nose = &bytes[((side * 55 / 100) * side + side / 2) * 4..][..4];
             assert!(
-                gap < 80 && (side < 40 || gap < 10),
-                "{side}px 中缝透明度异常 {gap}"
+                nose[3] >= 200 && nose[2] > nose[1].max(nose[0]),
+                "{side}px 鼻头色彩或透明度异常 {nose:?}"
             );
-            assert_eq!(bytes[(side + side / 2) * 4 + 3], 0);
+            if side >= 40 {
+                for eye_x in [side * 28 / 100, side * 72 / 100] {
+                    let eye_alpha = bytes[((side * 34 / 100) * side + eye_x) * 4 + 3];
+                    assert!(eye_alpha < 32, "{side}px 眼眶镂空未透明 {eye_alpha}");
+                }
+            }
             let mut red = [false; 2];
             let (mut left, mut right, mut top, mut bottom) = (side, 0, side, 0);
             for (i, bgra) in bytes.chunks_exact(4).enumerate() {
@@ -377,12 +382,19 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(red, [true, true], "{side}px 两侧红点应完整");
+            assert_eq!(red, [true, true], "{side}px 两侧红饰应完整");
             assert!(right - left > side * 4 / 5);
+            let width = right - left + 1;
             let height = bottom - top + 1;
-            let expected = 0.64 * side as f32;
+            let ratio = height as f32 / width as f32;
+            let min_ratio = if side >= 32 { 0.88 } else { 0.84 };
+            let max_ratio = if side >= 32 { 0.98 } else { 1.02 };
             assert!(
-                (height as f32 - expected).abs() <= 2.,
+                (min_ratio..=max_ratio).contains(&ratio),
+                "{side}px 比例异常 {ratio} ({height} / {width})"
+            );
+            assert!(
+                (height as f32 - 0.86 * side as f32).abs() <= 2.5,
                 "{side}px 高度异常 {height}"
             );
             assert!(

@@ -1,13 +1,13 @@
-//! [INPUT]: 用户提供的金箔笔触和红点原图。四边留白不等。
-//! [OUTPUT]: 金色笔触居中，保持原宽并拉高 10%。两枚红点保持圆形。
-//! [POS]: 构建头像和导出图标共用同一份定位数据。
+//! [INPUT]: 1024 像素以上的方形小丑徽章原图（深灰板岩底面）。
+//! [OUTPUT]: 保持 1:1 比例居中的线性光徽章，以及连通域去背透明通道。
+//! [POS]: 构建头像和导出各平台图标共用同一份前景定位与去背规则。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
+
+use std::collections::VecDeque;
 
 use image::{DynamicImage, ImageBuffer, Rgb};
 
 pub type LinearLogo = ImageBuffer<Rgb<u16>, Vec<u16>>;
-
-const HEIGHT_PERCENT: u32 = 110;
 
 #[derive(Clone, Copy)]
 struct InkBounds {
@@ -24,20 +24,12 @@ impl InkBounds {
         self.top = self.top.min(y);
         self.bottom = self.bottom.max(y);
     }
+}
 
-    // 红点中心跟随脸形移动。只在点的局部抵消纵向放大，保留原有圆度。
-    fn dot_y(self, x: u32, y: u32, stretch: f32) -> u32 {
-        if self.left >= self.right
-            || x + 4 < self.left
-            || x > self.right + 4
-            || y + 4 < self.top
-            || y > self.bottom + 4
-        {
-            return y;
-        }
-        let center = (self.top + self.bottom) as f32 * 0.5;
-        (center + (y as f32 - center) * stretch).round() as u32
-    }
+pub fn is_foreground([r, g, b]: [u8; 3]) -> bool {
+    let mx = r.max(g).max(b);
+    let mn = r.min(g).min(b);
+    mx > 120 || mx - mn > 26
 }
 
 pub fn centered(source: DynamicImage) -> LinearLogo {
@@ -48,15 +40,9 @@ pub fn centered(source: DynamicImage) -> LinearLogo {
         right: 0,
         bottom: 0,
     };
-    let mut dots = [ink; 2];
-    let half = |x| usize::from(x >= source.width() / 2);
-    // 忽略近黑噪点。线性光缩放让 16～32 像素的细线不至于消失。
     for (x, y, pixel) in source.enumerate_pixels() {
-        if pixel[0] > 90 && pixel[0].saturating_sub(pixel[2]) > 25 {
+        if is_foreground(pixel.0) {
             ink.include(x, y);
-            if pixel[0] / 2 > pixel[1].max(pixel[2]) {
-                dots[half(x)].include(x, y);
-            }
         }
     }
     let InkBounds {
@@ -65,24 +51,114 @@ pub fn centered(source: DynamicImage) -> LinearLogo {
         right,
         bottom,
     } = ink;
-    assert!(right > left && bottom > top, "找不到金色轮廓");
+    assert!(right > left && bottom > top, "找不到徽章轮廓");
     let extent = (right - left + 1).max(bottom - top + 1);
-    // 以笔触中线定位，窄边留出抗锯齿余量。方形图标保留原纸面。
-    let side = extent + 2 * (extent / 48);
-    // 收窄纵向取景范围，后续直接缩放到方形。图标尺寸和横向留白保持不变。
-    let height = (side * 100)
-        .div_ceil(HEIGHT_PERCENT)
-        .max(bottom - top + 1 + 2 * (extent / 48));
+    let side = extent + 2 * (extent / 24);
     let start = |lo: u32, hi: u32, span: u32| (i64::from(lo + hi + 1) - i64::from(span)) / 2;
-    let (x0, y0) = (start(left, right, side), start(top, bottom, height));
+    let (x0, y0) = (start(left, right, side), start(top, bottom, side));
     let at = |v: i64, bound: u32| v.clamp(0, i64::from(bound) - 1) as u32;
-    let stretch = side as f32 / height as f32;
-    // 深色纸面也用 16 位保存。提前量化到 8 位会在暗部留下黑斑。
-    LinearLogo::from_fn(side, height, |x, y| {
+    // 深色背景和过渡阴影也以 16 位线性光保存，避免缩放产生暗部色带。
+    LinearLogo::from_fn(side, side, |x, y| {
         let x = at(x0 + i64::from(x), source.width());
         let y = at(y0 + i64::from(y), source.height());
-        let y = dots[half(x)].dot_y(x, y, stretch).min(source.height() - 1);
         let pixel = source.get_pixel(x, y);
         Rgb(pixel.0.map(|v| u16::from(v).pow(2)))
     })
+}
+
+#[allow(dead_code)]
+pub fn cutout_alpha(logo: &LinearLogo) -> Vec<u8> {
+    let (w, h) = (logo.width() as usize, logo.height() as usize);
+    let total = w * h;
+    let mut srgb = Vec::with_capacity(total);
+    let mut slate = Vec::with_capacity(total);
+    for pixel in logo.pixels() {
+        let rgb = pixel
+            .0
+            .map(|v| f32::from(v).sqrt().round().clamp(0., 255.) as u8);
+        let [r, g, b] = rgb;
+        let mx = r.max(g).max(b);
+        let mn = r.min(g).min(b);
+        let is_navy = b > r.saturating_add(20);
+        slate.push(!is_navy && mx <= 116 && mx - mn <= 24);
+        srgb.push(rgb);
+    }
+
+    let mut visited = vec![false; total];
+    let mut bg = vec![false; total];
+    let mut queue = VecDeque::new();
+    let mut component = Vec::new();
+    for start in 0..total {
+        if !slate[start] || visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        queue.clear();
+        component.clear();
+        queue.push_back(start);
+        let mut touches_border = false;
+        while let Some(cur) = queue.pop_front() {
+            component.push(cur);
+            let (x, y) = (cur % w, cur / w);
+            if x == 0 || y == 0 || x + 1 == w || y + 1 == h {
+                touches_border = true;
+            }
+            for nb in [
+                (x > 0).then(|| cur - 1),
+                (x + 1 < w).then(|| cur + 1),
+                (y > 0).then(|| cur - w),
+                (y + 1 < h).then(|| cur + w),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if slate[nb] && !visited[nb] {
+                    visited[nb] = true;
+                    queue.push_back(nb);
+                }
+            }
+        }
+        // 外围和帽檐/眼眶等大块镂空区域透明，内部深蓝菱形和暗缝保持不透明。
+        if touches_border || component.len() >= 1000 {
+            for &idx in &component {
+                bg[idx] = true;
+            }
+        }
+    }
+
+    let mut alpha = vec![255u8; total];
+    for i in 0..total {
+        if bg[i] {
+            alpha[i] = 0;
+            continue;
+        }
+        let (x, y) = (i % w, i / w);
+        let mut touches_bg = false;
+        for dy in -1isize..=1 {
+            let ny = y as isize + dy;
+            if ny < 0 || ny >= h as isize {
+                continue;
+            }
+            for dx in -1isize..=1 {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let nx = x as isize + dx;
+                if nx >= 0 && nx < w as isize && bg[ny as usize * w + nx as usize] {
+                    touches_bg = true;
+                    break;
+                }
+            }
+            if touches_bg {
+                break;
+            }
+        }
+        if touches_bg {
+            let [r, g, b] = srgb[i];
+            let mx = r.max(g).max(b);
+            let mn = r.min(g).min(b);
+            alpha[i] = ((i32::from(mx) - 48).max(i32::from(mx - mn) * 4 - 60)).clamp(0, 255) as u8;
+        }
+    }
+    alpha
 }

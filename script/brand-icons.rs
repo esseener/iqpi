@@ -1,5 +1,5 @@
-//! [INPUT]: 金箔红点原图、构建期箔面纹理、brand-frame 轮廓定位。
-//! [OUTPUT]: 按统一纵横比生成桌面图标、站点标记及预览。校验箔面。
+//! [INPUT]: 小丑徽章原图、构建期箔面纹理、brand-frame 轮廓定位。
+//! [OUTPUT]: 按 1:1 比例生成桌面图标、站点标记及分享图。校验箔面。
 //! [POS]: 只在维护图标时运行。正常启动直接读取编译好的资源。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -64,22 +64,21 @@ fn web_foil() -> image::ImageResult<Vec<u8>> {
 }
 
 fn share_card(source: &brand_frame::LinearLogo) -> image::ImageResult<Vec<u8>> {
-    // 站点分享图为 2:1。裁去上下留白，左右延用纸面，保留完整笔触。
-    let logo = imageops::resize(source, 800, 800, imageops::FilterType::Lanczos3);
+    // 站点分享图为 2:1。完整徽章居中缩放至 600px，外围柔和过渡至深灰板岩底色。
+    let logo = imageops::resize(source, 600, 600, imageops::FilterType::Lanczos3);
+    let backdrop = [30u16 * 30, 31 * 31, 30 * 30];
     let card = image::RgbImage::from_fn(1280, 640, |x, y| {
-        let u = x.saturating_sub(240).min(799);
-        let distance = x.abs_diff(u + 240);
-        let edge = logo.get_pixel(u, y + 80).0;
+        let u = x.saturating_sub(340).min(599);
+        let v = y.saturating_sub(20).min(599);
+        let distance = x.abs_diff(u + 340).max(y.abs_diff(v + 20));
+        let edge = logo.get_pixel(u, v).0;
         let pixel = if distance == 0 {
             edge
         } else {
-            // 只在左右留白混合纸纹。延伸处的明暗在边界保持连续。
-            let paper = logo
-                .get_pixel(y + 80, if x < 240 { x / 2 } else { 799 - (x - 1040) / 2 })
-                .0;
-            let t = distance.min(80);
+            let t = (distance as f32 / 96.).clamp(0., 1.);
+            let blend = t * t * (3. - 2. * t);
             std::array::from_fn(|i| {
-                ((u32::from(edge[i]) * (80 - t) + u32::from(paper[i]) * t) / 80) as u16
+                (f32::from(edge[i]) * (1. - blend) + f32::from(backdrop[i]) * blend).round() as u16
             })
         };
         image::Rgb(pixel.map(|v| f32::from(v).sqrt().round() as u8))
@@ -200,11 +199,11 @@ mod tests {
     fn square_icon_centers_the_silhouette_not_the_original_black_margins() {
         let icon = image::load_from_memory(include_bytes!("../resources/linux/pi-gpui.png"))
             .unwrap()
-            .into_luma8();
+            .into_rgba8();
         let (w, h) = icon.dimensions();
         let (mut left, mut right, mut top, mut bottom) = (w, 0, h, 0);
         for (x, y, pixel) in icon.enumerate_pixels() {
-            if pixel[0] >= 70 {
+            if pixel[3] >= 128 && brand_frame::is_foreground([pixel[0], pixel[1], pixel[2]]) {
                 left = left.min(x);
                 top = top.min(y);
                 right = right.max(x);
@@ -212,12 +211,12 @@ mod tests {
             }
         }
         assert!(right > left && bottom > top);
-        assert!(left.abs_diff(w - right - 1) <= 1);
-        assert!(top.abs_diff(h - bottom - 1) <= 1);
-        // 轮廓高宽比由约 0.60 提至 0.66。外框仍为正方形。
+        assert!(left.abs_diff(w - right - 1) <= 2);
+        assert!(top.abs_diff(h - bottom - 1) <= 2);
+        // 保持小丑徽章原本 1:1 比例（约 0.93），四周仅留均衡抗锯齿边距。
         let ratio = (bottom - top + 1) as f32 / (right - left + 1) as f32;
-        assert!((0.655..=0.675).contains(&ratio), "图案高宽比 {ratio}");
-        assert!(left < w / 32 && top > h / 8);
+        assert!((0.91..=0.95).contains(&ratio), "图案高宽比 {ratio}");
+        assert!(left < w / 16 && top > h / 20);
     }
 
     fn check_png(bytes: &[u8], side: u32) {
@@ -246,14 +245,19 @@ mod tests {
     }
 
     #[test]
-    fn taller_mark_preserves_round_cheeks() {
+    fn jester_emblem_keeps_both_round_orbs() {
         let icon = image::load_from_memory(include_bytes!("../resources/linux/pi-gpui.png"))
             .unwrap()
             .into_rgb8();
-        for half in 0..2 {
-            let (mut left, mut top, mut right, mut bottom) = (512, 512, 0, 0);
+        let (w, h) = icon.dimensions();
+        for (x_min, x_max) in [(0, w / 6), (w * 5 / 6, w)] {
+            let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
             for (x, y, p) in icon.enumerate_pixels() {
-                if x / 256 == half && p[0] > 98 && p[0] / 2 > p[1].max(p[2]) {
+                if (x_min..x_max).contains(&x)
+                    && (h * 48 / 100..h * 58 / 100).contains(&y)
+                    && p[0] > 98
+                    && p[0] / 2 > p[1].max(p[2])
+                {
                     left = left.min(x);
                     top = top.min(y);
                     right = right.max(x);
@@ -261,7 +265,12 @@ mod tests {
                 }
             }
             assert!(right > left && bottom > top);
-            assert!((right - left).abs_diff(bottom - top) <= 1);
+            assert!(
+                (right - left).abs_diff(bottom - top) <= 3,
+                "orb aspect mismatch: {}x{}",
+                right - left + 1,
+                bottom - top + 1
+            );
         }
     }
 
@@ -298,6 +307,8 @@ mod tests {
             .unwrap()
             .into_rgb8();
         assert_eq!(card.dimensions(), (1280, 640));
+        assert!(!brand_frame::is_foreground(card.get_pixel(640, 4).0));
+        assert!(!brand_frame::is_foreground(card.get_pixel(640, 635).0));
         for half in 0..2 {
             assert!(card.enumerate_pixels().any(|(x, y, p)| {
                 x / 640 == half && y > 320 && p[0] > 130 && p[0] / 2 > p[1].max(p[2])

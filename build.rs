@@ -1,4 +1,4 @@
-//! [INPUT]: 两张原图、brand-frame 的笔触定位及 Windows 图标。
+//! [INPUT]: 小丑徽章与金箔原图、brand-frame 的居中去背定位及 Windows 图标。
 //! [OUTPUT]: 编译透明头像和金箔纹理。Windows 程序嵌入多尺寸圆角图标。
 //! [POS]: 在构建期缩小原图。头像按线性光预乘透明度，金箔保留原图色阶。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -14,10 +14,12 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/gold-leaf.png");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let logo = brand_frame::centered(image::open("assets/iqpi.png").expect("读取助理标志"));
-    // 两种笔触的红通道都亮于纸面。缩放前去掉纸面，避免细线带上黑边。
+    // 通过连通域识别外围与大块镂空深灰底面，缩放前生成线性光预乘透明度。
+    let alpha = brand_frame::cutout_alpha(&logo);
+    let width = logo.width() as usize;
     let ink = image::RgbaImage::from_fn(logo.width(), logo.height(), |x, y| {
         let [r, g, b] = logo.get_pixel(x, y).0.map(|v| ((v + 127) / 255) as u8);
-        let a = r.saturating_sub(5).saturating_mul(5);
+        let a = alpha[y as usize * width + x as usize];
         let premul = |v: u8| ((u16::from(v) * u16::from(a) + 127) / 255) as u8;
         image::Rgba([premul(b), premul(g), premul(r), a])
     });

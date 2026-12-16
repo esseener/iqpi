@@ -55,7 +55,7 @@ Ctrl+K 按项目、分组与标题快速切换。Ctrl+Shift+F 搜索消息正文
 - `docs/`、`examples/`、`site/` 文档、示例和项目网站。
 - `Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml` 固定构建环境。
 - `build.rs` 编译无框头像和金箔贴图。嵌入 Windows 图标和版本。
-- `script/brand-frame.rs` 统一头像和平台图标的中心、脸形比例与红点圆度。
+- `script/brand-frame.rs` 统一头像和平台图标的 1:1 居中框与小丑徽章去背透明通道。
 - `script/brand-icons.rs` 从同一原图生成各平台与站点的图标。
 - `about.toml`、`about.hbs` 定义发行包依赖许可。
 
