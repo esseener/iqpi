@@ -19,6 +19,17 @@ fn answer_body<'a>(text: &'a str, error: Option<&'a str>) -> Option<&'a str> {
     }
 }
 
+fn missing_result_containers(transcript_width: f32) -> (gpui::Div, gpui::Div) {
+    let outer = h_flex()
+        .w_full()
+        .min_w(px(0.))
+        .px(px(ROW_GUTTER))
+        .py(px(4.))
+        .justify_center();
+    let inner = h_flex().w(px(transcript_width)).min_w(px(0.)).max_w_full();
+    (outer, inner)
+}
+
 fn copy_text(row: &Row) -> Option<String> {
     let text = match row {
         Row::User { text, display, .. } => {
@@ -159,17 +170,8 @@ impl ChatView {
                 .color(Color::Muted),
             )
             .child(self.process_toggle(turn, cx));
-        h_flex()
-            .px(px(ROW_GUTTER))
-            .py(px(4.))
-            .justify_center()
-            .child(
-                h_flex()
-                    .w_full()
-                    .max_w(px(self.transcript_width))
-                    .child(row),
-            )
-            .into_any_element()
+        let (outer, inner) = missing_result_containers(self.transcript_width);
+        outer.child(inner.child(row)).into_any_element()
     }
 
     pub(super) fn render_message_actions(
@@ -445,5 +447,18 @@ mod tests {
             Some("/skill:draft line 1\nline 2")
         );
         assert_eq!(copy_text(&rows[1]).as_deref(), Some("**result**\nnext"));
+    }
+
+    #[test]
+    fn missing_result_row_spans_full_width_and_centers_transcript_column() {
+        for width in [496., 820., 1220.] {
+            let (mut outer, mut inner) = missing_result_containers(width);
+            assert_eq!(outer.style().size.width, Some(gpui::relative(1.).into()));
+            assert_eq!(inner.style().size.width, Some(px(width).into()));
+            assert_eq!(
+                inner.style().max_size.width,
+                Some(gpui::relative(1.).into())
+            );
+        }
     }
 }
