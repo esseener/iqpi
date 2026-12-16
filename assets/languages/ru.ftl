@@ -29,6 +29,7 @@ menu-undo = Отменить
 menu-redo = Повторить
 menu-cut = Вырезать
 menu-copy = Скопировать
+menu-copy-block = Скопировать весь блок
 menu-paste = Вставить
 menu-select-all = Выбрать все
 menu-view = Вид

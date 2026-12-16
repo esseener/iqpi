@@ -310,6 +310,8 @@ struct SessionRow {
     age: Option<String>,
     mark: sidebar::Mark,
     activity: SessionActivity,
+    /// 当前会话绑定的 Pi 扩展状态徽章（如微信等外部渠道）。
+    badges: Vec<crate::chat::RuntimeBadge>,
 }
 
 struct SessionMenu {

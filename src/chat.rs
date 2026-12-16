@@ -23,10 +23,12 @@ mod plugin_prompt;
 mod plugin_view;
 mod remote;
 mod runtime;
+mod selection_menu;
 mod slash;
 mod stream;
 mod submission;
 mod terminal;
+mod terminal_art;
 mod timeline;
 mod tool_trace;
 mod transcript;
@@ -53,6 +55,7 @@ pub(crate) use action_panel::Kind as AssistantAction;
 use history::history_rows;
 use markdown_cache::MarkdownCache;
 use model_picker::{Catalog, ModelInfo, ModelPicker};
+pub use runtime::{BadgeTone, RuntimeBadge};
 
 use crate::attachments::{self, Picture};
 use crate::jsonl::{JsonlMessage, JsonlProcess};
@@ -75,6 +78,7 @@ actions!(
         ToggleModelPicker,
         DismissModelPicker,
         CopySelection,
+        SelectAllBlock,
         ToggleTree,
         Compact,
         TreeUp,
@@ -135,10 +139,15 @@ pub fn bind_keys(cx: &mut App) {
             ToggleModelPicker,
             Some(KEY_CONTEXT),
         ),
-        // Text selected in the transcript; the composer has its own cmd-c.
+        // Text selected in the transcript; the composer has its own cmd-c / cmd-a.
         KeyBinding::new(
             &crate::keys::binding("cmd-c"),
             CopySelection,
+            Some(KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            &crate::keys::binding("cmd-a"),
+            SelectAllBlock,
             Some(KEY_CONTEXT),
         ),
         KeyBinding::new("escape", DismissModelPicker, Some(MODEL_PICKER_CONTEXT)),
@@ -1344,6 +1353,9 @@ impl ChatView {
     }
 
     fn cancel_run(&mut self, _: &CancelRun, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selection.update(cx, |sel, cx| sel.close_menu(cx)) {
+            return;
+        }
         // Esc first dismisses the question pi waits on, then stops the run.
         if self.dialog.is_some() {
             self.cancel_dialog(cx);
@@ -2720,7 +2732,7 @@ impl ChatView {
             "setStatus" if record["statusKey"] == notices::HISTORY_KEY => {
                 self.runtime.usage_history.receive(&record["statusText"]);
             }
-            _ => self.receive_runtime_ui(record),
+            _ => self.receive_runtime_ui(record, cx),
         }
     }
 
@@ -3063,6 +3075,7 @@ impl Render for ChatView {
             .on_action(cx.listener(Self::cancel_run))
             .on_action(cx.listener(Self::toggle_model_picker))
             .on_action(cx.listener(Self::copy_selection))
+            .on_action(cx.listener(Self::select_all_block))
             .size_full()
             .bg(colors.editor_background)
             .text_color(colors.text)
@@ -3072,8 +3085,10 @@ impl Render for ChatView {
             .child(body)
             .children(self.render_progress(cx))
             .children(self.render_runtime_strip(false, cx))
+            .children(self.render_status_badges(cx))
             .child(self.render_composer(window, cx))
             .children(self.render_runtime_strip(true, cx))
+            .children(self.render_selection_menu(cx))
             .children(tree_overlay)
             .children(log_overlay)
             .into_any_element()

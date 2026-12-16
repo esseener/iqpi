@@ -29,6 +29,7 @@ menu-undo = 撤销
 menu-redo = 重做
 menu-cut = 剪切
 menu-copy = 复制
+menu-copy-block = 复制整段
 menu-paste = 粘贴
 menu-select-all = 全选
 menu-view = 显示

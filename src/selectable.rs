@@ -18,9 +18,9 @@ use std::rc::Rc;
 use gpui::{
     App, AvailableSpace, Bounds, Context, CursorStyle, DispatchPhase, ElementId, Entity,
     FocusHandle, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, SharedString,
-    StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle, Window, fill, point, prelude::*,
-    px, relative, size,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
+    SharedString, StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle, Window, fill,
+    point, prelude::*, px, relative, size,
 };
 
 use crate::text_input::{TextLayout, paragraph_range_at, word_range_at};
@@ -39,12 +39,21 @@ pub struct SpanStyle {
     pub link: Option<SharedString>,
 }
 
+/// 输出文本右键菜单定位与目标文本块。
+#[derive(Clone, Debug)]
+pub struct TextContextMenu {
+    pub position: Point<Pixels>,
+    pub key: SharedString,
+    pub text: SharedString,
+}
+
 pub struct TextSelection {
     block: Option<SharedString>,
     text: SharedString,
     anchor: usize,
     head: usize,
     dragging: bool,
+    menu: Option<TextContextMenu>,
     /// Receives keyboard focus on selection, so Copy reaches the owning view.
     copy_focus: FocusHandle,
     /// Relative file links resolve against this folder (the session's project).
@@ -59,6 +68,7 @@ impl TextSelection {
             anchor: 0,
             head: 0,
             dragging: false,
+            menu: None,
             copy_focus,
             link_base: None,
         }
@@ -76,8 +86,78 @@ impl TextSelection {
             .flatten()
     }
 
+    pub fn menu(&self) -> Option<&TextContextMenu> {
+        self.menu.as_ref()
+    }
+
+    pub fn close_menu(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.menu.take().is_some() {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 右键打开输出文本菜单：保留已有选区，同时记住右键指向的文本块供整段复制或全选。
+    pub fn open_menu(
+        &mut self,
+        key: SharedString,
+        text: SharedString,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> FocusHandle {
+        self.dragging = false;
+        if self.range().is_empty() {
+            self.block = Some(key.clone());
+            self.text = text.clone();
+            self.anchor = 0;
+            self.head = 0;
+        }
+        self.menu = Some(TextContextMenu {
+            position,
+            key,
+            text,
+        });
+        cx.notify();
+        self.copy_focus.clone()
+    }
+
+    /// 全选指定文本块并保持焦点。
+    pub fn select_block(
+        &mut self,
+        key: SharedString,
+        text: SharedString,
+        cx: &mut Context<Self>,
+    ) -> FocusHandle {
+        let end = text.len();
+        self.block = Some(key);
+        self.text = text;
+        self.anchor = 0;
+        self.head = end;
+        self.dragging = false;
+        self.menu = None;
+        cx.notify();
+        self.copy_focus.clone()
+    }
+
+    /// 键盘 Ctrl+A 全选当前已聚焦/选中的输出文本块。
+    pub fn select_all_active(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.block.is_some() && !self.text.is_empty() {
+            self.anchor = 0;
+            self.head = self.text.len();
+            self.dragging = false;
+            self.menu = None;
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn clear(&mut self, cx: &mut Context<Self>) {
-        if self.block.take().is_some() {
+        let had_menu = self.menu.take().is_some();
+        if self.block.take().is_some() || had_menu {
             self.dragging = false;
             cx.notify();
         }
@@ -562,25 +642,43 @@ impl Element for SelectableText {
             let selection = selection.clone();
             let key = key.clone();
             move |event: &MouseDownEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                if phase != DispatchPhase::Bubble {
                     return;
                 }
-                if hitbox.is_hovered(window) {
-                    let offset = layout.offset_for_position(event.position - origin);
-                    let focus = selection.update(cx, |selection, cx| {
-                        selection.begin(key.clone(), text.clone(), offset, event.click_count);
-                        cx.notify();
-                        selection.copy_focus.clone()
-                    });
-                    window.focus(&focus);
-                } else {
-                    // A click elsewhere ends this block's selection. If the click
-                    // started a selection in another block, that block owns it now.
-                    selection.update(cx, |selection, cx| {
-                        if selection.block.as_ref() == Some(&key) {
-                            selection.clear(cx);
+                match event.button {
+                    MouseButton::Left => {
+                        if hitbox.is_hovered(window) {
+                            let offset = layout.offset_for_position(event.position - origin);
+                            let focus = selection.update(cx, |selection, cx| {
+                                selection.menu = None;
+                                selection.begin(
+                                    key.clone(),
+                                    text.clone(),
+                                    offset,
+                                    event.click_count,
+                                );
+                                cx.notify();
+                                selection.copy_focus.clone()
+                            });
+                            window.focus(&focus);
+                        } else {
+                            // A click elsewhere ends this block's selection. If the click
+                            // started a selection in another block, that block owns it now.
+                            selection.update(cx, |selection, cx| {
+                                if selection.block.as_ref() == Some(&key) {
+                                    selection.clear(cx);
+                                }
+                            });
                         }
-                    });
+                    }
+                    MouseButton::Right if hitbox.is_hovered(window) => {
+                        let focus = selection.update(cx, |selection, cx| {
+                            selection.open_menu(key.clone(), text.clone(), event.position, cx)
+                        });
+                        window.focus(&focus);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
                 }
             }
         });

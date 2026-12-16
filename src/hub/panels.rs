@@ -353,6 +353,32 @@ impl HubView {
             && self.active_chat.as_ref() == Some(&view);
         let chat = view.read(cx);
         let title = chat.title();
+        let badges = chat.runtime_badges();
+        let tab_badge = badges.first().map(|first| {
+            let extra = badges.len().saturating_sub(1);
+            let text = if extra > 0 {
+                format!("{} +{extra}", first.label)
+            } else {
+                first.label.clone()
+            };
+            h_flex()
+                .flex_none()
+                .h(px(17.))
+                .px(px(5.))
+                .gap(px(4.))
+                .rounded(px(999.))
+                .border_1()
+                .border_color(colors.border_variant)
+                .bg(colors.ghost_element_selected)
+                .child(Indicator::dot(first.tone.dot_color()))
+                .child(Label::new(text).size(LabelSize::XSmall).color(
+                    if first.tone == crate::chat::BadgeTone::Paused {
+                        Color::Muted
+                    } else {
+                        Color::Default
+                    },
+                ))
+        });
         let marker = match chat.status() {
             ChatStatus::Busy => Spinner::new()
                 .size(IconSize::XSmall)
@@ -366,7 +392,16 @@ impl HubView {
         };
         let id = view.entity_id();
         let group: SharedString = format!("session-tab:{id}").into();
-        let tooltip = format!("{workspace_name} › {title}");
+        let tooltip = if badges.is_empty() {
+            format!("{workspace_name} › {title}")
+        } else {
+            let ext = badges
+                .iter()
+                .map(|b| b.raw.as_str())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            format!("{workspace_name} › {title} · {ext}")
+        };
         let index = number - 1;
         let dragged = DraggedTab {
             id,
@@ -468,6 +503,7 @@ impl HubView {
                         .truncate(),
                 ),
             )
+            .children(tab_badge)
             .child(end)
             .into_any_element()
     }

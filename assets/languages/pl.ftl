@@ -29,6 +29,7 @@ menu-undo = Cofnij
 menu-redo = Ponów
 menu-cut = Wytnij
 menu-copy = Kopiuj
+menu-copy-block = Kopiuj cały blok
 menu-paste = Wklej
 menu-select-all = Zaznacz wszystko
 menu-view = Widok

@@ -112,6 +112,7 @@ impl HubView {
                         .clone()
                         .unwrap_or_else(|| self.sidebar.mark(view.session_file())),
                     activity: view.session_activity(),
+                    badges: view.runtime_badges(),
                 });
             }
         }
@@ -124,6 +125,10 @@ impl HubView {
                 .as_ref()
                 .map(|view| view.read(cx).session_activity())
                 .unwrap_or_default();
+            let badges = open
+                .as_ref()
+                .map(|view| view.read(cx).runtime_badges())
+                .unwrap_or_default();
             rows.push(SessionRow {
                 id: ElementId::Path(summary.path.as_path().into()),
                 title,
@@ -133,6 +138,7 @@ impl HubView {
                 age: Some(sessions::relative_age(summary.modified)),
                 mark: self.sidebar.mark(Some(&summary.path)),
                 activity,
+                badges,
             });
         }
         rows.sort_by(|a, b| {
@@ -542,11 +548,57 @@ impl HubView {
                 .children(close_button.filter(|_| self.selection.is_empty()))
         };
 
+        let runtime_chip = row.badges.first().filter(|_| editable).map(|first| {
+            let colors = &cx.theme().colors;
+            let extra = row.badges.len().saturating_sub(1);
+            let text = if narrow {
+                first.label.chars().take(2).collect::<String>()
+            } else if extra > 0 {
+                format!("{} +{extra}", first.label)
+            } else {
+                first.label.clone()
+            };
+            h_flex()
+                .flex_none()
+                .h(px(17.))
+                .px(px(5.))
+                .gap(px(4.))
+                .rounded(px(999.))
+                .border_1()
+                .border_color(colors.border_variant)
+                .bg(colors.ghost_element_selected)
+                .child(Indicator::dot(first.tone.dot_color()))
+                .child(Label::new(text).size(LabelSize::XSmall).color(
+                    if first.tone == crate::chat::BadgeTone::Paused {
+                        Color::Muted
+                    } else {
+                        Color::Default
+                    },
+                ))
+        });
+        let tooltip_text = {
+            let mut parts = vec![row.title.clone()];
+            if let Some(b) = &badge {
+                parts.push(b.clone());
+            }
+            for ext in &row.badges {
+                parts.push(ext.raw.clone());
+            }
+            parts.join(" · ")
+        };
+
         let item = ListItem::new(row.id.clone())
             .indent_level(usize::from(!narrow && !row.mark.group.is_empty()))
             .toggle_state(selected || (is_active && self.selection.is_empty()))
             .start_slot(div().w(px(12.)).flex().justify_center().child(marker))
-            .child(div().flex_1().min_w(px(0.)).child(title))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .gap(px(5.))
+                    .child(div().flex_1().min_w(px(0.)).child(title))
+                    .children(runtime_chip),
+            )
             .on_click(on_click);
         let item = item
             .when_some(
@@ -573,10 +625,7 @@ impl HubView {
                 },
             )
             .end_hover_slot(hover_buttons)
-            .tooltip(Tooltip::text(match badge {
-                Some(b) => format!("{} · {b}", row.title),
-                None => row.title.clone(),
-            }));
+            .tooltip(Tooltip::text(tooltip_text));
         let background = cx.theme().colors.ghost_element_selected;
         let drop_row = row.clone();
         let target = row.clone();

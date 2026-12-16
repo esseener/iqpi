@@ -40,6 +40,7 @@ menu-undo = Undo
 menu-redo = Redo
 menu-cut = Cut
 menu-copy = Copy
+menu-copy-block = Copy block
 menu-paste = Paste
 menu-select-all = Select All
 menu-view = View

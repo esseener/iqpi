@@ -594,10 +594,12 @@ impl ChatView {
                     )
                 })
                 .when(!text.is_empty(), |row| {
-                    row.child(
-                        SelectableText::new(key("extension"), text.clone(), &self.selection)
-                            .size(LabelSize::Small),
-                    )
+                    row.child(terminal_art::render_rich_text(
+                        key("extension").to_string(),
+                        text,
+                        &self.selection,
+                        None,
+                    ))
                 })
                 .when(!images.is_empty(), |row| {
                     row.child(thumbnails(index, images, &colors))
@@ -624,15 +626,15 @@ impl ChatView {
                             .child(Icon::new(icon).size(IconSize::XSmall).color(color)),
                     )
                     .child(
-                        div().flex_1().min_w(px(0.)).child(
-                            SelectableText::new(
-                                key("notice"),
-                                SharedString::from(text.clone()),
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(terminal_art::render_rich_text(
+                                key("notice").to_string(),
+                                text,
                                 &self.selection,
-                            )
-                            .size(LabelSize::Small)
-                            .color(color),
-                        ),
+                                Some(color),
+                            )),
                     )
                     .into_any_element()
             }

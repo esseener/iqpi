@@ -185,6 +185,7 @@ impl HubView {
                                     file: Some(session.path),
                                     activity: SessionActivity::Idle,
                                     age: None,
+                                    badges: Vec::new(),
                                 };
                                 switcher.choices.push(Choice::new(row, &name));
                             }

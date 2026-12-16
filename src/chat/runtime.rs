@@ -5,6 +5,128 @@
 
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BadgeTone {
+    Active,
+    Pending,
+    Paused,
+    Error,
+    Brand,
+}
+
+impl BadgeTone {
+    pub fn dot_color(self) -> Color {
+        match self {
+            Self::Active => Color::Success,
+            Self::Pending | Self::Brand => Color::Brand,
+            Self::Paused => Color::Muted,
+            Self::Error => Color::Warning,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeBadge {
+    pub key: String,
+    pub label: String,
+    pub raw: String,
+    pub tone: BadgeTone,
+}
+
+pub(super) fn parse_badge(key: &str, raw: &str) -> RuntimeBadge {
+    let trimmed = raw.trim();
+    let unwrapped = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('【')
+                .and_then(|s| s.strip_suffix('】'))
+        })
+        .unwrap_or(trimmed)
+        .trim();
+    let lower = unwrapped.to_ascii_lowercase();
+    let tone = if unwrapped.contains(['🟢', '✅', '✓'])
+        || unwrapped.contains("已连接")
+        || unwrapped.contains("在线")
+        || unwrapped.contains("已启动")
+        || unwrapped.contains("运行中")
+        || lower.contains("connected")
+        || lower.contains("online")
+        || lower.contains("running")
+        || lower.contains("active")
+    {
+        BadgeTone::Active
+    } else if unwrapped.contains(['🔴', '❌', '⚠'])
+        || unwrapped.contains("断开")
+        || unwrapped.contains("失败")
+        || unwrapped.contains("错误")
+        || unwrapped.contains("异常")
+        || unwrapped.contains("离线")
+        || lower.contains("error")
+        || lower.contains("failed")
+        || lower.contains("disconnected")
+        || lower.contains("offline")
+    {
+        BadgeTone::Error
+    } else if unwrapped.contains(['⏸', '⏹'])
+        || unwrapped.contains("暂停")
+        || unwrapped.contains("已停止")
+        || unwrapped.contains("停止")
+        || unwrapped.contains("未连接")
+        || lower.contains("paused")
+        || lower.contains("stopped")
+        || lower.contains("idle")
+    {
+        BadgeTone::Paused
+    } else if unwrapped.contains(['🟡', '⏳'])
+        || unwrapped.contains("连接中")
+        || unwrapped.contains("启动中")
+        || unwrapped.contains("等待")
+        || unwrapped.contains("扫码")
+        || lower.contains("connecting")
+        || lower.contains("pending")
+        || lower.contains("starting")
+        || lower.contains("waiting")
+    {
+        BadgeTone::Pending
+    } else {
+        BadgeTone::Brand
+    };
+
+    let stripped: String = unwrapped
+        .chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '🟢' | '🔴'
+                    | '🟡'
+                    | '⚪'
+                    | '⚫'
+                    | '⏸'
+                    | '⏹'
+                    | '⏳'
+                    | '✅'
+                    | '❌'
+                    | '⚠'
+                    | '\u{FE0F}'
+            )
+        })
+        .collect();
+    let compact = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    let base = if compact.is_empty() {
+        if unwrapped.is_empty() { key } else { unwrapped }
+    } else {
+        compact.as_str()
+    };
+    RuntimeBadge {
+        key: key.to_string(),
+        label: truncate_chars(base, 18),
+        raw: trimmed.to_string(),
+        tone,
+    }
+}
+
 #[derive(Clone)]
 struct QueuedDraft {
     id: String,
@@ -375,10 +497,13 @@ impl ChatView {
         cx.notify();
     }
 
-    pub(super) fn receive_runtime_ui(&mut self, record: &Value) {
+    pub(super) fn receive_runtime_ui(&mut self, record: &Value, cx: &mut Context<Self>) {
         if self.runtime.update_ui(record) {
             if let Some(viewer) = &mut self.log_viewer {
                 viewer.invalidate_extension();
+            }
+            if matches!(record["method"].as_str(), Some("setStatus" | "setTitle")) {
+                cx.emit(ChatEvent::Changed);
             }
         } else {
             let name = record["method"].as_str().unwrap_or("?");
@@ -517,6 +642,122 @@ impl ChatView {
         self.push_notice(Tone::Info, t!("queue-removed", count = count));
     }
 
+    pub fn runtime_badges(&self) -> Vec<RuntimeBadge> {
+        if !matches!(self.connection, Connection::Ready(_)) {
+            return Vec::new();
+        }
+        self.runtime
+            .statuses
+            .iter()
+            .map(|(key, raw)| parse_badge(key, raw))
+            .collect()
+    }
+
+    /// 紧贴输入栏上方的会话绑定扩展状态胶囊（如微信等渠道状态），与整体玻璃风格统一。
+    pub(super) fn render_status_badges(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !matches!(self.connection, Connection::Ready(_)) {
+            return None;
+        }
+        let rt = &self.runtime;
+        let badges = self.runtime_badges();
+        if badges.is_empty() && rt.title.is_none() && !rt.ui_overflow {
+            return None;
+        }
+        let colors = cx.theme().colors.clone();
+        let wallpaper = colors.is_wallpaper_mode();
+        let make_pill = |id: ElementId,
+                         dot: Color,
+                         label: String,
+                         tip: String,
+                         muted: bool,
+                         cx: &mut Context<Self>| {
+            let colors = colors.clone();
+            let base = h_flex()
+                .id(id)
+                .h(px(24.))
+                .px(px(9.))
+                .gap(px(6.))
+                .rounded(px(999.))
+                .cursor_pointer()
+                .when(!wallpaper, |pill| {
+                    pill.bg(colors.element_background)
+                        .border_1()
+                        .border_color(colors.border_variant)
+                })
+                .when(wallpaper, |pill| {
+                    colors.wallpaper_block(pill).rounded(px(999.))
+                })
+                .hover(move |s| s.bg(colors.ghost_element_hover))
+                .child(Indicator::dot(dot))
+                .child(Label::new(label).size(LabelSize::XSmall).color(if muted {
+                    Color::Muted
+                } else {
+                    Color::Default
+                }))
+                .tooltip(Tooltip::text(tip))
+                .on_click(cx.listener(|this, _, window, cx| this.show_extension_text(window, cx)));
+            base.into_any_element()
+        };
+
+        let mut pills: Vec<AnyElement> = badges
+            .into_iter()
+            .enumerate()
+            .map(|(index, badge)| {
+                let muted = badge.tone == BadgeTone::Paused;
+                let tip = format!("{} · {}", badge.raw, t!("log-extension"));
+                make_pill(
+                    ElementId::from(("runtime-badge", index)),
+                    badge.tone.dot_color(),
+                    badge.label,
+                    tip,
+                    muted,
+                    cx,
+                )
+            })
+            .collect();
+
+        if let Some(title) = &rt.title {
+            let label = truncate_chars(title, 28);
+            let tip = format!("{title} · {}", t!("log-extension"));
+            pills.push(make_pill(
+                ElementId::Name("runtime-title-badge".into()),
+                Color::Muted,
+                label,
+                tip,
+                true,
+                cx,
+            ));
+        }
+        if rt.ui_overflow {
+            pills.push(make_pill(
+                ElementId::Name("runtime-overflow-badge".into()),
+                Color::Warning,
+                t!("log-extension-limit"),
+                t!("log-extension"),
+                false,
+                cx,
+            ));
+        }
+
+        Some(
+            h_flex()
+                .w_full()
+                .flex_none()
+                .justify_center()
+                .px(px(12.))
+                .pb(px(6.))
+                .child(
+                    h_flex()
+                        .w(px(self.transcript_width.max(1.)))
+                        .max_w_full()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .children(pills),
+                )
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn render_runtime_strip(
         &self,
         below: bool,
@@ -527,8 +768,7 @@ impl ChatView {
         }
         let rt = &self.runtime;
         let show_queue = !below && rt.pending() > 0;
-        let show_info = below && (rt.title.is_some() || !rt.statuses.is_empty() || rt.ui_overflow);
-        let show_text = show_info || rt.widgets.values().any(|(b, _)| *b == below);
+        let show_text = rt.widgets.values().any(|(b, _)| *b == below);
         if !show_queue && !show_text {
             return None;
         }
@@ -563,35 +803,6 @@ impl ChatView {
         }
         if show_text {
             let mut preview = v_flex().flex_1().min_w(px(0.)).gap(px(3.));
-            if show_info {
-                if rt.ui_overflow {
-                    preview = preview.child(
-                        Label::new(t!("log-extension-limit"))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Warning),
-                    );
-                }
-                if rt.title.is_some() || !rt.statuses.is_empty() {
-                    let text = rt
-                        .title
-                        .iter()
-                        .chain(rt.statuses.values())
-                        .map(|s| truncate_chars(s, 160))
-                        .collect::<Vec<_>>()
-                        .join("  ·  ");
-                    preview = preview.child(
-                        div()
-                            .w_full()
-                            .flex_none()
-                            .line_clamp(1)
-                            .text_ellipsis()
-                            .text_size(LabelSize::Small.pixels())
-                            .line_height(LabelSize::Small.line_height())
-                            .text_color(Color::Muted.text(cx))
-                            .child(text),
-                    );
-                }
-            }
             for (_, text) in rt.widgets.values().filter(|(b, _)| *b == below) {
                 let mut lines = text.lines();
                 let mut sample = lines
@@ -666,6 +877,27 @@ impl ChatView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_badges_parse_wechat_and_generic_channel_statuses() {
+        let paused = parse_badge("wechat", "[微信 ⏸️]");
+        assert_eq!(paused.label, "微信");
+        assert_eq!(paused.tone, BadgeTone::Paused);
+        assert_eq!(paused.raw, "[微信 ⏸️]");
+
+        let active = parse_badge("wechat", "[微信 🟢]");
+        assert_eq!(active.label, "微信");
+        assert_eq!(active.tone, BadgeTone::Active);
+
+        let err = parse_badge("tg", "[Telegram 🔴 断开]");
+        assert_eq!(err.label, "Telegram 断开");
+        assert_eq!(err.tone, BadgeTone::Error);
+
+        let pending = parse_badge("feishu", "飞书 ⏳");
+        assert_eq!(pending.label, "飞书");
+        assert_eq!(pending.tone, BadgeTone::Pending);
+    }
+
     #[test]
     fn expanded_widgets_keep_long_status_indentation_and_lines_after_48() {
         let mut state = Runtime::default();
