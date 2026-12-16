@@ -167,6 +167,11 @@ fn contains_image_hint(text: &str) -> bool {
         .any(|ext| lower.contains(ext))
 }
 
+/// 快速判断消息正文是否可能包含 Markdown 图片、data URI 或裸图片链接/路径，供对话行失效重排过滤使用。
+pub fn may_contain_media(text: &str) -> bool {
+    text.contains("![") || text.contains("data:image/") || contains_image_hint(text)
+}
+
 fn strip_fenced_code(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut in_fence: Option<char> = None;
@@ -319,6 +324,24 @@ fn looks_like_svg(bytes: &[u8]) -> bool {
     head.starts_with("<svg") || (head.starts_with("<?xml") && head.contains("<svg"))
 }
 
+fn build_remote_curl_command(url: &str) -> Command {
+    let mut command = Command::new("curl");
+    command
+        .args(["-fsSL", "--max-time", "15", "--max-filesize", "16777216"])
+        .args([
+            "-H",
+            "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        ])
+        .args([
+            "-H",
+            "Accept: image/webp,image/png,image/jpeg,image/gif,image/svg+xml,image/*;q=0.8",
+        ]);
+    // Must append proxy/TLS options BEFORE `--`, otherwise curl treats them as extra URLs.
+    crate::updater::configure_curl(&mut command, url);
+    command.arg("--").arg(url);
+    command
+}
+
 fn fetch_remote_bytes(url: &str) -> Result<Vec<u8>, String> {
     let lower = url.to_ascii_lowercase();
     if !lower.starts_with("http://") && !lower.starts_with("https://") {
@@ -335,13 +358,7 @@ fn fetch_remote_bytes(url: &str) -> Result<Vec<u8>, String> {
         return Ok(bytes);
     }
 
-    let mut command = Command::new("curl");
-    command
-        .args(["-fsSL", "--max-time", "15", "--max-filesize", "16777216"])
-        .args(["-H", "User-Agent: iqpi"])
-        .arg("--")
-        .arg(url);
-    crate::updater::configure_curl(&mut command, url);
+    let mut command = build_remote_curl_command(url);
     let output = command.output().map_err(|e| format!("curl: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -517,6 +534,9 @@ impl MediaStore {
 
     fn retry(&mut self, source: &MediaSource, cx: &mut Context<Self>) {
         let tick = self.next_tick();
+        if let MediaSource::Remote(url) = source {
+            let _ = std::fs::remove_file(cache_file_for_url(url.as_ref()));
+        }
         if let Some(MediaEntry::ReadyRaster { image, .. }) = self.entries.remove(source) {
             cx.drop_image(image, None);
         }
@@ -688,10 +708,16 @@ impl gpui::RenderOnce for InlineMediaCard {
                             .min_w(px(0.))
                             .child(Label::new(caption).size(LabelSize::Small).truncate())
                             .child(
-                                Label::new(t!("media-load-failed", error = error))
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Muted)
-                                    .truncate(),
+                                div()
+                                    .id(SharedString::from(format!("{}-err", self.id)))
+                                    .min_w(px(0.))
+                                    .tooltip(Tooltip::text(error.clone()))
+                                    .child(
+                                        Label::new(t!("media-load-failed", error = error))
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Muted)
+                                            .truncate(),
+                                    ),
                             ),
                     )
                     .child(
@@ -879,5 +905,50 @@ mod tests {
             MediaSource::Remote("https://x.dev/hero.jpg?v=1".into())
         );
         assert_eq!(found[1].0, MediaSource::Local(pic));
+    }
+
+    #[test]
+    fn remote_curl_command_places_all_options_before_double_dash_and_url() {
+        let url = "https://fastly.picsum.photos/id/1015/800/500.jpg?hmac=abc";
+        let cmd = build_remote_curl_command(url);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let dash_pos = args.iter().position(|a| a == "--").expect("missing --");
+        assert_eq!(dash_pos + 2, args.len(), "args={args:?}");
+        assert_eq!(args.last().map(String::as_str), Some(url));
+        #[cfg(target_os = "windows")]
+        {
+            let ssl_pos = args
+                .iter()
+                .position(|a| a == "--ssl-no-revoke")
+                .expect("missing --ssl-no-revoke");
+            assert!(ssl_pos < dash_pos, "args={args:?}");
+        }
+        assert!(
+            !args.iter().any(|a| a.contains("avif")),
+            "Accept header must not advertise unsupported avif: {args:?}"
+        );
+    }
+
+    #[test]
+    fn decodes_jpeg_bytes_into_thumbnail_dimensions() {
+        let dir = std::env::temp_dir().join(format!("iqpi-jpeg-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pic = dir.join("sample.jpg");
+        let img = image::RgbaImage::from_pixel(32, 20, image::Rgba([20, 120, 220, 255]));
+        DynamicImage::ImageRgba8(img)
+            .to_rgb8()
+            .save_with_format(&pic, ImgFmt::Jpeg)
+            .unwrap();
+
+        let decoded = futures::executor::block_on(decode_thumbnail(&MediaSource::Local(pic)))
+            .expect("jpeg decode should succeed");
+        std::fs::remove_dir_all(&dir).ok();
+        match decoded {
+            DecodedThumb::Raster(_, size) => assert_eq!(size, (32, 20)),
+            DecodedThumb::Svg(_) => panic!("expected raster"),
+        }
     }
 }

@@ -608,6 +608,7 @@ pub struct ChatView {
     markdown_cache: MarkdownCache,
     selection: Entity<TextSelection>,
     _selection_subscription: Subscription,
+    _media_subscription: Subscription,
     animation: AnimationTicker,
     /// The extension dialog pi is waiting on.
     dialog: Option<dialog::PendingDialog>,
@@ -717,6 +718,33 @@ impl ChatView {
         let selection =
             cx.new(|_| TextSelection::new(focus_handle.clone()).with_link_base(link_base));
         let selection_subscription = cx.observe(&selection, |_, _, cx| cx.notify());
+        let media = crate::ui::media::init(cx);
+        let media_subscription = cx.observe(&media, |this, _, cx| {
+            let top = this.list_state.logical_scroll_top();
+            let count = this.timeline.len();
+            let media_rows: Vec<usize> = this
+                .rows
+                .iter()
+                .enumerate()
+                .filter_map(|(row_idx, row)| {
+                    let has_media = match row {
+                        Row::Assistant { text, .. } => crate::ui::media::may_contain_media(text),
+                        Row::User { images, .. } => !images.is_empty(),
+                        _ => false,
+                    };
+                    has_media.then_some(row_idx)
+                })
+                .collect();
+            if !media_rows.is_empty() {
+                for row_idx in media_rows {
+                    this.invalidate_row(row_idx);
+                }
+                if top.item_ix < count {
+                    this.list_state.scroll_to(top);
+                }
+                cx.notify();
+            }
+        });
         let mut this = Self {
             handle: remote::next_handle(),
             plugin_calls: HashMap::new(),
@@ -799,6 +827,7 @@ impl ChatView {
             markdown_cache: MarkdownCache::default(),
             selection,
             _selection_subscription: selection_subscription,
+            _media_subscription: media_subscription,
             animation: AnimationTicker::default(),
             dialog: None,
             focus_dialog: false,

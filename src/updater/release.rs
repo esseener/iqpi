@@ -128,9 +128,9 @@ fn latest_release_from_redirect(
     let mut command = Command::new("curl");
     command
         .args(["-sS", "-I", "--max-time", "15"])
-        .args(["-H", &format!("User-Agent: iqpi/{current}")])
-        .arg(&url);
+        .args(["-H", &format!("User-Agent: iqpi/{current}")]);
     configure_curl(&mut command, &url);
+    command.arg("--").arg(&url);
     let output = command
         .output()
         .map_err(|error| t!("update-could-not-run-curl", error = error))?;
@@ -285,9 +285,9 @@ pub(super) fn fetch(url: &str, current: Version) -> Result<Vec<u8>, String> {
     command
         .args(["-fsSL", "--max-time", "30"])
         .args(["-H", "Accept: application/vnd.github+json"])
-        .args(["-H", &format!("User-Agent: iqpi/{current}")])
-        .arg(url);
+        .args(["-H", &format!("User-Agent: iqpi/{current}")]);
     configure_curl(&mut command, url);
+    command.arg("--").arg(url);
     let output = command
         .output()
         .map_err(|error| t!("update-could-not-run-curl", error = error))?;
@@ -406,9 +406,9 @@ pub(super) fn download_to(url: &str, current: Version, destination: &Path) -> Re
         .args(["-fsSL", "--max-time", "900"])
         .args(["-H", &format!("User-Agent: iqpi/{current}")])
         .arg("-o")
-        .arg(destination)
-        .arg(url);
+        .arg(destination);
     configure_curl(&mut command, url);
+    command.arg("--").arg(url);
     let output = command
         .output()
         .map_err(|error| t!("update-could-not-run-curl", error = error))?;
