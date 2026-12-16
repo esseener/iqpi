@@ -14,9 +14,10 @@ use crate::settings;
 use crate::ui::prelude::*;
 
 impl Section {
-    const PRIMARY: [Self; 4] = [
+    const PRIMARY: [Self; 5] = [
         Self::Engine,
         Self::Models,
+        Self::Mcp,
         Self::Wallpaper,
         Self::Appearance,
     ];
@@ -30,6 +31,7 @@ impl Section {
         match self {
             Self::Engine => (IconName::Terminal, t!("settings-sec-pi-engine")),
             Self::Models => (IconName::Message, t!("settings-sec-models")),
+            Self::Mcp => (IconName::Sparkle, t!("settings-sec-mcp")),
             Self::Setups => (IconName::ListTree, t!("setups-title")),
             Self::Wallpaper => (IconName::Image, t!("settings-sec-wallpaper")),
             Self::Appearance => (IconName::Type, t!("settings-sec-appearance")),
@@ -245,6 +247,7 @@ impl HubView {
         let mut quick_controls = None;
         let active_body = match active {
             Section::Engine => self.render_pi_engine_section(page, cx),
+            Section::Mcp => self.render_mcp_section(page, cx),
             Section::Packages => self.render_pi_plugins_section(page, cx),
             Section::Wallpaper => {
                 let (quick, options) = self.render_wallpaper_section(page, short, cx);

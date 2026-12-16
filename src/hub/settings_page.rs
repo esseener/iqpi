@@ -20,6 +20,7 @@ pub(super) enum Section {
     #[default]
     Engine,
     Models,
+    Mcp,
     Setups,
     Wallpaper,
     Appearance,
@@ -69,7 +70,7 @@ impl HubView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(section, Section::Engine | Section::Packages) {
+        if matches!(section, Section::Engine | Section::Packages | Section::Mcp) {
             self.follow_pi_scope(cx);
         }
         let Some(page) = &mut self.settings_page else {
@@ -81,9 +82,12 @@ impl HubView {
         page.wallpaper_controls.stop_drag();
         window.focus(&page.focus_handle);
         self.focus_active_chat = false;
+        let load_mcp = section == Section::Mcp && page.mcp.overview.is_none();
         if section == Section::Models {
             self.show_providers_of(self.viewed_setup(cx), cx);
             self.ensure_providers(cx);
+        } else if load_mcp {
+            self.load_mcp_overview(true, cx);
         } else if section == Section::Setups {
             self.ensure_setup_fields(cx);
         } else if section == Section::Language {

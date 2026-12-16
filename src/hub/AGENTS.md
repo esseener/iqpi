@@ -11,11 +11,12 @@
 - `session_menu.rs` 单条和多选共用整理菜单。仅单条提供归档、关闭与删除。
 - `quick_switch.rs` 按项目、分组或标题切换会话。按需检索未载入的旧会话。
 - `settings_frame.rs` 标记当前分类。按窗口高度布置壁纸控件。承接玻璃重置和滑轨拖动。
-- `settings_page.rs` 切换七个分类，渲染助理口吻、外观、Windows 托盘开关和语言。
+- `settings_page.rs` 切换八个分类，渲染助理口吻、外观、Windows 托盘开关和语言。
 - `pi_settings_page.rs` 默认显示终端配置。向同目录会话同步思考显示、四类提醒和即时指令。
 - `pi_engine.rs` 常驻 Pi 内核、iqpi 外壳更新、更新镜像与口吻入口。展开后再构造七类高级选项。
 - `pi_extra.rs` 显示模型轮换、终端选项和本机清单新增的有限显示选项。
 - `pi_packages.rs` 按用户请求搜索安装官方包，在壳内展开扩展/技能/提示/主题资源开关矩阵。
+- `mcp_page.rs` 提供零终端 MCP 服务列表、实时探测、启停、暴露模式切换与 OAuth 登录管理。
 - `pi_monitor.rs` 按单调时钟安排版本查询。首次安装期间暂停重复探测。
 - `pi_install.rs` Windows 缺少 Pi 时显示来源、离线导入和安装阶段。
 - `pi_profile.rs` 首页查询所选配置。窗口隐藏或最小化时暂停轮询，恢复时即时校对。

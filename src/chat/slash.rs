@@ -110,6 +110,7 @@ pub(super) fn builtin() -> Vec<SlashCommand> {
             None,
         ),
         command("settings", t!("settings-sec-pi-engine"), None, Some("⌘,")),
+        command("mcp", t!("slash-mcp"), None, None),
         command("scoped-models", t!("cmd-scope"), None, None),
         command(
             "import",
@@ -224,12 +225,12 @@ pub(super) fn from_pi(data: &Value) -> Vec<SlashCommand> {
             {
                 return None;
             }
-            // Pi 1.10 也会枚举终端内置扩展。RPC 下 llama 只提示需要终端，mcp 只能看状态。
+            // Pi 1.10 也会枚举终端内置扩展。RPC 下 llama 只提示需要终端；mcp 已由壳内管理面板接管。
             let info = &command["sourceInfo"];
             let needs_tui = info["source"] == "builtin"
                 && matches!(
                     (name, info["path"].as_str()),
-                    ("llama", Some("builtin:llama.cpp")) | ("mcp", Some("builtin:mcp"))
+                    ("llama", Some("builtin:llama.cpp"))
                 );
             let source = match command["source"].as_str() {
                 Some("extension") if needs_tui => Source::Terminal,
@@ -467,9 +468,9 @@ mod tests {
             {"name":"other","source":"extension","sourceInfo":{"source":"builtin","path":"builtin:other"}}
         ]});
         let (commands, count) = catalog(&data, &Default::default());
-        assert_eq!(count, Some(3));
+        assert_eq!(count, Some(2));
         assert!(terminal_only(&commands, "llama"));
-        assert!(terminal_only(&commands, "mcp"));
+        assert!(!terminal_only(&commands, "mcp"));
         assert!(!terminal_only(&commands, "other"));
     }
 
@@ -477,9 +478,10 @@ mod tests {
     fn present_and_future_terminal_commands_never_shadow_live_resources() {
         let mut caps = crate::pi::capabilities::Capabilities::default();
         caps.terminal.insert("new-cli".into());
-        let data = serde_json::json!({"commands":[{"name":"mcp","source":"extension"},{"name":"mcp"},{"name":"skill:notes","source":"skill"},{"name":"model"},{"name":"pi-gpui-navigate"},{"name":"bad arg"}]});
+        let data = serde_json::json!({"commands":[{"name":"custom-ext","source":"extension"},{"name":"custom-ext"},{"name":"skill:notes","source":"skill"},{"name":"model"},{"name":"pi-gpui-navigate"},{"name":"bad arg"}]});
         let (list, count) = catalog(&data, &caps);
         assert_eq!(count, Some(2));
+        assert!(!terminal_only(&list, "custom-ext"));
         assert!(!terminal_only(&list, "mcp"));
         assert!(terminal_only(&list, "new-cli"));
         for name in crate::pi::capabilities::TERMINAL.split_whitespace() {

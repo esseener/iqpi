@@ -50,6 +50,7 @@ actions!(
         CancelRename,
         OpenSettings,
         OpenPiSettings,
+        OpenMcpSettings,
         CloseSettings,
         Minimize,
         Zoom,
@@ -71,6 +72,7 @@ actions!(
 
 mod closing;
 mod login;
+mod mcp_page;
 mod panels;
 mod pi_engine;
 mod pi_extra;
@@ -344,6 +346,7 @@ struct SettingsPage {
     wallpaper_controls: wallpaper_controls::WallpaperControls,
     /// Full Pi CLI settings & package/plugin manager state.
     pub(in crate::hub) pi: pi_settings_page::PiSettingsState,
+    pub(in crate::hub) mcp: mcp_page::McpPageState,
     focus_handle: FocusHandle,
     scroll: ScrollHandle,
 }
@@ -3042,6 +3045,7 @@ impl HubView {
                 chat.update(cx, |chat, cx| chat.close_popovers(cx));
             }
             let pi = pi_settings_page::PiSettingsState::new(self.current_pi_scope(cx), cx);
+            let mcp = mcp_page::McpPageState::new(cx);
             self.settings_page = Some(SettingsPage {
                 more_categories: false,
                 wallpaper_detail: None,
@@ -3062,6 +3066,7 @@ impl HubView {
                 setup_fields: Default::default(),
                 wallpaper_controls: wallpaper_controls::WallpaperControls::new(cx),
                 pi,
+                mcp,
                 focus_handle: cx.focus_handle(),
                 scroll: ScrollHandle::new(),
             });
@@ -3488,6 +3493,9 @@ impl Render for HubView {
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(|this, _: &OpenPiSettings, window, cx| {
                 this.open_settings_at(Section::Engine, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenMcpSettings, window, cx| {
+                this.open_settings_at(Section::Mcp, window, cx);
             }))
             .on_action(cx.listener(Self::open_pi_updates))
             .on_action(cx.listener(|this, _: &CloseSettings, _, cx| this.close_settings(cx)))

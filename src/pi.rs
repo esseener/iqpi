@@ -1,5 +1,5 @@
 //! [INPUT]: 启动配置、PATH、子进程、配置文件及 JSONL 传输。
-//! [OUTPUT]: 发现终端 Pi。缺失时提供安装入口。按会话配置启动 RPC。
+//! [OUTPUT]: 发现终端 Pi。缺失时提供安装入口。按会话配置启动 RPC 并提供 MCP 管理。
 //! [POS]: 所有 Pi 子进程复用启动配置的环境。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -10,6 +10,7 @@
 pub(crate) mod capabilities;
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub(crate) mod installer;
+pub(crate) mod mcp;
 mod process;
 pub(crate) mod profile;
 pub(crate) mod registry;
