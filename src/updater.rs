@@ -959,6 +959,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn windows_proxy_and_redirect_fallbacks_parse_cleanly() {
+        assert_eq!(
+            release::parse_windows_proxy_server("127.0.0.1:7897").as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+        assert_eq!(
+            release::parse_windows_proxy_server("http=127.0.0.1:8080;https=127.0.0.1:8443")
+                .as_deref(),
+            Some("http://127.0.0.1:8443")
+        );
+        assert_eq!(
+            release::parse_windows_proxy_server("socks=127.0.0.1:1080").as_deref(),
+            Some("socks5h://127.0.0.1:1080")
+        );
+        assert_eq!(release::parse_windows_proxy_server("   "), None);
+
+        let headers = "HTTP/1.1 302 Found\r\nLocation: https://github.com/esseener/iqpi/releases/tag/v1.2.3\r\n";
+        assert_eq!(
+            release::parse_latest_redirect_version(headers),
+            Some(version("1.2.3"))
+        );
+
+        let newer = json!({"app": "1.1.0", "pi": {"min": "1.4.0", "major": 1}});
+        let found = release::parse_compat_release(
+            &newer,
+            version("1.0.0"),
+            Some(version("1.10.0")),
+            "windows",
+            "x86_64",
+        )
+        .expect("newer compatible release");
+        assert_eq!(found.version, version("1.1.0"));
+        assert_eq!(
+            found.sha256_url.as_deref(),
+            Some("https://github.com/esseener/iqpi/releases/download/v1.1.0/SHA256SUMS.txt")
+        );
+        assert!(
+            release::parse_compat_release(
+                &newer,
+                version("1.1.0"),
+                Some(version("1.10.0")),
+                "windows",
+                "x86_64"
+            )
+            .is_none()
+        );
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn only_the_release_bundle_is_updated() {

@@ -32,13 +32,123 @@ pub(super) struct Release {
 }
 
 /// 查询 `esseener/iqpi` 上比 `current` 更新且兼容 `pi` 的最新发布。
+/// 优先访问 GitHub Releases API；遇到国内 TLS 阻塞或匿名 60/h 限流时，
+/// 依次回退 `releases/latest/download/pi-compat.json` 与 `/releases/latest` 重定向探测。
 pub(super) fn latest_release(
     current: Version,
     pi: Option<Version>,
     mirror: Option<&str>,
 ) -> Result<Option<Release>, String> {
     let url = format!("https://api.github.com/repos/{REPOSITORY}/releases?per_page=30");
-    latest_release_from(&url, current, pi, mirror)
+    match latest_release_from(&url, current, pi, mirror) {
+        Ok(found) => Ok(found),
+        Err(api_error) => {
+            if let Ok(found) = latest_release_from_compat(current, pi, mirror) {
+                return Ok(found);
+            }
+            if let Ok(found) = latest_release_from_redirect(current, pi, mirror) {
+                return Ok(found);
+            }
+            Err(api_error)
+        }
+    }
+}
+
+pub(super) fn release_for_version(version: Version, os: &str, arch: &str) -> Release {
+    let asset_name = format!("iqpi-{version}{}", asset_suffix_for(os, arch));
+    let base = format!("https://github.com/{REPOSITORY}/releases/download/v{version}");
+    Release {
+        version,
+        url: format!("{base}/{asset_name}"),
+        asset_name,
+        compat_url: Some(format!("{base}/pi-compat.json")),
+        sha256_url: Some(format!("{base}/SHA256SUMS.txt")),
+        asset_digest: None,
+    }
+}
+
+pub(super) fn parse_compat_release(
+    compat: &Value,
+    current: Version,
+    pi: Option<Version>,
+    os: &str,
+    arch: &str,
+) -> Option<Release> {
+    let version = compat["app"].as_str().and_then(Version::find_in)?;
+    if version <= current {
+        return None;
+    }
+    if pi.is_some_and(|installed| !release_supports(compat, installed)) {
+        return None;
+    }
+    Some(release_for_version(version, os, arch))
+}
+
+fn latest_release_from_compat(
+    current: Version,
+    pi: Option<Version>,
+    mirror: Option<&str>,
+) -> Result<Option<Release>, String> {
+    let url = format!("https://github.com/{REPOSITORY}/releases/latest/download/pi-compat.json");
+    let body = fetch_with_fallback(&url, current, mirror)?;
+    let compat: Value = serde_json::from_slice(&body)
+        .map_err(|error| t!("update-unexpected-answer", error = error))?;
+    if compat["app"].as_str().and_then(Version::find_in).is_none() {
+        return Err(t!(
+            "update-unexpected-answer",
+            error = "missing app version"
+        ));
+    }
+    Ok(parse_compat_release(
+        &compat,
+        current,
+        pi,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    ))
+}
+
+pub(super) fn parse_latest_redirect_version(headers: &str) -> Option<Version> {
+    headers.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if !name.trim().eq_ignore_ascii_case("location") {
+            return None;
+        }
+        let (_, tag) = value.trim().rsplit_once("/tag/")?;
+        Version::find_in(tag)
+    })
+}
+
+fn latest_release_from_redirect(
+    current: Version,
+    pi: Option<Version>,
+    mirror: Option<&str>,
+) -> Result<Option<Release>, String> {
+    let url = format!("https://github.com/{REPOSITORY}/releases/latest");
+    let mut command = Command::new("curl");
+    command
+        .args(["-sS", "-I", "--max-time", "15"])
+        .args(["-H", &format!("User-Agent: iqpi/{current}")])
+        .arg(&url);
+    configure_curl(&mut command, &url);
+    let output = command
+        .output()
+        .map_err(|error| t!("update-could-not-run-curl", error = error))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let version = parse_latest_redirect_version(&stdout)
+        .ok_or_else(|| t!("update-unexpected-answer", error = "missing redirect tag"))?;
+    if version <= current {
+        return Ok(None);
+    }
+    let release = release_for_version(version, std::env::consts::OS, std::env::consts::ARCH);
+    if let (Some(installed), Some(compat_url)) = (pi, &release.compat_url)
+        && let Ok(body) = fetch_with_fallback(compat_url, current, mirror)
+        && let Ok(compat) = serde_json::from_slice::<Value>(&body)
+        && !release_supports(&compat, installed)
+    {
+        return Ok(None);
+    }
+    Ok(Some(release))
 }
 
 pub(super) fn latest_release_from(
@@ -86,6 +196,87 @@ pub(super) fn allowed_url(url: &str) -> bool {
     false
 }
 
+pub(super) fn parse_windows_proxy_server(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalize = |scheme_prefix: &str, addr: &str| -> Option<String> {
+        let addr = addr.trim();
+        if addr.is_empty() || addr.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+            return None;
+        }
+        if addr.contains("://") {
+            Some(addr.to_string())
+        } else {
+            Some(format!("{scheme_prefix}{addr}"))
+        }
+    };
+    if !trimmed.contains('=') {
+        return normalize("http://", trimmed);
+    }
+    let entries: Vec<(&str, &str)> = trimmed
+        .split(';')
+        .filter_map(|part| part.split_once('='))
+        .map(|(k, v)| (k.trim(), v.trim()))
+        .collect();
+    for (proto, prefix) in [
+        ("https", "http://"),
+        ("http", "http://"),
+        ("socks", "socks5h://"),
+    ] {
+        if let Some((_, addr)) = entries
+            .iter()
+            .find(|(k, v)| k.eq_ignore_ascii_case(proto) && !v.is_empty())
+        {
+            return normalize(prefix, addr);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn windows_system_proxy() -> Option<String> {
+    let has_env_proxy = [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some_and(|val| !val.is_empty()));
+    if has_env_proxy {
+        return None;
+    }
+    let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+    let internet = hkcu
+        .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings")
+        .ok()?;
+    let enabled: u32 = internet.get_value("ProxyEnable").unwrap_or(0);
+    if enabled == 0 {
+        return None;
+    }
+    let server: String = internet.get_value("ProxyServer").ok()?;
+    parse_windows_proxy_server(&server)
+}
+
+fn configure_curl(command: &mut Command, url: &str) {
+    crate::platform::hide_console(command);
+    #[cfg(target_os = "windows")]
+    {
+        // Avoid spurious Schannel CRL revocation failures behind proxies while keeping TLS verification active.
+        command.arg("--ssl-no-revoke");
+        let is_loopback = url.starts_with("http://127.0.0.1:") || url.starts_with("http://[::1]:");
+        if !is_loopback && let Some(proxy) = windows_system_proxy() {
+            command.args(["--proxy", &proxy]);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = url;
+}
+
 pub(super) fn fetch(url: &str, current: Version) -> Result<Vec<u8>, String> {
     if !allowed_url(url) {
         return Err(t!("update-unexpected-answer", error = "unsupported url"));
@@ -96,7 +287,7 @@ pub(super) fn fetch(url: &str, current: Version) -> Result<Vec<u8>, String> {
         .args(["-H", "Accept: application/vnd.github+json"])
         .args(["-H", &format!("User-Agent: iqpi/{current}")])
         .arg(url);
-    crate::platform::hide_console(&mut command);
+    configure_curl(&mut command, url);
     let output = command
         .output()
         .map_err(|error| t!("update-could-not-run-curl", error = error))?;
@@ -217,7 +408,7 @@ pub(super) fn download_to(url: &str, current: Version, destination: &Path) -> Re
         .arg("-o")
         .arg(destination)
         .arg(url);
-    crate::platform::hide_console(&mut command);
+    configure_curl(&mut command, url);
     let output = command
         .output()
         .map_err(|error| t!("update-could-not-run-curl", error = error))?;
