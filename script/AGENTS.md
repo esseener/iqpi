@@ -19,5 +19,6 @@
 - `release.sh` 一起推送主分支与版本标签。核验后单独发布便携包。
 - `third-party-licenses.sh` 为 macOS 和 Linux 收集依赖与语法许可。
 - `upload-release-asset.sh` 将打包产物附到发行版本。
+- `verify.ps1` 串联 fmt、clippy、单测、图标校验、PS 语法检查与 GEB 文档同构门禁。
 
 [PROTOCOL]: Update this header on change, then check AGENTS.md
