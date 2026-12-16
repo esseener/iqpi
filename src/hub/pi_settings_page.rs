@@ -216,6 +216,14 @@ pub(super) struct PiSettingsState {
     distinct_scopes: bool,
     pub pkg_message: Option<(String, bool)>,
     pub _search_task: Task<()>,
+    pub resources_open: bool,
+    pub resources_loading: bool,
+    pub resources_error: Option<String>,
+    pub resources_catalog: Option<crate::pi::sdk::ResourceCatalog>,
+    pub resources_filter: Entity<TextInput>,
+    pub resources_project_scope: bool,
+    pub _resources_task: Task<()>,
+    _resources_filter_sub: gpui::Subscription,
 }
 
 impl PiSettingsState {
@@ -247,6 +255,9 @@ impl PiSettingsState {
         let install_input =
             cx.new(|cx| TextInput::single_line(t!("pi-pkg-install-placeholder"), cx));
         let search_input = cx.new(|cx| TextInput::single_line(t!("pi-pkg-search-placeholder"), cx));
+        let resources_filter =
+            cx.new(|cx| TextInput::single_line(t!("pi-res-search-placeholder"), cx));
+        let resources_filter_sub = cx.observe(&resources_filter, |_, _, cx| cx.notify());
 
         Self {
             project_scope: scope.clone(),
@@ -264,6 +275,14 @@ impl PiSettingsState {
             registry_error: None,
             pkg_message: None,
             _search_task: Task::ready(()),
+            resources_open: false,
+            resources_loading: false,
+            resources_error: None,
+            resources_catalog: None,
+            resources_filter,
+            resources_project_scope: false,
+            _resources_task: Task::ready(()),
+            _resources_filter_sub: resources_filter_sub,
         }
     }
 
@@ -289,6 +308,10 @@ impl PiSettingsState {
         }
         self.scope = scope;
         self.pkg_message = None;
+        self.resources_catalog = None;
+        self.resources_error = None;
+        self.resources_loading = false;
+        self._resources_task = Task::ready(());
         self.reload_from_disk(cx);
     }
 

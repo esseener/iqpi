@@ -3,10 +3,10 @@
 
 - `capabilities.rs` 定位 npm 或托管目录。切换发行版本后重新核对协议。
 - `installer.rs` Windows 首次安装共用锁定包。校验并试运行后才登记用户 PATH。
-- `sdk.rs` 校验包与会话文件版本。通过标准输入调用 Pi，按动作核对分享、JSONL 导出与反馈回执。
+- `sdk.rs` 校验包与会话文件版本。通过标准输入调用 Pi，按动作核对分享、JSONL 导出、包资源开关与反馈回执。
 - `session_import.rs` 只读校验 JSONL。确认后按快照独占创建会话副本。
 - `trust.rs` 读取最近的继承决定。持锁复核确认范围，再改写 trust.json。
-- `terminal.rs` 校验会话交接参数。构造原生终端和包资源选择器。
+- `terminal.rs` 校验会话交接参数，按需构造独立原生会话终端。
 - `process.rs` 按调用方上限排空输出。超时时结束子进程树。
 - `profile.rs` 无会话时查询本机 Pi。只比较配置文件元数据，不读取凭据。
 - `registry.rs` 限制发布元数据与包搜索请求。校验 npm 包名。

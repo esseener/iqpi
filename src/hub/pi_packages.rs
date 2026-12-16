@@ -1,18 +1,18 @@
 //! [INPUT]: 当前项目选择的 Pi 程序、配置目录和用户输入的包来源。
-//! [OUTPUT]: 显示已有包，按请求搜索、调用包命令或打开原生资源选择器。
-//! [POS]: 包操作由窗口持有。关闭设置不丢失运行状态。
+//! [OUTPUT]: 显示已有包、包内资源开关矩阵与官方包检索安装，零终端调整扩展/技能/提示/主题。
+//! [POS]: 包与资源操作由窗口持有。关闭设置不丢失运行状态。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 use gpui::{AnyElement, Context, FontWeight, div, px};
 
 use super::{HubView, InstallationState, SETTINGS_FIELD_CONTEXT, SettingsPage};
+use crate::pi::sdk::{ResourceItem, ResourceToggleRequest};
 use crate::pi_config::{self, BUILTIN_EXTENSIONS, InstalledPackage};
 use crate::sessions;
 use crate::ui::prelude::*;
 
 #[derive(Clone)]
 enum PackageAction {
-    Configure,
     Install(String),
     Remove(String),
     Update,
@@ -55,7 +55,6 @@ impl HubView {
             return;
         }
         let installation = self.package_installation(cx);
-        let project = self.viewed_project(cx);
         let Some(page) = &mut self.settings_page else {
             return;
         };
@@ -67,28 +66,15 @@ impl HubView {
         let scope = page.pi.scope.clone();
         let requested = scope.clone();
         self.package_job = Some(match &action {
-            PackageAction::Configure => t!("pi-pkg-configuring"),
             PackageAction::Install(source) => t!("pi-pkg-installing", source = source.clone()),
             PackageAction::Remove(source) => t!("pi-pkg-removing", source = source.clone()),
             PackageAction::Update => t!("pi-pkg-updating"),
         });
         page.pi.pkg_message = None;
-        // 资源选择器可能长时间等候用户。独立线程等待退出，不占用 GPUI 线程池。
         let (sender, work) = futures::channel::oneshot::channel();
         let job = action.clone();
         std::thread::spawn(move || {
             let result = match &job {
-                PackageAction::Configure => scope
-                    .agent_dir()
-                    .ok_or_else(|| t!("pi-cfg-no-path"))
-                    .and_then(|agent| {
-                        crate::pi::terminal::resources(&install, &agent, project.as_deref())
-                            .and_then(|mut command| command.status())
-                            .ok()
-                            .filter(|state| state.success())
-                            .map(|_| ())
-                            .ok_or_else(|| t!("pi-pkg-command-failed"))
-                    }),
                 PackageAction::Install(source) => {
                     pi_config::run_install_package(&install, scope, source)
                 }
@@ -108,7 +94,6 @@ impl HubView {
                 let failed = result.is_err();
                 let message = match result {
                     Ok(_) => match &action {
-                        PackageAction::Configure => t!("pi-pkg-configured"),
                         PackageAction::Install(source) => {
                             t!("pi-pkg-installed", source = source.clone())
                         }
@@ -119,10 +104,12 @@ impl HubView {
                     },
                     Err(error) => sessions::one_line(&error, 160),
                 };
+                let mut refresh_resources = false;
                 if let Some(page) = &mut this.settings_page
                     && page.pi.scope == requested
                 {
                     page.pi.reload_from_disk(cx);
+                    refresh_resources = !failed && page.pi.resources_open;
                     if let PackageAction::Install(source) = &action
                         && !failed
                         && page.pi.install_input.read(cx).text().trim() == source
@@ -135,6 +122,9 @@ impl HubView {
                 } else {
                     this.notice =
                         Some((message, if failed { Color::Error } else { Color::Success }));
+                }
+                if refresh_resources {
+                    this.load_pi_resources(cx);
                 }
                 cx.notify();
             })
@@ -161,6 +151,139 @@ impl HubView {
                 .ok();
             }
         });
+    }
+
+    fn project_trust_for_resources(
+        install: &crate::pi::Installation,
+        agent: &std::path::Path,
+        project: Option<&std::path::Path>,
+    ) -> bool {
+        let Some(project) = project else {
+            return false;
+        };
+        match crate::pi::trust::Trust::override_flag(&install.launch.args) {
+            Some("--approve" | "-a") => true,
+            Some("--no-approve" | "-na") => false,
+            _ => crate::pi::trust::Trust::load(agent, project)
+                .is_ok_and(|trust| trust.saved.is_some_and(|(_, allowed)| allowed)),
+        }
+    }
+
+    pub(super) fn load_pi_resources(&mut self, cx: &mut Context<Self>) {
+        let Some(install) = self.package_installation(cx) else {
+            if let Some(page) = &mut self.settings_page {
+                page.pi.resources_error = Some(t!("pi-not-found"));
+                cx.notify();
+            }
+            return;
+        };
+        let project = self.viewed_project(cx);
+        let Some(page) = &mut self.settings_page else {
+            return;
+        };
+        let Some(agent) = page.pi.scope.agent_dir() else {
+            page.pi.resources_error = Some(t!("pi-cfg-no-path"));
+            cx.notify();
+            return;
+        };
+        let requested = page.pi.scope.clone();
+        page.pi.resources_loading = true;
+        page.pi.resources_error = None;
+        let work = cx.background_spawn(async move {
+            let trusted = Self::project_trust_for_resources(&install, &agent, project.as_deref());
+            crate::pi::sdk::list_resources(&install, project.as_deref(), &agent, trusted)
+        });
+        page.pi._resources_task = cx.spawn(async move |this, cx| {
+            let result = work.await;
+            this.update(cx, |this, cx| {
+                if let Some(page) = &mut this.settings_page
+                    && page.pi.scope == requested
+                {
+                    page.pi.resources_loading = false;
+                    match result {
+                        Ok(catalog) => {
+                            if !catalog.has_project {
+                                page.pi.resources_project_scope = false;
+                            }
+                            page.pi.resources_catalog = Some(catalog);
+                            page.pi.resources_error = None;
+                        }
+                        Err(err) => {
+                            page.pi.resources_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
+        cx.notify();
+    }
+
+    pub(super) fn toggle_pi_resource(&mut self, item: ResourceItem, cx: &mut Context<Self>) {
+        let Some(install) = self.package_installation(cx) else {
+            return;
+        };
+        let project = self.viewed_project(cx);
+        let Some(page) = &mut self.settings_page else {
+            return;
+        };
+        if page.pi.resources_loading {
+            return;
+        }
+        let Some(agent) = page.pi.scope.agent_dir() else {
+            page.pi.resources_error = Some(t!("pi-cfg-no-path"));
+            cx.notify();
+            return;
+        };
+        let requested = page.pi.scope.clone();
+        let write_scope = if page.pi.resources_project_scope
+            && page
+                .pi
+                .resources_catalog
+                .as_ref()
+                .is_some_and(|c| c.has_project)
+        {
+            "project"
+        } else {
+            "user"
+        }
+        .to_string();
+        let req = ResourceToggleRequest {
+            write_scope,
+            enabled: !item.enabled,
+            item,
+        };
+        page.pi.resources_loading = true;
+        page.pi.resources_error = None;
+        let work = cx.background_spawn(async move {
+            let trusted = Self::project_trust_for_resources(&install, &agent, project.as_deref());
+            crate::pi::sdk::toggle_resource(&install, project.as_deref(), &agent, trusted, &req)
+        });
+        page.pi._resources_task = cx.spawn(async move |this, cx| {
+            let result = work.await;
+            this.update(cx, |this, cx| {
+                if let Some(page) = &mut this.settings_page
+                    && page.pi.scope == requested
+                {
+                    page.pi.resources_loading = false;
+                    match result {
+                        Ok(catalog) => {
+                            page.pi.resources_catalog = Some(catalog);
+                            page.pi.resources_error = None;
+                            page.pi.reload_from_disk(cx);
+                            page.pi.pkg_message = Some((t!("pi-pkg-configured"), false));
+                        }
+                        Err(err) => {
+                            page.pi.resources_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
+        cx.notify();
     }
 
     pub(super) fn search_pi_registry(&mut self, query: Option<String>, cx: &mut Context<Self>) {
@@ -341,15 +464,30 @@ impl HubView {
             .child(div().flex_1())
             .child(
                 Button::new("pi-package-resources", t!("pi-pkg-config"))
-                    .icon(IconName::Terminal)
+                    .icon(IconName::ListTree)
                     .size(ButtonSize::Compact)
-                    .style(ButtonStyle::Subtle)
+                    .style(if page.pi.resources_open {
+                        ButtonStyle::Filled
+                    } else {
+                        ButtonStyle::Subtle
+                    })
+                    .toggle_state(page.pi.resources_open)
                     .disabled(
                         busy || !self.reloading.is_empty()
                             || self.package_installation(cx).is_none(),
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.start_package_job(PackageAction::Configure, cx)
+                        let open = if let Some(page) = &mut this.settings_page {
+                            page.pi.resources_open = !page.pi.resources_open;
+                            page.pi.resources_open
+                        } else {
+                            false
+                        };
+                        if open {
+                            this.load_pi_resources(cx);
+                        } else {
+                            cx.notify();
+                        }
                     })),
             )
             .when(!installed.is_empty(), |this| {
@@ -427,6 +565,10 @@ impl HubView {
         };
         elements.push(installed_header.into_any_element());
         elements.push(installed_list);
+
+        if page.pi.resources_open {
+            elements.push(self.render_pi_resources_matrix(page, sub_bg, cx));
+        }
 
         // Part C: Direct install from npm / git / URL / local folder.
         let manual_install = h_flex()
@@ -707,5 +849,205 @@ impl HubView {
         }
 
         elements
+    }
+
+    fn render_pi_resources_matrix(
+        &self,
+        page: &SettingsPage,
+        sub_bg: gpui::Hsla,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = &cx.theme().colors;
+        let loading = page.pi.resources_loading;
+        let query = page
+            .pi
+            .resources_filter
+            .read(cx)
+            .text()
+            .trim()
+            .to_ascii_lowercase();
+        let has_project = page
+            .pi
+            .resources_catalog
+            .as_ref()
+            .is_some_and(|c| c.has_project);
+        let project_scope = page.pi.resources_project_scope && has_project;
+
+        let scope_btn = |id: &'static str, label: String, project: bool| {
+            let active = project_scope == project;
+            Button::new(id, label)
+                .size(ButtonSize::Compact)
+                .style(if active {
+                    ButtonStyle::Filled
+                } else {
+                    ButtonStyle::Subtle
+                })
+                .toggle_state(active)
+                .disabled(loading)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(page) = &mut this.settings_page {
+                        page.pi.resources_project_scope = project;
+                        cx.notify();
+                    }
+                }))
+        };
+
+        let mut panel = v_flex()
+            .gap(px(8.))
+            .p(px(10.))
+            .rounded(px(8.))
+            .bg(sub_bg)
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(6.))
+                    .flex_wrap()
+                    .when(has_project, |row| {
+                        row.child(scope_btn("pi-res-user", t!("pi-res-scope-global"), false))
+                            .child(scope_btn("pi-res-proj", t!("pi-res-scope-project"), true))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(140.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(colors.border)
+                            .bg(colors.editor_background)
+                            .child(page.pi.resources_filter.clone()),
+                    )
+                    .child(
+                        IconButton::new("pi-res-refresh", IconName::Refresh)
+                            .size(ButtonSize::Compact)
+                            .loading(loading)
+                            .disabled(loading)
+                            .on_click(cx.listener(|this, _, _, cx| this.load_pi_resources(cx))),
+                    ),
+            );
+
+        if let Some(err) = &page.pi.resources_error {
+            panel = panel.child(
+                Label::new(err.clone())
+                    .size(LabelSize::Small)
+                    .color(Color::Error),
+            );
+        }
+
+        if loading && page.pi.resources_catalog.is_none() {
+            panel = panel.child(
+                h_flex()
+                    .gap(px(8.))
+                    .py(px(4.))
+                    .child(Spinner::new().size(IconSize::XSmall).color(Color::Accent))
+                    .child(
+                        Label::new(t!("pi-res-loading"))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    ),
+            );
+            return panel.into_any_element();
+        }
+
+        let Some(catalog) = &page.pi.resources_catalog else {
+            return panel.into_any_element();
+        };
+
+        let mut shown = 0usize;
+        for (g_idx, group) in catalog.groups.iter().enumerate() {
+            let matching: Vec<&ResourceItem> = group
+                .items
+                .iter()
+                .filter(|item| {
+                    query.is_empty()
+                        || item.display_name.to_ascii_lowercase().contains(&query)
+                        || item.resource_type.to_ascii_lowercase().contains(&query)
+                        || group.label.to_ascii_lowercase().contains(&query)
+                })
+                .collect();
+            if matching.is_empty() {
+                continue;
+            }
+            shown += matching.len();
+            let mut group_col = v_flex().gap(px(4.)).child(
+                Label::new(group.label.clone())
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted)
+                    .weight(FontWeight::MEDIUM),
+            );
+            for (i_idx, item) in matching.into_iter().enumerate() {
+                let kind_label = match item.resource_type.as_str() {
+                    "extensions" => t!("pi-res-ext"),
+                    "skills" => t!("pi-res-skill"),
+                    "prompts" => t!("pi-res-prompt"),
+                    "themes" => t!("pi-res-theme"),
+                    other => other.to_string(),
+                };
+                let editable = project_scope || item.scope == "user";
+                let item_owned = item.clone();
+                group_col = group_col.child(
+                    h_flex()
+                        .id(("pi-res-item", g_idx * 1000 + i_idx))
+                        .w_full()
+                        .justify_between()
+                        .gap(px(8.))
+                        .px(px(6.))
+                        .py(px(4.))
+                        .rounded(px(6.))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(
+                                    Label::new(kind_label)
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Accent),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_size(px(12.))
+                                        .truncate()
+                                        .child(item.display_name.clone()),
+                                ),
+                        )
+                        .child(
+                            Button::new(
+                                ("pi-res-toggle", g_idx * 1000 + i_idx),
+                                if item.enabled {
+                                    t!("wallpaper-on")
+                                } else {
+                                    t!("wallpaper-off")
+                                },
+                            )
+                            .size(ButtonSize::Compact)
+                            .style(if item.enabled {
+                                ButtonStyle::Filled
+                            } else {
+                                ButtonStyle::Subtle
+                            })
+                            .toggle_state(item.enabled)
+                            .disabled(loading || !editable)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.toggle_pi_resource(item_owned.clone(), cx);
+                                },
+                            )),
+                        ),
+                );
+            }
+            panel = panel.child(group_col);
+        }
+
+        if shown == 0 {
+            panel = panel.child(
+                Label::new(t!("pi-res-empty"))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            );
+        }
+
+        panel.into_any_element()
     }
 }

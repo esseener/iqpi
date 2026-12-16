@@ -5,15 +5,174 @@
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import { readFileSync, statSync, mkdtempSync, unlinkSync, rmdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 
 const load = name => import(pathToFileURL(join(process.cwd(), "dist", name + ".js")));
 const fail = code => ({ error: code });
 
+async function handleResources(input, agent, workspace) {
+    const { SettingsManager } = await load("core/settings-manager");
+    const { DefaultPackageManager } = await load("core/package-manager");
+    let builtinExtensions = ["mcp", "codemode", "tool-search", "llama.cpp"];
+    try {
+        const extMod = await load("extensions/index");
+        if (Array.isArray(extMod?.builtInExtensions)) {
+            const names = extMod.builtInExtensions.map(e => e?.name).filter(Boolean);
+            if (names.length) builtinExtensions = names;
+        }
+    } catch {}
+    const hasProject = Boolean(input.hasProject);
+    const projectTrusted = hasProject && Boolean(input.projectTrusted);
+    const cwd = hasProject ? workspace : agent;
+    const settingsManager = SettingsManager.create(cwd, agent, { projectTrusted });
+
+    const resolveCatalog = async () => {
+        const pm = new DefaultPackageManager({
+            cwd,
+            agentDir: agent,
+            settingsManager,
+            builtinExtensions,
+            commandOutput: "capture",
+        });
+        const resolved = await pm.resolve(async () => "skip");
+        const groupMap = new Map();
+        const add = (list, resourceType) => {
+            for (const res of list ?? []) {
+                const { path, enabled, metadata } = res;
+                const origin = metadata?.origin ?? "top-level";
+                const scope = metadata?.scope ?? "user";
+                const source = metadata?.source ?? "auto";
+                const baseDir = metadata?.baseDir ?? null;
+                const key = `${origin}:${scope}:${source}:${baseDir ?? ""}`;
+                if (!groupMap.has(key)) {
+                    const label = origin === "package"
+                        ? `${source} (${scope})`
+                        : source === "builtin"
+                            ? (scope === "user" ? "Built-in" : "Built-in (project)")
+                            : (scope === "user" ? "User" : "Project");
+                    groupMap.set(key, { label, origin, scope, source, items: [] });
+                }
+                const fileName = basename(path);
+                const parentFolder = basename(dirname(path));
+                let displayName;
+                if (source === "builtin" && path.startsWith("builtin:")) {
+                    displayName = path.slice("builtin:".length);
+                } else if (resourceType === "extensions" && parentFolder !== "extensions") {
+                    displayName = `${parentFolder}/${fileName}`;
+                } else if (resourceType === "skills" && fileName === "SKILL.md") {
+                    displayName = parentFolder;
+                } else {
+                    displayName = fileName;
+                }
+                groupMap.get(key).items.push({
+                    resourceType,
+                    path,
+                    displayName,
+                    enabled: Boolean(enabled),
+                    origin,
+                    scope,
+                    source,
+                    baseDir,
+                });
+            }
+        };
+        add(resolved.extensions, "extensions");
+        add(resolved.skills, "skills");
+        add(resolved.prompts, "prompts");
+        add(resolved.themes, "themes");
+        const groups = Array.from(groupMap.values());
+        groups.sort((a, b) => {
+            if (a.origin !== b.origin) return a.origin === "package" ? -1 : 1;
+            if (a.scope !== b.scope) return a.scope === "user" ? -1 : 1;
+            return a.source.localeCompare(b.source);
+        });
+        return { hasProject: projectTrusted, groups };
+    };
+
+    if (input.action === "resources_list") {
+        return await resolveCatalog();
+    }
+
+    // resources_toggle
+    const writeScope = input.writeScope === "project" && projectTrusted ? "project" : "user";
+    const item = input.item;
+    if (!item || !["extensions", "skills", "prompts", "themes"].includes(item.resourceType)) {
+        return fail("request");
+    }
+    const enabled = Boolean(input.enabled);
+    const scopeSettings = writeScope === "project"
+        ? settingsManager.getProjectSettings()
+        : settingsManager.getGlobalSettings();
+    const stripPrefix = p => (p.startsWith("!") || p.startsWith("+") || p.startsWith("-") ? p.slice(1) : p);
+    const projectDir = join(cwd, ".pi");
+
+    if (item.origin === "top-level") {
+        const arrayKey = item.resourceType;
+        const current = [...(scopeSettings[arrayKey] ?? [])];
+        let pattern;
+        if (item.source === "builtin") {
+            pattern = item.path;
+        } else if (writeScope === "project" && item.scope === "user") {
+            pattern = item.path;
+        } else {
+            const base = item.baseDir ?? (writeScope === "project" ? projectDir : agent);
+            pattern = relative(base, item.path);
+        }
+        const candidates = new Set([pattern, item.path]);
+        if (item.baseDir) candidates.add(relative(item.baseDir, item.path));
+        const updated = current.filter(p => !candidates.has(stripPrefix(p)));
+        if (writeScope === "project" && item.scope === "user" && item.source !== "builtin" && !updated.includes(item.path)) {
+            updated.push(item.path);
+        }
+        updated.push(`${enabled ? "+" : "-"}${pattern}`);
+        if (writeScope === "project") {
+            if (arrayKey === "extensions") settingsManager.setProjectExtensionPaths(updated);
+            else if (arrayKey === "skills") settingsManager.setProjectSkillPaths(updated);
+            else if (arrayKey === "prompts") settingsManager.setProjectPromptTemplatePaths(updated);
+            else if (arrayKey === "themes") settingsManager.setProjectThemePaths(updated);
+        } else {
+            if (arrayKey === "extensions") settingsManager.setExtensionPaths(updated);
+            else if (arrayKey === "skills") settingsManager.setSkillPaths(updated);
+            else if (arrayKey === "prompts") settingsManager.setPromptTemplatePaths(updated);
+            else if (arrayKey === "themes") settingsManager.setThemePaths(updated);
+        }
+    } else {
+        const packages = [...(scopeSettings.packages ?? [])];
+        let pkgIndex = packages.findIndex(pkg => (typeof pkg === "string" ? pkg : pkg.source) === item.source);
+        if (pkgIndex === -1 && writeScope === "project") {
+            packages.push({ source: item.source, autoload: false });
+            pkgIndex = packages.length - 1;
+        }
+        if (pkgIndex !== -1) {
+            let pkg = typeof packages[pkgIndex] === "string" ? { source: packages[pkgIndex] } : { ...packages[pkgIndex] };
+            const arrayKey = item.resourceType;
+            const current = [...(pkg[arrayKey] ?? [])];
+            const pattern = relative(item.baseDir ?? dirname(item.path), item.path);
+            const updated = current.filter(p => stripPrefix(p) !== pattern);
+            updated.push(`${enabled ? "+" : "-"}${pattern}`);
+            pkg[arrayKey] = updated.length > 0 ? updated : undefined;
+            if (!["extensions", "skills", "prompts", "themes"].some(k => pkg[k] !== undefined) && pkg.autoload === undefined) {
+                packages[pkgIndex] = pkg.source;
+            } else {
+                packages[pkgIndex] = pkg;
+            }
+            if (writeScope === "project") settingsManager.setProjectPackages(packages);
+            else settingsManager.setPackages(packages);
+        }
+    }
+    if (typeof settingsManager.flush === "function") {
+        await settingsManager.flush();
+    }
+    return await resolveCatalog();
+}
+
 async function run(input) {
     const { agent, workspace, action, file, model, offline } = input;
+    if (action === "resources_list" || action === "resources_toggle") {
+        return await handleResources(input, agent, workspace);
+    }
     if (action === "keys") {
         const { KeybindingsManager, KEYBINDINGS } = await load("core/keybindings");
         const bindings = KeybindingsManager.create(agent);

@@ -1,5 +1,5 @@
 //! [INPUT]: 已验证的 Pi 与同版 Node、会话文件版本、活动分支与用户确认的选项。
-//! [OUTPUT]: 读取实际按键、解释轮换模式、调用 Pi 的分享、JSONL 导出和故障报告实现。
+//! [OUTPUT]: 读取实际按键、解释轮换模式、管理包资源开关、调用 Pi 的分享、JSONL 导出和故障报告实现。
 //! [POS]: 按需运行 Pi 自带模块。快照走标准输入，命令行不包含聊天记录和描述。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -153,12 +153,16 @@ fn invoke(pi: &Installation, workspace: &Path, mut input: Value) -> Result<Value
         })
         .or_else(|| super::find_executable("node"))
         .ok_or_else(missing)?;
-    let agent = workspace.join(
-        pi.launch
-            .agent_directory()
-            .ok_or_else(|| t!("pi-cfg-no-path"))?,
-    );
-    // 查按键、解释模型列表以及普通本地归档无需访问联网服务。
+    let agent = if let Some(override_dir) = input["agentOverride"].as_str() {
+        PathBuf::from(override_dir)
+    } else {
+        workspace.join(
+            pi.launch
+                .agent_directory()
+                .ok_or_else(|| t!("pi-cfg-no-path"))?,
+        )
+    };
+    // 查按键、解释模型列表、资源配置以及普通本地归档无需访问联网服务。
     let network =
         input["action"] == "share" || input["upload"] == true || input["attachment"] == "summary";
     let offline = !network || pi_updates::offline(pi);
@@ -169,7 +173,7 @@ fn invoke(pi: &Installation, workspace: &Path, mut input: Value) -> Result<Value
     command
         .current_dir(dir)
         .envs(pi.environment())
-        .env("PI_CODING_AGENT_DIR", agent)
+        .env("PI_CODING_AGENT_DIR", &agent)
         .env("PI_SKIP_VERSION_CHECK", "1")
         .env("GH_PROMPT_DISABLED", "1")
         .args(["--input-type=module", "--eval", ADAPTER]);
@@ -203,6 +207,138 @@ fn invoke(pi: &Installation, workspace: &Path, mut input: Value) -> Result<Value
 pub fn shortcuts(pi: &Installation, workspace: &Path) -> Result<Vec<[String; 3]>, String> {
     let mut data = invoke(pi, workspace, json!({"action":"keys"}))?;
     serde_json::from_value(data["keys"].take()).map_err(|_| t!("cmd-bad-keys"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResourceItem {
+    pub resource_type: String,
+    pub path: String,
+    pub display_name: String,
+    pub enabled: bool,
+    pub origin: String,
+    pub scope: String,
+    pub source: String,
+    pub base_dir: Option<String>,
+}
+
+impl ResourceItem {
+    fn to_json(&self) -> Value {
+        json!({
+            "resourceType": self.resource_type,
+            "path": self.path,
+            "displayName": self.display_name,
+            "enabled": self.enabled,
+            "origin": self.origin,
+            "scope": self.scope,
+            "source": self.source,
+            "baseDir": self.base_dir,
+        })
+    }
+
+    fn from_json(value: &Value) -> Option<Self> {
+        Some(Self {
+            resource_type: value["resourceType"].as_str()?.to_string(),
+            path: value["path"].as_str()?.to_string(),
+            display_name: value["displayName"].as_str()?.to_string(),
+            enabled: value["enabled"].as_bool()?,
+            origin: value["origin"].as_str()?.to_string(),
+            scope: value["scope"].as_str()?.to_string(),
+            source: value["source"].as_str()?.to_string(),
+            base_dir: value["baseDir"].as_str().map(str::to_string),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResourceGroup {
+    pub label: String,
+    pub origin: String,
+    pub scope: String,
+    pub source: String,
+    pub items: Vec<ResourceItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResourceCatalog {
+    pub has_project: bool,
+    pub groups: Vec<ResourceGroup>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ResourceToggleRequest {
+    pub write_scope: String,
+    pub item: ResourceItem,
+    pub enabled: bool,
+}
+
+pub fn parse_resource_catalog(data: Value) -> Result<ResourceCatalog, String> {
+    let fail = || t!("cmd-sdk-error");
+    let has_project = data["hasProject"].as_bool().unwrap_or(false);
+    let raw_groups = data["groups"].as_array().ok_or_else(fail)?;
+    let mut groups = Vec::with_capacity(raw_groups.len());
+    for group in raw_groups {
+        let items = group["items"]
+            .as_array()
+            .ok_or_else(fail)?
+            .iter()
+            .filter_map(ResourceItem::from_json)
+            .collect();
+        groups.push(ResourceGroup {
+            label: group["label"].as_str().ok_or_else(fail)?.to_string(),
+            origin: group["origin"].as_str().ok_or_else(fail)?.to_string(),
+            scope: group["scope"].as_str().ok_or_else(fail)?.to_string(),
+            source: group["source"].as_str().ok_or_else(fail)?.to_string(),
+            items,
+        });
+    }
+    Ok(ResourceCatalog {
+        has_project,
+        groups,
+    })
+}
+
+pub fn list_resources(
+    pi: &Installation,
+    workspace: Option<&Path>,
+    agent_dir: &Path,
+    project_trusted: bool,
+) -> Result<ResourceCatalog, String> {
+    let cwd = workspace.unwrap_or(agent_dir);
+    let data = invoke(
+        pi,
+        cwd,
+        json!({
+            "action": "resources_list",
+            "agentOverride": agent_dir,
+            "hasProject": workspace.is_some(),
+            "projectTrusted": project_trusted,
+        }),
+    )?;
+    parse_resource_catalog(data)
+}
+
+pub fn toggle_resource(
+    pi: &Installation,
+    workspace: Option<&Path>,
+    agent_dir: &Path,
+    project_trusted: bool,
+    req: &ResourceToggleRequest,
+) -> Result<ResourceCatalog, String> {
+    let cwd = workspace.unwrap_or(agent_dir);
+    let data = invoke(
+        pi,
+        cwd,
+        json!({
+            "action": "resources_toggle",
+            "agentOverride": agent_dir,
+            "hasProject": workspace.is_some(),
+            "projectTrusted": project_trusted,
+            "writeScope": req.write_scope,
+            "item": req.item.to_json(),
+            "enabled": req.enabled,
+        }),
+    )?;
+    parse_resource_catalog(data)
 }
 
 pub fn expand_scope(
@@ -448,5 +584,32 @@ mod tests {
         );
         let abs_txt = std::env::temp_dir().join("notes.txt");
         assert!(snapshot.export_jsonl(&install, &abs_txt).is_err());
+    }
+
+    #[test]
+    fn resource_catalog_parses_grouped_entries() {
+        let parsed = parse_resource_catalog(json!({
+            "hasProject": true,
+            "groups": [{
+                "label": "npm:demo (user)",
+                "origin": "package",
+                "scope": "user",
+                "source": "npm:demo",
+                "items": [{
+                    "resourceType": "extensions",
+                    "path": "/ext/a.ts",
+                    "displayName": "a.ts",
+                    "enabled": true,
+                    "origin": "package",
+                    "scope": "user",
+                    "source": "npm:demo",
+                    "baseDir": "/ext"
+                }]
+            }]
+        }))
+        .unwrap();
+        assert!(parsed.has_project);
+        assert_eq!(parsed.groups.len(), 1);
+        assert_eq!(parsed.groups[0].items[0].display_name, "a.ts");
     }
 }
