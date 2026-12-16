@@ -111,6 +111,7 @@ pub(super) fn builtin() -> Vec<SlashCommand> {
         ),
         command("settings", t!("settings-sec-pi-engine"), None, Some("⌘,")),
         command("mcp", t!("slash-mcp"), None, None),
+        command("llama", t!("slash-llama"), None, None),
         command("scoped-models", t!("cmd-scope"), None, None),
         command(
             "import",
@@ -225,30 +226,20 @@ pub(super) fn from_pi(data: &Value) -> Vec<SlashCommand> {
             {
                 return None;
             }
-            // Pi 1.10 也会枚举终端内置扩展。RPC 下 llama 只提示需要终端；mcp 已由壳内管理面板接管。
-            let info = &command["sourceInfo"];
-            let needs_tui = info["source"] == "builtin"
-                && matches!(
-                    (name, info["path"].as_str()),
-                    ("llama", Some("builtin:llama.cpp"))
-                );
+            // Pi 1.10 内置的 mcp / llama 已全部由壳内面板接管；仅保留真正外部扩展作为扩展命令。
+            let _ = &command["sourceInfo"];
             let source = match command["source"].as_str() {
-                Some("extension") if needs_tui => Source::Terminal,
                 Some("prompt") => Source::Prompt,
                 Some("skill") => Source::Skill,
                 _ => Source::Extension,
             };
             Some(SlashCommand {
                 name: name.to_string().into(),
-                description: if needs_tui {
-                    t!("slash-terminal-guide")
-                } else {
-                    command["description"]
-                        .as_str()
-                        .map(|text| crate::sessions::one_line(text, 120))
-                        .unwrap_or_default()
-                }
-                .into(),
+                description: command["description"]
+                    .as_str()
+                    .map(|text| crate::sessions::one_line(text, 120))
+                    .unwrap_or_default()
+                    .into(),
                 source,
                 arguments: None,
                 keys: None,
@@ -468,8 +459,8 @@ mod tests {
             {"name":"other","source":"extension","sourceInfo":{"source":"builtin","path":"builtin:other"}}
         ]});
         let (commands, count) = catalog(&data, &Default::default());
-        assert_eq!(count, Some(2));
-        assert!(terminal_only(&commands, "llama"));
+        assert_eq!(count, Some(1));
+        assert!(!terminal_only(&commands, "llama"));
         assert!(!terminal_only(&commands, "mcp"));
         assert!(!terminal_only(&commands, "other"));
     }
@@ -483,6 +474,7 @@ mod tests {
         assert_eq!(count, Some(2));
         assert!(!terminal_only(&list, "custom-ext"));
         assert!(!terminal_only(&list, "mcp"));
+        assert!(!terminal_only(&list, "llama"));
         assert!(terminal_only(&list, "new-cli"));
         for name in crate::pi::capabilities::TERMINAL.split_whitespace() {
             assert_eq!(
@@ -490,6 +482,7 @@ mod tests {
                 1,
                 "{name}"
             );
+            assert!(!terminal_only(&list, name), "{name} should be native");
         }
         for key in [
             "share",

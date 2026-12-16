@@ -89,6 +89,7 @@ impl ChatView {
             }
             "settings" => window.dispatch_action(Box::new(crate::hub::OpenPiSettings), cx),
             "mcp" => window.dispatch_action(Box::new(crate::hub::OpenMcpSettings), cx),
+            "llama" => window.dispatch_action(Box::new(crate::hub::OpenLlamaManager), cx),
             "resume" => window.dispatch_action(Box::new(crate::hub::SearchSessions), cx),
             "reload" => window.dispatch_action(Box::new(crate::hub::ReloadSessions), cx),
             "quit" => window.dispatch_action(Box::new(crate::hub::CloseChat), cx),

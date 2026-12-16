@@ -24,6 +24,7 @@
 - `pi_status.rs` 显示安装版本、会话版本与差异。提供提醒开关和终端入口。
 - `updates.rs` 标注 Pi 版本和 iqpi 外壳名。提供 Pi 内核、模型目录、iqpi 外壳更新与 HTTPS 镜像配置入口。
 - `reload.rs` 汇集手动、自动与单会话重载。复核配置和忙闲。
+- `llama_page.rs` 在设置页及 /llama 命令入口提供 llama.cpp 本地模型加载、卸载与 Hugging Face 拉取面板。
 - `login.rs` 搜索及展开提供商，转发登录问答。确认退出前核对账户。
 - `setups_page.rs` 编辑启动配置。项目菜单提供切换、重载和移除入口。
 - `wallpaper_page.rs` 并列展示默认压暗、全部统一开关与玻璃选项。按需展开来源、缩放与轮换。

@@ -51,6 +51,7 @@ actions!(
         OpenSettings,
         OpenPiSettings,
         OpenMcpSettings,
+        OpenLlamaManager,
         CloseSettings,
         Minimize,
         Zoom,
@@ -71,6 +72,7 @@ actions!(
 );
 
 mod closing;
+mod llama_page;
 mod login;
 mod mcp_page;
 mod models_editor;
@@ -349,6 +351,7 @@ struct SettingsPage {
     pub(in crate::hub) pi: pi_settings_page::PiSettingsState,
     pub(in crate::hub) mcp: mcp_page::McpPageState,
     pub(in crate::hub) custom_models: models_editor::CustomModelsState,
+    pub(in crate::hub) llama: llama_page::LlamaPageState,
     focus_handle: FocusHandle,
     scroll: ScrollHandle,
 }
@@ -3049,6 +3052,7 @@ impl HubView {
             let pi = pi_settings_page::PiSettingsState::new(self.current_pi_scope(cx), cx);
             let mcp = mcp_page::McpPageState::new(cx);
             let custom_models = models_editor::CustomModelsState::new(cx);
+            let llama = llama_page::LlamaPageState::new(cx);
             self.settings_page = Some(SettingsPage {
                 more_categories: false,
                 wallpaper_detail: None,
@@ -3071,6 +3075,7 @@ impl HubView {
                 pi,
                 mcp,
                 custom_models,
+                llama,
                 focus_handle: cx.focus_handle(),
                 scroll: ScrollHandle::new(),
             });
@@ -3500,6 +3505,9 @@ impl Render for HubView {
             }))
             .on_action(cx.listener(|this, _: &OpenMcpSettings, window, cx| {
                 this.open_settings_at(Section::Mcp, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenLlamaManager, window, cx| {
+                this.open_llama_manager(window, cx);
             }))
             .on_action(cx.listener(Self::open_pi_updates))
             .on_action(cx.listener(|this, _: &CloseSettings, _, cx| this.close_settings(cx)))

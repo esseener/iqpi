@@ -10,6 +10,7 @@
 pub(crate) mod capabilities;
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub(crate) mod installer;
+pub(crate) mod llama;
 pub(crate) mod mcp;
 pub(crate) mod models_file;
 mod process;
