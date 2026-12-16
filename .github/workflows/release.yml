@@ -56,7 +56,10 @@ jobs:
           if (-not $zip) { throw "Windows portable zip not found" }
           $hash = (Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $($zip.Name)" | Set-Content -LiteralPath "target/release/SHA256SUMS.txt" -Encoding ascii
-          & "target/release/iqpi.exe" --pi-compat | Set-Content -LiteralPath "target/release/pi-compat.json" -Encoding utf8
+          $exePath = (Resolve-Path -LiteralPath "target/release/iqpi.exe").Path
+          $compat = (cmd /c "`"$exePath`" --pi-compat" | Out-String).Trim()
+          if ([string]::IsNullOrWhiteSpace($compat)) { throw "Failed to generate pi-compat.json" }
+          Set-Content -LiteralPath "target/release/pi-compat.json" -Value $compat -Encoding utf8
           Copy-Item -LiteralPath "script/install-windows.ps1" -Destination "target/release/install-iqpi.ps1" -Force
           "ASSET=$($zip.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 

@@ -111,7 +111,7 @@ if (-not $sourceExe) {
     throw "Could not find iqpi.exe. Pass -SourceDir <folder containing iqpi.exe>."
 }
 
-$versionText = (& $sourceExe --version | Out-String).Trim()
+$versionText = (cmd /c "`"$sourceExe`" --version" | Out-String).Trim()
 $version = if ($versionText -match '(\d+\.\d+\.\d+)') { $Matches[1] } else { '1.0.0' }
 
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
