@@ -96,7 +96,7 @@ impl HubView {
             if Settings::get(cx).tray_icon && crate::platform::tray::is_running() {
                 match Settings::get(cx).close_behavior {
                     crate::settings::CloseBehavior::Tray => {
-                        crate::platform::hide_window(window);
+                        hub.update(cx, |hub, cx| hub.hide_to_tray(window, cx)).ok();
                         return false;
                     }
                     crate::settings::CloseBehavior::Ask => {
@@ -143,11 +143,11 @@ impl HubView {
                 this.confirming_close = false;
                 match choice {
                     Some(0) => {
-                        crate::platform::hide_window(window);
+                        this.hide_to_tray(window, cx);
                     }
                     Some(1) => {
                         crate::settings::set(cx, "close_behavior", serde_json::json!("tray"));
-                        crate::platform::hide_window(window);
+                        this.hide_to_tray(window, cx);
                     }
                     Some(2) => {
                         if this.can_close_now_with(&Target::Quit, true, window, cx) {

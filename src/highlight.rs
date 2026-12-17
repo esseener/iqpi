@@ -1,6 +1,6 @@
 //! [INPUT]: syntect 语法集、代码文本与主题语法色。
-//! [OUTPUT]: 返回带范围和颜色的高亮结果。
-//! [POS]: 聊天和差异视图共用有容量限制的缓存。
+//! [OUTPUT]: 按围栏代码块按需懒加载语法集，返回高亮结果并支持后台清理缓存。
+//! [POS]: 聊天和差异视图共用有容量限制的缓存；普通对话未出现代码块时不触发词库加载。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 //! Syntax highlighting for code blocks in answers: syntect with bat's syntax
@@ -43,6 +43,25 @@ pub fn preload() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         std::thread::spawn(syntaxes);
+    });
+}
+
+/// 仅当文本包含围栏代码块标记时在后台预热语法库，避免纯文本会话占用数倍语法解析内存。
+pub fn maybe_preload_for_text(text: &str) -> bool {
+    let found = text.contains("```") || text.contains("~~~");
+    if found {
+        preload();
+    }
+    found
+}
+
+/// 清理当前线程已缓存的代码高亮片段（保留主题调色板），供后台或托盘收缩内存时调用。
+pub fn clear_cache() {
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.entries.clear();
+        cache.order.clear();
+        cache.bytes = 0;
     });
 }
 
@@ -278,5 +297,25 @@ mod tests {
         }
         assert!(highlight(code, Some("no-such-language"), &colors).is_none());
         assert!(highlight(code, None, &colors).is_none());
+    }
+
+    #[test]
+    fn clear_cache_empties_entries_without_breaking_subsequent_highlights() {
+        let colors = SyntaxColors::github_dark();
+        let first = highlight("let x = 1;\n", Some("rust"), &colors).expect("rust highlight");
+        CACHE.with(|cache| {
+            let c = cache.borrow();
+            assert!(!c.entries.is_empty());
+        });
+        clear_cache();
+        CACHE.with(|cache| {
+            let c = cache.borrow();
+            assert!(c.entries.is_empty());
+            assert!(c.order.is_empty());
+            assert_eq!(c.bytes, 0);
+        });
+        let again =
+            highlight("let x = 1;\n", Some("rust"), &colors).expect("highlight after clear");
+        assert_eq!(first, again);
     }
 }

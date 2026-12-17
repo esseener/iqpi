@@ -15,6 +15,7 @@
 - `profile.rs` 无会话时查询本机 Pi。只比较配置文件元数据，不读取凭据。
 - `registry.rs` 限制发布元数据与包搜索请求。校验 npm 包名。
 - `settings_file.rs` 与 Pi 共用配置目录锁。读改写期间持锁，按原路径原子替换。
+- `shim.rs` 解析 Windows npm 与托管 `.cmd` 包装脚本为直连 `node.exe <cli.js>` 参数，绕过冗余壳进程并兜底回退。
 - `tests.rs` 验证版本范围、目录参数、环境变量和显式提示词的优先级。
 
 [PROTOCOL]: Update this header on change, then check AGENTS.md

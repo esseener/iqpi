@@ -356,9 +356,8 @@ pub fn probe_live_status(
     agent_dir: &Path,
 ) -> Result<McpOverview, String> {
     let mut overview = load_configs(agent_dir, workspace);
-    let mut command = super::command(&installation.executable);
+    let mut command = installation.command();
     command
-        .envs(installation.environment())
         .env("PI_CODING_AGENT_DIR", agent_dir)
         .args(["mcp", "list", "--json"]);
     if let Some(dir) = workspace {
@@ -536,11 +535,12 @@ pub fn run_auth_command(
     if !valid_server_name(name) {
         return Err(t!("mcp-invalid-name"));
     }
-    let mut command = super::command(&installation.executable);
-    command
-        .envs(installation.environment())
-        .env("PI_CODING_AGENT_DIR", agent_dir)
-        .args(["mcp", if login { "login" } else { "logout" }, name]);
+    let mut command = installation.command();
+    command.env("PI_CODING_AGENT_DIR", agent_dir).args([
+        "mcp",
+        if login { "login" } else { "logout" },
+        name,
+    ]);
     if scope == McpScope::Project {
         command.arg("-l");
     }

@@ -1,5 +1,5 @@
 //! [INPUT]: GPUI 窗口尺寸、壁纸投影与调节控件、会话、Pi 安装信息、wechat_guard 与设置。
-//! [OUTPUT]: 按 Pi 事件更新侧栏并协调微信自连、断线退避重连、跨标签页接管与退出前并发停机。关闭前核对未发内容。
+//! [OUTPUT]: 按 Pi 事件更新侧栏并协调微信自连、断线退避重连、跨标签页接管、托盘隐藏内存回收与退出前并发停机。关闭前核对未发内容。
 //! [POS]: 按启动配置隔离首页状态。Windows 会话每帧重新登记输入焦点。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -934,6 +934,21 @@ impl HubView {
             .filter_map(|chat| chat.update(cx, |view, _| view.take_process_for_shutdown()))
             .collect();
         crate::jsonl::JsonlProcess::shutdown_all(processes, std::time::Duration::from_secs(6));
+    }
+
+    /// 隐藏到 Windows 系统托盘并安全收缩后台缓存与物理工作集，不影响微信保活与前台响应速度。
+    #[cfg(target_os = "windows")]
+    pub fn hide_to_tray(&mut self, window: &Window, cx: &mut Context<Self>) {
+        crate::platform::hide_window(window);
+        let active = self.active_chat.as_ref();
+        for chat in self.open_chats() {
+            if Some(&chat) != active {
+                chat.update(cx, |view, _| view.trim_inactive_caches());
+            }
+        }
+        crate::ui::media::trim_background(cx);
+        crate::highlight::clear_cache();
+        crate::platform::trim_working_set();
     }
 
     // The pi of each setup.

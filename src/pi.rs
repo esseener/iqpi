@@ -20,6 +20,7 @@ pub(crate) mod registry;
 pub(crate) mod sdk;
 pub(crate) mod session_import;
 pub(crate) mod settings_file;
+mod shim;
 pub(crate) mod terminal;
 pub(crate) mod trust;
 
@@ -222,11 +223,12 @@ impl Installation {
     /// pi as this setup runs it: its `PATH`, agent directory and variables.
     /// Every pi the app starts for the setup goes through here.
     pub fn command(&self) -> Command {
-        let mut command = command(&self.executable);
-        for (name, value) in self.environment() {
-            command.env(name, value);
-        }
-        command
+        shim::build_command(
+            &self.executable,
+            remembered_node_dir(&self.executable),
+            || find_on_path("node"),
+            self.environment(),
+        )
     }
 
     /// The variables `command` sets, for the places that start pi another
@@ -300,13 +302,17 @@ impl fmt::Display for CheckError {
     }
 }
 
-/// A `Command` that runs pi without opening a console window.
-///
-/// On Windows pi is usually the npm shim `pi.cmd`. Rust starts a batch file
-/// through `cmd.exe` itself and escapes the arguments the way `cmd.exe` reads
-/// them (or refuses the ones it cannot escape), so a folder called `R&D` in a
-/// session path is not read as a second command. A hand-written `cmd /c`
-/// would get the plain quoting, which `cmd.exe` does not follow.
+fn remembered_node_dir(executable: &Path) -> Option<PathBuf> {
+    NODE_DIRECTORY.read().ok().and_then(|remembered| {
+        remembered
+            .iter()
+            .find(|(known, _)| known == executable)
+            .or(remembered.last())
+            .map(|(_, entry)| entry.directory.clone())
+    })
+}
+
+/// 原始无包装代理命令（供安装器自检实测 `pi.cmd` 与直接启动 `node` 的 SDK 工具使用）。
 fn command(executable: &Path) -> Command {
     let mut command = Command::new(executable);
     crate::platform::hide_console(&mut command);
@@ -337,17 +343,19 @@ pub fn check_installation(launch: &Launch) -> Result<Installation, CheckError> {
         }
     };
     remember_node_directory(&executable);
-    let mut version_command = command(&executable);
-    let output = run_with_timeout(
-        version_command
-            .arg("--version")
-            .envs(launch.environment(&executable)),
-        COMMAND_TIMEOUT,
-    )
-    .map_err(|details| CheckError::VersionUnreadable {
-        executable: executable.clone(),
-        details,
-    })?;
+    let mut version_command = shim::build_command(
+        &executable,
+        remembered_node_dir(&executable),
+        || find_on_path("node"),
+        launch.environment(&executable),
+    );
+    let output =
+        run_with_timeout(version_command.arg("--version"), COMMAND_TIMEOUT).map_err(|details| {
+            CheckError::VersionUnreadable {
+                executable: executable.clone(),
+                details,
+            }
+        })?;
 
     let version = Version::find_in(&output).ok_or_else(|| CheckError::VersionUnreadable {
         executable: executable.clone(),

@@ -1,6 +1,6 @@
 //! [INPUT]: Markdown 图片目标、裸 URL / 本地路径、代理 curl 配置与像素缩放解码器。
-//! [OUTPUT]: 后台拉取并缓存本地/远程/内联图片，提供 InlineMediaCard、remove_cached_remote、local_path_matches_text 与按序号增量的 MediaStore 更新追踪。
-//! [POS]: 对话富媒体基础设施，与 lightbox、toast、selectable 和 ChatView 行重排订阅协同工作。
+//! [OUTPUT]: 后台拉取并按条目与字节双重预算缓存图片，提供 `trim_background` 后台缩减、InlineMediaCard、remove_cached_remote 与增量更新追踪。
+//! [POS]: 对话富媒体基础设施，兼顾轻量化内存上限并协同 lightbox、toast、selectable 和 ChatView 工作。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -26,7 +26,10 @@ use super::toast;
 
 const MAX_LOCAL_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_REMOTE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_CACHE_ENTRIES: usize = 64;
+const MAX_CACHE_ENTRIES: usize = 32;
+const MAX_CACHE_BYTES: usize = 24 * 1024 * 1024;
+const BACKGROUND_CACHE_ENTRIES: usize = 6;
+const BACKGROUND_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_BARE_MEDIA_PER_ROW: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -488,10 +491,12 @@ enum MediaEntry {
     ReadyRaster {
         image: Arc<RenderImage>,
         size: (u32, u32),
+        bytes: usize,
         touched: u64,
     },
     ReadySvg {
         image: Arc<gpui::Image>,
+        bytes: usize,
         touched: u64,
     },
     Failed {
@@ -507,6 +512,13 @@ impl MediaEntry {
             Self::ReadyRaster { touched, .. }
             | Self::ReadySvg { touched, .. }
             | Self::Failed { touched, .. } => *touched,
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Self::ReadyRaster { bytes, .. } | Self::ReadySvg { bytes, .. } => *bytes,
+            Self::Loading { .. } | Self::Failed { .. } => 0,
         }
     }
 
@@ -528,6 +540,37 @@ fn should_commit_loaded(entry: Option<&MediaEntry>, expected_job: u64) -> bool {
     )
 }
 
+fn select_eviction_victims(
+    entries: &HashMap<MediaSource, MediaEntry>,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    keep: Option<&MediaSource>,
+) -> Vec<MediaSource> {
+    if entries.len() <= max_entries && total_bytes <= max_bytes {
+        return Vec::new();
+    }
+    let mut candidates: Vec<(u64, usize, MediaSource)> = entries
+        .iter()
+        .filter(|(k, entry)| !matches!(entry, MediaEntry::Loading { .. }) && keep != Some(*k))
+        .map(|(k, entry)| (entry.touched(), entry.bytes(), k.clone()))
+        .collect();
+    candidates.sort_by_key(|(touched, _, _)| *touched);
+
+    let mut rem_entries = entries.len();
+    let mut rem_bytes = total_bytes;
+    let mut victims = Vec::new();
+    for (_, bytes, key) in candidates {
+        if rem_entries <= max_entries && rem_bytes <= max_bytes {
+            break;
+        }
+        rem_entries = rem_entries.saturating_sub(1);
+        rem_bytes = rem_bytes.saturating_sub(bytes);
+        victims.push(key);
+    }
+    victims
+}
+
 struct GlobalMedia(Entity<MediaStore>);
 impl Global for GlobalMedia {}
 
@@ -535,6 +578,7 @@ const MAX_RECENT_UPDATES: usize = 64;
 
 pub struct MediaStore {
     entries: HashMap<MediaSource, MediaEntry>,
+    total_bytes: usize,
     clock: u64,
     change_seq: u64,
     recent_updates: VecDeque<(u64, MediaSource)>,
@@ -579,20 +623,31 @@ impl MediaStore {
         self.clock
     }
 
-    fn evict_if_full(&mut self, cx: &mut Context<Self>) {
-        while self.entries.len() >= MAX_CACHE_ENTRIES {
-            let victim = self
-                .entries
-                .iter()
-                .filter(|(_, entry)| !matches!(entry, MediaEntry::Loading { .. }))
-                .min_by_key(|(_, entry)| entry.touched())
-                .map(|(k, _)| k.clone());
-            let Some(key) = victim else {
-                break;
-            };
-            if let Some(MediaEntry::ReadyRaster { image, .. }) = self.entries.remove(&key) {
+    fn remove_entry(&mut self, key: &MediaSource, cx: &mut Context<Self>) {
+        if let Some(removed) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes());
+            if let MediaEntry::ReadyRaster { image, .. } = removed {
                 cx.drop_image(image, None);
             }
+        }
+    }
+
+    fn evict_to_budget(
+        &mut self,
+        max_entries: usize,
+        max_bytes: usize,
+        keep: Option<&MediaSource>,
+        cx: &mut Context<Self>,
+    ) {
+        let victims = select_eviction_victims(
+            &self.entries,
+            self.total_bytes,
+            max_entries,
+            max_bytes,
+            keep,
+        );
+        for key in victims {
+            self.remove_entry(&key, cx);
         }
     }
 
@@ -610,9 +665,7 @@ impl MediaStore {
         if let MediaSource::Remote(url) = source {
             let _ = std::fs::remove_file(cache_file_for_url(url.as_ref()));
         }
-        if let Some(MediaEntry::ReadyRaster { image, .. }) = self.entries.remove(source) {
-            cx.drop_image(image, None);
-        }
+        self.remove_entry(source, cx);
         self.record_update(source.clone());
         let _ = self.start_load(source.clone(), tick, cx);
         cx.notify();
@@ -621,16 +674,20 @@ impl MediaStore {
     fn evict_remote(&mut self, url: &str, cx: &mut Context<Self>) {
         let _ = std::fs::remove_file(cache_file_for_url(url));
         let key = MediaSource::Remote(SharedString::from(url.to_string()));
-        if let Some(MediaEntry::ReadyRaster { image, .. }) = self.entries.remove(&key) {
-            cx.drop_image(image, None);
-        }
+        self.remove_entry(&key, cx);
         self.record_update(key);
         cx.notify();
     }
 
     fn start_load(&mut self, source: MediaSource, tick: u64, cx: &mut Context<Self>) -> MediaEntry {
-        self.evict_if_full(cx);
+        self.evict_to_budget(
+            MAX_CACHE_ENTRIES.saturating_sub(1),
+            MAX_CACHE_BYTES,
+            None,
+            cx,
+        );
         let entry = MediaEntry::Loading { job_id: tick };
+        self.remove_entry(&source, cx);
         self.entries.insert(source.clone(), entry.clone());
         let decode_job = cx.background_spawn({
             let source = source.clone();
@@ -641,29 +698,37 @@ impl MediaStore {
             let _ = this.update(cx, |store, cx| {
                 // 仅当条目仍属于本次加载任务时才写回，避免重试/驱逐后被旧后台任务覆盖。
                 if !should_commit_loaded(store.entries.get(&source), tick) {
-                    if let Ok(DecodedThumb::Raster(image, _)) = result {
+                    if let Ok(DecodedThumb::Raster(image, _, _)) = result {
                         cx.drop_image(image, None);
                     }
                     return;
                 }
                 let done_tick = store.next_tick();
                 let next = match result {
-                    Ok(DecodedThumb::Raster(image, size)) => MediaEntry::ReadyRaster {
+                    Ok(DecodedThumb::Raster(image, size, bytes)) => MediaEntry::ReadyRaster {
                         image,
                         size,
+                        bytes,
                         touched: done_tick,
                     },
-                    Ok(DecodedThumb::Svg(bytes)) => MediaEntry::ReadySvg {
-                        image: Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Svg, bytes)),
-                        touched: done_tick,
-                    },
+                    Ok(DecodedThumb::Svg(bytes)) => {
+                        let byte_len = bytes.len();
+                        MediaEntry::ReadySvg {
+                            image: Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Svg, bytes)),
+                            bytes: byte_len,
+                            touched: done_tick,
+                        }
+                    }
                     Err(error) => MediaEntry::Failed {
                         error: error.into(),
                         touched: done_tick,
                     },
                 };
                 store.record_update(source.clone());
-                store.entries.insert(source, next);
+                store.remove_entry(&source, cx);
+                store.total_bytes = store.total_bytes.saturating_add(next.bytes());
+                store.entries.insert(source.clone(), next);
+                store.evict_to_budget(MAX_CACHE_ENTRIES, MAX_CACHE_BYTES, Some(&source), cx);
                 cx.notify();
             });
         })
@@ -673,7 +738,7 @@ impl MediaStore {
 }
 
 enum DecodedThumb {
-    Raster(Arc<RenderImage>, (u32, u32)),
+    Raster(Arc<RenderImage>, (u32, u32), usize),
     Svg(Vec<u8>),
 }
 
@@ -690,7 +755,21 @@ async fn decode_thumbnail(source: &MediaSource) -> Result<DecodedThumb, String> 
         raster::DecodeError::Invalid => "invalid image data".to_string(),
     })?;
     let size = decoded.source;
-    Ok(DecodedThumb::Raster(raster::texture(decoded.pixels), size))
+    let bytes = decoded.pixels.width() as usize * decoded.pixels.height() as usize * 4;
+    Ok(DecodedThumb::Raster(
+        raster::texture(decoded.pixels),
+        size,
+        bytes,
+    ))
+}
+
+/// 隐藏到托盘后主动将解码图片缓存收缩至后台低配额，释放 GPU 纹理占用；保留的图源在本地磁盘，回到前台时自动重解。
+pub fn trim_background(cx: &mut App) {
+    if let Some(store) = cx.try_global::<GlobalMedia>().map(|g| g.0.clone()) {
+        store.update(cx, |s, cx| {
+            s.evict_to_budget(BACKGROUND_CACHE_ENTRIES, BACKGROUND_CACHE_BYTES, None, cx);
+        });
+    }
 }
 
 pub fn remove_cached_remote(url: &str, cx: &mut App) {
@@ -706,6 +785,7 @@ pub fn init(cx: &mut App) -> Entity<MediaStore> {
     }
     let entity = cx.new(|_| MediaStore {
         entries: HashMap::new(),
+        total_bytes: 0,
         clock: 0,
         change_seq: 0,
         recent_updates: VecDeque::new(),
@@ -1051,7 +1131,10 @@ mod tests {
             .expect("jpeg decode should succeed");
         std::fs::remove_dir_all(&dir).ok();
         match decoded {
-            DecodedThumb::Raster(_, size) => assert_eq!(size, (32, 20)),
+            DecodedThumb::Raster(_, size, bytes) => {
+                assert_eq!(size, (32, 20));
+                assert_eq!(bytes, 32 * 20 * 4);
+            }
             DecodedThumb::Svg(_) => panic!("expected raster"),
         }
     }
@@ -1089,6 +1172,7 @@ mod tests {
     fn media_store_tracks_coalesced_updates_and_overflow_fallback() {
         let mut store = MediaStore {
             entries: HashMap::new(),
+            total_bytes: 0,
             clock: 0,
             change_seq: 0,
             recent_updates: VecDeque::new(),
@@ -1109,5 +1193,48 @@ mod tests {
         }
         assert_eq!(store.updates_since(0), None);
         assert!(store.updates_since(store.change_seq() - 5).is_some());
+    }
+
+    #[test]
+    fn eviction_enforces_byte_and_background_budgets_while_keeping_pinned() {
+        let mut entries = HashMap::new();
+        let make = |i: usize| MediaSource::Remote(format!("https://example.com/{i}.png").into());
+        let svg_bytes = 6 * 1024 * 1024;
+        for i in 0..5 {
+            entries.insert(
+                make(i),
+                MediaEntry::ReadySvg {
+                    image: Arc::new(gpui::Image::from_bytes(
+                        gpui::ImageFormat::Svg,
+                        b"<svg/>".to_vec(),
+                    )),
+                    bytes: svg_bytes,
+                    touched: i as u64,
+                },
+            );
+        }
+        // 保护最旧的 pinned 项，总字节 30 MiB -> 24 MiB 应淘汰第 1 条（最旧未受保护项），且加载中不受影响。
+        let loading = make(99);
+        entries.insert(loading.clone(), MediaEntry::Loading { job_id: 10 });
+        let pinned = make(0);
+        let victims = select_eviction_victims(
+            &entries,
+            5 * svg_bytes,
+            MAX_CACHE_ENTRIES,
+            MAX_CACHE_BYTES,
+            Some(&pinned),
+        );
+        assert_eq!(victims, vec![make(1)]);
+
+        // 后台缩减预算为 6 条 / 8 MiB，需逐出至剩余字节 <= 8 MiB（1 条 6 MiB）。
+        let bg_victims = select_eviction_victims(
+            &entries,
+            5 * svg_bytes,
+            BACKGROUND_CACHE_ENTRIES,
+            BACKGROUND_CACHE_BYTES,
+            None,
+        );
+        assert_eq!(bg_victims, vec![make(0), make(1), make(2), make(3)]);
+        assert!(!bg_victims.contains(&loading));
     }
 }

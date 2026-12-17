@@ -672,7 +672,6 @@ impl ChatView {
         plugins: Entity<PluginRegistry>,
         cx: &mut Context<Self>,
     ) -> Self {
-        crate::highlight::preload();
         let composer = cx.new(|cx| TextInput::new(composer_placeholder(), cx).with_attachments());
         // The send button's state depends on composer text, cursor, and attachment count.
         let mut prev_composer: Option<(SharedString, Option<usize>, usize)> = None;
@@ -1074,15 +1073,34 @@ impl ChatView {
             && !self.has_active_channel()
     }
 
-    /// 释放空闲后台会话的 Pi 子进程，保留已渲染消息、滚动位置与输入草稿。
+    /// 释放空闲后台会话的 Pi 子进程，清理 Markdown 排版缓存，保留已渲染消息、滚动位置与输入草稿。
     pub fn hibernate(&mut self) -> bool {
         if !self.can_hibernate() {
             return false;
         }
         self._events_task = Task::ready(());
         self._wechat_start_task = Task::ready(());
+        self.markdown_cache.clear();
         self.connection = Connection::Hibernated;
         true
+    }
+
+    /// 隐藏到托盘后清空后台会话 Markdown 解析与宽测缓存；切回时自动按可见行即时恢复，不影响会话状态与微信保活。
+    pub fn trim_inactive_caches(&mut self) {
+        self.markdown_cache.clear();
+    }
+
+    fn preload_highlight_for_rows(&self) {
+        for row in &self.rows {
+            let hit = match row {
+                Row::Assistant { text, .. } => crate::highlight::maybe_preload_for_text(text),
+                Row::User { text, .. } => crate::highlight::maybe_preload_for_text(text),
+                _ => false,
+            };
+            if hit {
+                break;
+            }
+        }
     }
 
     /// 切回休眠会话时透明重连 Pi 子进程，不清空已有对话行与输入草稿。
@@ -1988,6 +2006,7 @@ impl ChatView {
                     .map(Vec::as_slice)
                     .unwrap_or_default();
                 self.restore_messages(messages, cx);
+                self.preload_highlight_for_rows();
                 self.request_stats();
             }
             "set_model" | "cycle_model" => {
@@ -3011,6 +3030,12 @@ impl ChatView {
             return;
         };
         if self.runtime.stream.apply(event, text, thinking) {
+            if event["delta"]
+                .as_str()
+                .is_some_and(|delta| delta.contains(['`', '~']))
+            {
+                let _ = crate::highlight::maybe_preload_for_text(text);
+            }
             changed.push(index);
         }
     }
@@ -3035,6 +3060,7 @@ impl ChatView {
             return;
         };
         let (final_text, final_thinking) = assistant_blocks(message);
+        let _ = crate::highlight::maybe_preload_for_text(&final_text);
         if let Some((started, first_output)) = clock {
             let usage = &message["usage"];
             *speed = Speed::measure(

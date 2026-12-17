@@ -1,5 +1,5 @@
 //! [INPUT]: 操作系统窗口、剪贴板、文件系统与子进程接口。
-//! [OUTPUT]: 提供窗口拖动、剪贴板读取、路径操作和进程树退出。
+//! [OUTPUT]: 提供窗口拖动与隐藏、剪贴板读取、工作集内存回收、路径操作和进程树退出。
 //! [POS]: 仅此层封装 GPUI 未覆盖的平台能力。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -147,6 +147,28 @@ pub fn hide_window(window: &Window) {
     // SAFETY: `hwnd` is this window's live Win32 handle on the UI thread.
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+/// 窗口藏入托盘后请求操作系统修剪非活跃冷页工作集；仅减少常驻物理内存，前台使用不受影响。
+pub fn trim_working_set() {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::System::Memory::{
+            SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
+        };
+        use windows::Win32::System::Threading::GetCurrentProcess;
+
+        // SAFETY: passing `usize::MAX` for both min/max with flags=0 asks Windows to empty
+        // the calling process's working set safely without lowering future capacity.
+        unsafe {
+            let _ = SetProcessWorkingSetSizeEx(
+                GetCurrentProcess(),
+                usize::MAX,
+                usize::MAX,
+                SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+            );
+        }
     }
 }
 

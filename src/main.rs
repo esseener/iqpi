@@ -455,7 +455,7 @@ fn main() {
             let has_initial_tray = initial_tray.is_some();
             cx.set_global(GlobalTray(initial_tray));
             if start_minimized && has_initial_tray {
-                let _ = window.update(cx, |_, window, _| platform::hide_window(window));
+                let _ = window.update(cx, |view, window, cx| view.hide_to_tray(window, cx));
             } else if start_minimized {
                 cx.activate(true);
             }
@@ -511,7 +511,7 @@ fn main() {
                         }
                         platform::tray::TrayCommand::ToggleVisible => {
                             if platform::is_window_visible(window) {
-                                platform::hide_window(window);
+                                view.hide_to_tray(window, cx);
                             } else {
                                 platform::show_window(window);
                                 window.activate_window();
@@ -558,7 +558,7 @@ fn main() {
                                 if settings::Settings::get(cx).tray_icon
                                     && platform::tray::is_running()
                                 {
-                                    platform::hide_window(window);
+                                    view.hide_to_tray(window, cx);
                                 } else {
                                     window.minimize_window();
                                 }
