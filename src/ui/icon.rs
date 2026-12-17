@@ -354,24 +354,29 @@ mod tests {
             for index in [0, side - 1, (side - 1) * side, side * side - 1] {
                 assert_eq!(bytes[index * 4 + 3], 0, "{side}px 头像四角应透明");
             }
-            assert_eq!(bytes[(side / 2) * 4 + 3], 0, "{side}px 顶部中点应透明");
-            // 下弧和竖直鼻梁中轴是不透明暖金；两眼中心镂空，大尺寸下应透出背景。
-            let arc = (side * 70 / 100..=side * 86 / 100).any(|y| {
+            let top_limit = if side >= 32 { 0 } else { 8 };
+            assert!(
+                bytes[(side / 2) * 4 + 3] <= top_limit,
+                "{side}px 顶部中点应透明 (alpha={})",
+                bytes[(side / 2) * 4 + 3]
+            );
+            // 上方猫头鹰冠羽与嘴尖中轴是不透明暖金；两眼及 q/p 内六边形孔中心镂空，大尺寸下应透出背景。
+            let crown = (side * 12 / 100..=side * 46 / 100).any(|y| {
                 let px = &bytes[(y * side + side / 2) * 4..][..4];
                 px[3] >= 120 && px[2] > 90 && px[2] > px[0]
             });
-            assert!(arc, "{side}px 中轴下弧缺少不透明暖金");
-            if side >= 32 {
-                let nose = (side * 52 / 100..=side * 60 / 100).any(|y| {
-                    let px = &bytes[(y * side + side / 2) * 4..][..4];
-                    px[3] >= 180 && px[2] > 90 && px[2] > px[0]
-                });
-                assert!(nose, "{side}px 中轴鼻梁缺少不透明暖金");
+            assert!(crown, "{side}px 猫头鹰冠羽中轴缺少不透明暖金");
+            for (qx, qy) in [
+                (side * 318 / 1000, side * 612 / 1000),
+                (side * 680 / 1000, side * 612 / 1000),
+            ] {
+                let alpha = bytes[(qy * side + qx) * 4 + 3];
+                assert!(alpha < 32, "{side}px q/p 内孔镂空未透明 {alpha}");
             }
-            if side >= 40 {
-                for eye_x in [side * 295 / 1000, side * 705 / 1000] {
-                    let alpha = bytes[((side * 50 / 100) * side + eye_x) * 4 + 3];
-                    assert!(alpha < 32, "{side}px 眼眶镂空未透明 {alpha}");
+            if side >= 64 {
+                for eye_x in [side * 391 / 1000, side * 608 / 1000] {
+                    let alpha = bytes[((side * 293 / 1000) * side + eye_x) * 4 + 3];
+                    assert!(alpha < 64, "{side}px 眼眶镂空未透明 {alpha}");
                 }
             }
             let mut gold = [false; 2];
@@ -393,8 +398,8 @@ mod tests {
             let width = right - left + 1;
             let height = bottom - top + 1;
             let ratio = height as f32 / width as f32;
-            let min_ratio = if side >= 32 { 0.68 } else { 0.64 };
-            let max_ratio = if side >= 32 { 0.79 } else { 0.83 };
+            let min_ratio = if side >= 32 { 0.86 } else { 0.78 };
+            let max_ratio = if side >= 32 { 0.96 } else { 0.99 };
             assert!(
                 (min_ratio..=max_ratio).contains(&ratio),
                 "{side}px 比例异常 {ratio} ({height} / {width})"

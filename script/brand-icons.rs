@@ -219,10 +219,10 @@ mod tests {
         assert!(right > left && bottom > top);
         assert!(left.abs_diff(w - right - 1) <= 2);
         assert!(top.abs_diff(h - bottom - 1) <= 2);
-        // 猫头鹰保持原图宽高比（约 0.73），圆角内留出均衡边距。
+        // 切面猫头鹰与 iqpi 字标组合保持原图宽高比（约 0.91），圆角内留出均衡边距。
         let ratio = (bottom - top + 1) as f32 / (right - left + 1) as f32;
-        assert!((0.70..=0.77).contains(&ratio), "图案高宽比 {ratio}");
-        assert!(left >= w / 20 && left <= w / 8 && top >= h / 7);
+        assert!((0.86..=0.95).contains(&ratio), "图案高宽比 {ratio}");
+        assert!(left >= w / 20 && left <= w / 8 && top >= h / 11);
     }
 
     fn check_png(bytes: &[u8], side: u32) {
@@ -260,11 +260,12 @@ mod tests {
             .unwrap()
             .into_rgb8();
         let (w, h) = icon.dimensions();
-        for (x_min, x_max) in [(w * 7 / 100, w * 14 / 100), (w * 86 / 100, w * 93 / 100)] {
+        let mut dot_sizes = Vec::new();
+        for (x_min, x_max) in [(w * 7 / 100, w * 16 / 100), (w * 84 / 100, w * 94 / 100)] {
             let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
             for (x, y, p) in icon.enumerate_pixels() {
                 if (x_min..x_max).contains(&x)
-                    && (h * 30 / 100..h * 37 / 100).contains(&y)
+                    && (h * 33 / 100..h * 44 / 100).contains(&y)
                     && is_foreground(p.0)
                 {
                     left = left.min(x);
@@ -274,19 +275,41 @@ mod tests {
                 }
             }
             assert!(right > left && bottom > top, "缺少 i 点");
+            let dot_w = right - left + 1;
+            let dot_h = bottom - top + 1;
             assert!(
-                (right - left).abs_diff(bottom - top) <= 4,
-                "i dot aspect mismatch: {}x{}",
-                right - left + 1,
-                bottom - top + 1
+                dot_w >= 30 && dot_h >= 40 && dot_h.abs_diff(dot_w) <= 20,
+                "i dot aspect mismatch: {dot_w}x{dot_h}"
+            );
+            dot_sizes.push((dot_w, dot_h));
+        }
+        assert!(
+            dot_sizes[0].0.abs_diff(dot_sizes[1].0) <= 2
+                && dot_sizes[0].1.abs_diff(dot_sizes[1].1) <= 2,
+            "两侧 i 点不对称: {dot_sizes:?}"
+        );
+        // 上方猫头鹰眼眶中心与下方 q/p 内六边形中心均为深曜石镂空，不应被当作前景。
+        for (nx, ny) in [
+            (w * 399 / 1000, h * 308 / 1000),
+            (w * 600 / 1000, h * 308 / 1000),
+            (w * 332 / 1000, h * 604 / 1000),
+            (w * 667 / 1000, h * 604 / 1000),
+        ] {
+            assert!(
+                !is_foreground(icon.get_pixel(nx, ny).0),
+                "镂空中心 ({nx}, {ny}) 不应被前景覆盖"
             );
         }
-        // 两只眼眶中心是透明镂空，落在曜石底座上不应被当作前景。
-        for eye_x in [w * 295 / 1000, w * 697 / 1000] {
-            assert!(!is_foreground(icon.get_pixel(eye_x, h / 2).0));
-        }
-        // q 与 p 的下弧在中轴下方合成同一条金箔弧线。
-        assert!((h * 76 / 100..h * 81 / 100).any(|y| is_foreground(icon.get_pixel(w / 2, y).0)));
+        // 上半部猫头鹰冠羽与下半部 iqpi 笔画均保持完整暖金。
+        assert!((h * 12 / 100..h * 46 / 100).any(|y| is_foreground(icon.get_pixel(w / 2, y).0)));
+        assert!(
+            icon.enumerate_pixels()
+                .any(|(x, y, p)| { y > h * 60 / 100 && x < w * 48 / 100 && is_foreground(p.0) })
+        );
+        assert!(
+            icon.enumerate_pixels()
+                .any(|(x, y, p)| { y > h * 60 / 100 && x > w * 52 / 100 && is_foreground(p.0) })
+        );
     }
     #[test]
     fn windows_resource_has_all_dpi_sizes_from_the_chosen_logo() {
