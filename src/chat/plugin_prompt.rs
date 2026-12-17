@@ -292,6 +292,12 @@ impl ChatView {
                 }))
                 .on_action(cx.listener({
                     let key = key.clone();
+                    move |this, _: &super::FollowUp, window, cx| {
+                        this.answer_prompt(&key, true, window, cx)
+                    }
+                }))
+                .on_action(cx.listener({
+                    let key = key.clone();
                     move |this, _: &PromptCancel, window, cx| {
                         this.answer_prompt(&key, false, window, cx)
                     }

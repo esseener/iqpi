@@ -286,12 +286,15 @@ impl HubView {
         match providers.login.as_mut() {
             Some(Login {
                 process: Some(process),
-                cancelled,
+                cancelled: false,
                 ..
             }) => {
                 process.cancel();
-                *cancelled = true;
+                if let Some(login) = providers.login.as_mut() {
+                    login.cancelled = true;
+                }
             }
+            // 已请求取消后再次点击，或进程已退出，立即关掉登录面板解除锁定。
             _ => providers.login = None,
         }
         cx.notify();

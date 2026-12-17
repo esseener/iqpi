@@ -1,5 +1,5 @@
 //! [INPUT]: 工具行输出、参数、附加数据、Pi 临时日志与扩展状态。
-//! [OUTPUT]: 分页查看和复制工具记录。实时查看扩展文本。只有工具输出页读取临时文件。
+//! [OUTPUT]: 按页隔离选区键并分页查看复制工具记录，规范化 Windows 临时日志路径，实时查看扩展文本。
 //! [POS]: 预览行与弹层共用原始记录。切页时取消旧读取，防止回执覆盖其他页。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -124,6 +124,10 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         let focus = cx.focus_handle();
+        self.close_popovers(cx);
+        if self.find_bar.is_some() {
+            self.close_find(&CloseFind, window, cx);
+        }
         window.focus(&focus);
         self.log_viewer = Some(LogViewer {
             row,
@@ -139,11 +143,13 @@ impl ChatView {
             _load: Task::ready(()),
         });
         self.sync_log_viewer();
+        self.sync_composer_menu_passthrough(cx);
         cx.notify();
     }
 
     pub(super) fn close_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.log_viewer.take().is_some() {
+            self.sync_composer_menu_passthrough(cx);
             window.focus(&self.composer.read(cx).focus_handle(cx));
             cx.notify();
         }
@@ -310,6 +316,7 @@ impl ChatView {
         let colors = cx.theme().colors.clone();
         let running = status == ToolStatus::Running;
         let row = viewer.row;
+        let page_id = viewer.page as u8;
 
         let mut facts = Vec::new();
         if row.is_some() {
@@ -342,10 +349,17 @@ impl ChatView {
                 count = viewer.cut_bytes.to_string()
             ))
         } else if viewer.cut_bytes > 0 {
-            Some(t!(
-                "log-showing-the-end",
-                megabytes = viewer.cut_bytes >> 20
-            ))
+            if viewer.cut_bytes < (1 << 20) {
+                Some(t!(
+                    "log-skipped-bytes",
+                    count = viewer.cut_bytes.to_string()
+                ))
+            } else {
+                Some(t!(
+                    "log-showing-the-end",
+                    megabytes = viewer.cut_bytes.div_ceil(1 << 20)
+                ))
+            }
         } else if running && log.file.is_some() {
             Some(t!("log-live").to_string())
         } else if !running && viewer.source.is_some() && log.text.contains("Full output: ") {
@@ -387,7 +401,7 @@ impl ChatView {
                         .px(px(14.))
                         .child(
                             SelectableText::new(
-                                SharedString::from(format!("log:{row:?}:{index}")),
+                                SharedString::from(format!("log:{row:?}:{page_id}:{index}")),
                                 if line.is_empty() {
                                     SharedString::new_static(" ")
                                 } else {
@@ -566,14 +580,45 @@ impl ChatView {
 }
 
 // 历史可由外部导入。只允许 Pi 在系统临时目录直接创建的命令日志。
+fn normalize_log_dir(dir: &Path) -> String {
+    let s = dir.to_string_lossy();
+    let raw = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    if cfg!(windows) {
+        let normalized = raw.replace('/', "\\");
+        let trimmed = normalized.trim_end_matches('\\');
+        if trimmed.is_empty() && normalized.starts_with('\\') {
+            "\\".to_string()
+        } else if trimmed.len() == 2 && trimmed.as_bytes().get(1) == Some(&b':') {
+            format!("{trimmed}\\")
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        let trimmed = raw.trim_end_matches('/');
+        if trimmed.is_empty() && raw.starts_with('/') {
+            "/".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+}
+
 fn pi_log_path(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
     let Some(parent) = path.parent() else {
         return false;
     };
     let local = std::env::temp_dir();
-    if parent != local
-        && !(cfg!(windows) && parent.as_os_str().eq_ignore_ascii_case(local.as_os_str()))
-    {
+    let parent_norm = normalize_log_dir(parent);
+    let local_norm = normalize_log_dir(&local);
+    let same_dir = if cfg!(windows) {
+        parent_norm.eq_ignore_ascii_case(&local_norm)
+    } else {
+        parent_norm == local_norm
+    };
+    if !same_dir {
         return false;
     }
     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
@@ -659,8 +704,23 @@ mod tests {
             temp.join("..").join(name),
             temp.join("other").join(name),
             PathBuf::from(name),
+            PathBuf::from("pi-bash-12345678.log"),
         ] {
             assert!(!pi_log_path(&path));
+        }
+        #[cfg(windows)]
+        {
+            let base = temp
+                .display()
+                .to_string()
+                .trim_end_matches(['\\', '/'])
+                .to_string();
+            let slash = PathBuf::from(format!("{}/{}", base.replace('\\', "/"), name));
+            assert!(pi_log_path(&slash));
+            let upper = PathBuf::from(base.to_ascii_uppercase()).join(name);
+            assert!(pi_log_path(&upper));
+            let verbatim = PathBuf::from(format!(r"\\?\{}\{}", base, name));
+            assert!(pi_log_path(&verbatim));
         }
     }
 }

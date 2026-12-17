@@ -19,6 +19,12 @@ pub(crate) struct Draft {
     pub(super) attachments: Vec<Chip>,
 }
 
+impl Draft {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.content.is_empty() && self.attachments.is_empty()
+    }
+}
+
 impl From<String> for Draft {
     fn from(text: String) -> Self {
         let end = text.len();

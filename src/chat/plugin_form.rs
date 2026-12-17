@@ -476,6 +476,10 @@ impl ChatView {
             }))
             .on_action(cx.listener({
                 let key = key.clone();
+                move |this, _: &super::FollowUp, window, cx| this.form_next(&key, window, cx)
+            }))
+            .on_action(cx.listener({
+                let key = key.clone();
                 move |this, _: &text_input::Up, window, cx| this.form_move(&key, -1, window, cx)
             }))
             .on_action(cx.listener({

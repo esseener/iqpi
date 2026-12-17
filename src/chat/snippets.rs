@@ -3,8 +3,11 @@
 //! [POS]: 个人高频提示词复用面板，随应用 JSONC 配置便携保存，与系统提示词互补。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
+use std::time::Instant;
+
 use gpui::{
-    AnyElement, Context, Entity, Focusable, FontWeight, MouseButton, SharedString, Window, div, px,
+    AnyElement, Context, Entity, Focusable, FontWeight, MouseButton, SharedString, Subscription,
+    Window, div, px,
 };
 
 use super::{ChatView, FollowUp, Submit};
@@ -18,6 +21,7 @@ pub(super) struct SnippetsPopover {
     adding: bool,
     name_input: Option<Entity<TextInput>>,
     body_input: Option<Entity<TextInput>>,
+    _input_subscriptions: Vec<Subscription>,
 }
 
 impl SnippetsPopover {
@@ -26,29 +30,64 @@ impl SnippetsPopover {
             adding: false,
             name_input: None,
             body_input: None,
+            _input_subscriptions: Vec::new(),
         }
     }
 }
 
 impl ChatView {
-    pub(super) fn toggle_snippets_popover(&mut self, cx: &mut Context<Self>) {
-        if self.snippets_popover.is_some() {
-            self.snippets_popover = None;
-        } else {
-            self.close_popovers(cx);
-            self.snippets_popover = Some(SnippetsPopover::new());
+    pub(super) fn close_snippets_popover(&mut self, cx: &mut Context<Self>) {
+        if self.snippets_popover.take().is_some() {
+            self.snippets_closed_at = Some(Instant::now());
+            self.sync_composer_menu_passthrough(cx);
+            cx.notify();
         }
+    }
+
+    pub(super) fn close_snippets_in_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let had_form_focus = self.snippets_popover.as_ref().is_some_and(|pop| {
+            pop.name_input
+                .as_ref()
+                .is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window))
+                || pop
+                    .body_input
+                    .as_ref()
+                    .is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window))
+        });
+        self.close_snippets_popover(cx);
+        if had_form_focus {
+            window.focus(&self.composer_focus_handle(cx));
+        }
+    }
+
+    pub(super) fn toggle_snippets_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.snippets_popover.is_some() {
+            self.close_snippets_in_window(window, cx);
+            return;
+        }
+        if self
+            .snippets_closed_at
+            .is_some_and(|closed| closed.elapsed() < super::PICKER_REOPEN_GUARD)
+        {
+            return;
+        }
+        self.close_popovers(cx);
+        self.snippets_popover = Some(SnippetsPopover::new());
+        self.sync_composer_menu_passthrough(cx);
         cx.notify();
     }
 
     fn begin_add_snippet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name_input = cx.new(|cx| TextInput::single_line(t!("snippets-name-placeholder"), cx));
         let body_input = cx.new(|cx| TextInput::new(t!("snippets-body-placeholder"), cx));
+        let sub_name = cx.observe(&name_input, |_, _, cx| cx.notify());
+        let sub_body = cx.observe(&body_input, |_, _, cx| cx.notify());
         let focus = name_input.read(cx).focus_handle(cx);
         if let Some(pop) = &mut self.snippets_popover {
             pop.adding = true;
             pop.name_input = Some(name_input);
             pop.body_input = Some(body_input);
+            pop._input_subscriptions = vec![sub_name, sub_body];
         }
         window.focus(&focus);
         cx.notify();
@@ -72,6 +111,7 @@ impl ChatView {
         pop.adding = false;
         pop.name_input = None;
         pop.body_input = None;
+        pop._input_subscriptions.clear();
         toast::success(t!("toast-snippet-saved"), cx);
         cx.notify();
     }
@@ -115,9 +155,8 @@ impl ChatView {
                 IconButton::new("snippets-close", IconName::Close)
                     .size(ButtonSize::Compact)
                     .icon_size(IconSize::XSmall)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.snippets_popover = None;
-                        cx.notify();
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_snippets_in_window(window, cx);
                         cx.stop_propagation();
                     })),
             );
@@ -152,6 +191,7 @@ impl ChatView {
                         .py(px(6.))
                         .min_h(px(64.))
                         .max_h(px(140.))
+                        .overflow_hidden()
                         .rounded(px(6.))
                         .border_1()
                         .border_color(colors.border)
@@ -170,12 +210,14 @@ impl ChatView {
                             Button::new("snippet-cancel", t!("hub-cancel"))
                                 .size(ButtonSize::Compact)
                                 .style(ButtonStyle::Subtle)
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     if let Some(pop) = &mut this.snippets_popover {
                                         pop.adding = false;
                                         pop.name_input = None;
                                         pop.body_input = None;
+                                        pop._input_subscriptions.clear();
                                     }
+                                    window.focus(&this.composer_focus_handle(cx));
                                     cx.notify();
                                 })),
                         )
@@ -184,7 +226,10 @@ impl ChatView {
                                 .size(ButtonSize::Compact)
                                 .style(ButtonStyle::Filled)
                                 .disabled(!can_save)
-                                .on_click(cx.listener(|this, _, _, cx| this.save_new_snippet(cx))),
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.save_new_snippet(cx);
+                                    window.focus(&this.composer_focus_handle(cx));
+                                })),
                         ),
                 )
                 .into_any_element()
@@ -235,9 +280,8 @@ impl ChatView {
                                 space_before: true,
                             };
                             this.apply_plugin_edit(&edit, cx);
-                            this.snippets_popover = None;
+                            this.close_snippets_popover(cx);
                             window.focus(&this.composer.read(cx).focus_handle(cx));
-                            cx.notify();
                         }))
                         .child(
                             v_flex()
@@ -297,9 +341,8 @@ impl ChatView {
                 .occlude()
                 .overflow_hidden()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    this.snippets_popover = None;
-                    cx.notify();
+                .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                    this.close_snippets_in_window(window, cx);
                 }))
                 // 隔离片段编辑框中的 Enter，避免触发主对话发送。
                 .on_action(|_: &Submit, _, cx| cx.stop_propagation())

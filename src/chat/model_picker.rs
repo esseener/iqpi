@@ -3,19 +3,23 @@
 //! [POS]: 列表和超时绑定至请求编号。手动重读配置由 model_sync 执行。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
-use gpui::{
-    AnyElement, App, Context, Corner, ElementId, Entity, Focusable, MouseButton, ScrollHandle,
-    SharedString, Subscription, Task, Window, anchored, deferred, div, px,
-};
-use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
+use gpui::{
+    AnyElement, App, Context, Corner, ElementId, Entity, Focusable, MouseButton, ScrollStrategy,
+    SharedString, Subscription, Task, UniformListScrollHandle, Window, anchored, deferred, div, px,
+};
+use serde_json::{Value, json};
+
 use super::{
-    ChatEvent, ChatView, Connection, DismissModelPicker, MODEL_PICKER_CONTEXT, PICKER_REOPEN_GUARD,
-    Submit, ToggleModelPicker, Tone, format_tokens,
+    ChatEvent, ChatView, Connection, DismissModelPicker, FollowUp, MODEL_PICKER_CONTEXT,
+    PICKER_REOPEN_GUARD, Submit, ToggleModelPicker, Tone, format_tokens,
 };
 use crate::text_input::{self, TextInput};
 use crate::ui::prelude::*;
+
+const MODEL_ROW_HEIGHT: f32 = 28.;
 
 #[derive(Clone, PartialEq)]
 pub(super) struct ModelInfo {
@@ -25,22 +29,26 @@ pub(super) struct ModelInfo {
     pub(super) context_window: Option<u64>,
     pub(super) accepts_images: Option<bool>,
     pub(super) cache_read_per_million: Option<f64>,
+    search_key: String,
 }
 
 impl ModelInfo {
     pub(super) fn from_value(value: &Value) -> Option<Self> {
         let provider = value["provider"].as_str()?;
         let id = value["id"].as_str()?;
+        let name = value["name"].as_str().unwrap_or(id);
+        let search_key = format!("{name} {id} {provider}").to_lowercase();
         Some(Self {
             provider: SharedString::from(provider.to_string()),
             id: SharedString::from(id.to_string()),
-            name: SharedString::from(value["name"].as_str().unwrap_or(id).to_string()),
+            name: SharedString::from(name.to_string()),
             context_window: value["contextWindow"].as_u64(),
             cache_read_per_million: value["cost"]["cacheRead"].as_f64(),
             accepts_images: value["input"]
                 .as_array()
                 .filter(|inputs| !inputs.is_empty() && inputs.iter().all(Value::is_string))
                 .map(|inputs| inputs.iter().any(|kind| kind == "image")),
+            search_key,
         })
     }
 
@@ -48,8 +56,7 @@ impl ModelInfo {
         if words.is_empty() {
             return true;
         }
-        let haystack = format!("{} {} {}", self.name, self.id, self.provider).to_lowercase();
-        words.iter().all(|word| haystack.contains(word))
+        words.iter().all(|word| self.search_key.contains(word))
     }
 }
 
@@ -57,7 +64,7 @@ pub(super) struct ModelPicker {
     filter: Entity<TextInput>,
     highlighted: usize,
     thinking_expanded: bool,
-    scroll: ScrollHandle,
+    scroll: UniformListScrollHandle,
     scroll_to_highlight: std::cell::Cell<bool>,
     _filter_subscription: Subscription,
 }
@@ -102,7 +109,12 @@ impl Catalog {
             *self = Self::Failed;
             return false;
         };
-        let mut models: Vec<_> = entries.iter().filter_map(ModelInfo::from_value).collect();
+        let mut seen = HashSet::new();
+        let mut models: Vec<_> = entries
+            .iter()
+            .filter_map(ModelInfo::from_value)
+            .filter(|m| seen.insert((m.provider.clone(), m.id.clone())))
+            .collect();
         if !entries.is_empty() && models.is_empty() {
             *self = Self::Failed;
             return false;
@@ -166,8 +178,14 @@ impl ChatView {
             .is_some_and(|closed| closed.elapsed() < PICKER_REOPEN_GUARD)
             || !matches!(self.connection, Connection::Ready(_))
             || self.dialog.is_some()
+            || self.tree.is_some()
+            || self.log_viewer.is_some()
         {
             return;
+        }
+        self.close_popovers(cx);
+        if self.find_bar.is_some() {
+            self.close_find(&super::CloseFind, window, cx);
         }
         let filter = cx.new(|cx| TextInput::single_line(t!("chat-search-models"), cx));
         let mut previous = SharedString::default();
@@ -189,7 +207,7 @@ impl ChatView {
             filter,
             highlighted: self.current_model_index(cx).unwrap_or(0),
             thinking_expanded: false,
-            scroll: ScrollHandle::new(),
+            scroll: UniformListScrollHandle::new(),
             scroll_to_highlight: std::cell::Cell::new(true),
             _filter_subscription: filter_subscription,
         });
@@ -197,6 +215,7 @@ impl ChatView {
             self.request_models(cx);
         }
         self.poll_model_profile(cx);
+        self.sync_composer_menu_passthrough(cx);
         cx.notify();
     }
 
@@ -209,9 +228,10 @@ impl ChatView {
         self.close_model_picker(window, cx);
     }
 
-    fn close_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.model_picker.take().is_some() {
             self.picker_closed_at = Some(Instant::now());
+            self.sync_composer_menu_passthrough(cx);
             window.focus(&self.composer_focus_handle(cx));
             cx.notify();
         }
@@ -255,10 +275,12 @@ impl ChatView {
         let Some(picker) = &self.model_picker else {
             return;
         };
-        let highlighted = picker.highlighted;
-        if let Some(model) = self.filtered_models(cx).get(highlighted).copied().cloned() {
-            self.select_model(model, window, cx);
+        let models = self.filtered_models(cx);
+        if models.is_empty() {
+            return;
         }
+        let model = models[picker.highlighted.min(models.len() - 1)].clone();
+        self.select_model(model, window, cx);
     }
 
     fn select_model(&mut self, model: ModelInfo, window: &mut Window, cx: &mut Context<Self>) {
@@ -319,82 +341,42 @@ impl ChatView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        #[derive(Clone)]
+        enum PickerRow {
+            Header { provider: SharedString, first: bool },
+            Model { model: ModelInfo, index: usize },
+        }
+
         let colors = cx.theme().colors.clone();
         let models = self.filtered_models(cx);
         let highlighted = picker.highlighted.min(models.len().saturating_sub(1));
 
-        let mut rows: Vec<AnyElement> = Vec::new();
-        let mut highlighted_child = 0;
+        let mut flat_rows: Vec<PickerRow> = Vec::new();
+        let mut highlighted_child = 0usize;
         let mut provider: Option<SharedString> = None;
         for (index, model) in models.iter().enumerate() {
             if provider.as_ref() != Some(&model.provider) {
                 provider = Some(model.provider.clone());
-                rows.push(
-                    div()
-                        .px(px(8.))
-                        .pt(px(if index == 0 { 2. } else { 8. }))
-                        .pb(px(2.))
-                        .child(
-                            Label::new(model.provider.to_uppercase())
-                                .size(LabelSize::XSmall)
-                                .color(Color::Placeholder),
-                        )
-                        .into_any_element(),
-                );
+                flat_rows.push(PickerRow::Header {
+                    provider: model.provider.clone(),
+                    first: index == 0,
+                });
             }
             if index == highlighted {
-                highlighted_child = rows.len();
+                highlighted_child = flat_rows.len();
             }
-            let is_current = self.model.as_ref().is_some_and(|current| {
-                current.provider == model.provider && current.id == model.id
+            flat_rows.push(PickerRow::Model {
+                model: (*model).clone(),
+                index,
             });
-            let selected = (*model).clone();
-            rows.push(
-                ListItem::new(ElementId::Name(
-                    format!("model:{}/{}", model.provider, model.id).into(),
-                ))
-                .toggle_state(index == highlighted)
-                .start_slot(
-                    div()
-                        .w(px(14.))
-                        .flex()
-                        .justify_center()
-                        .when(is_current, |this| {
-                            this.child(
-                                Icon::new(IconName::Check)
-                                    .size(IconSize::XSmall)
-                                    .color(Color::Accent),
-                            )
-                        }),
-                )
-                .child(
-                    Label::new(model.name.clone())
-                        .size(LabelSize::Small)
-                        .truncate(),
-                )
-                .tooltip(Tooltip::text(match model.context_window {
-                    Some(tokens) => format!(
-                        "{}/{} · {}",
-                        model.provider,
-                        model.id,
-                        format_tokens(tokens)
-                    ),
-                    None => format!("{}/{}", model.provider, model.id),
-                }))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.select_model(selected.clone(), window, cx)
-                }))
-                .into_any_element(),
-            );
         }
-        if !rows.is_empty() && picker.scroll_to_highlight.get() {
-            // 首次布局前 GPUI 还不知道滚动区的高度与方向，保留请求到下一帧。
-            if highlighted > 0 && picker.scroll.bounds().size.height == px(0.) {
-                window.request_animation_frame();
-            } else {
-                picker.scroll.scroll_to_item(highlighted_child);
-                picker.scroll_to_highlight.set(false);
-            }
+        let body_visible =
+            !self.model_sync.pending && matches!(self.available_models, Catalog::Ready(_));
+        if body_visible && !flat_rows.is_empty() && picker.scroll_to_highlight.get() {
+            picker
+                .scroll
+                .scroll_to_item(highlighted_child, ScrollStrategy::Center);
+            picker.scroll_to_highlight.set(false);
         }
 
         let body = if self.model_sync.pending {
@@ -453,7 +435,7 @@ impl ChatView {
                         })),
                 )
                 .into_any_element()
-        } else if rows.is_empty() {
+        } else if flat_rows.is_empty() {
             div()
                 .px(px(10.))
                 .py(px(10.))
@@ -464,16 +446,78 @@ impl ChatView {
                 )
                 .into_any_element()
         } else {
-            div()
-                .id("model-list")
-                .max_h(px(
-                    (f32::from(window.viewport_size().height) - 248.).clamp(84., 168.)
-                ))
-                .overflow_y_scroll()
-                .track_scroll(&picker.scroll)
-                .p(px(4.))
-                .children(rows)
-                .into_any_element()
+            let max_h = (f32::from(window.viewport_size().height) - 248.).clamp(84., 168.);
+            let count = flat_rows.len();
+            let list_h = ((count as f32) * MODEL_ROW_HEIGHT).min(max_h);
+            let current_model = self.model.clone();
+            let list = gpui::uniform_list(
+                "model-list",
+                count,
+                cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .filter_map(|pos| {
+                            let entry = flat_rows.get(pos)?;
+                            Some(match entry {
+                                PickerRow::Header { provider, first } => div()
+                                    .h(px(MODEL_ROW_HEIGHT))
+                                    .px(px(8.))
+                                    .pt(px(if *first { 2. } else { 8. }))
+                                    .pb(px(2.))
+                                    .flex()
+                                    .items_end()
+                                    .child(
+                                        Label::new(provider.to_uppercase())
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Placeholder),
+                                    )
+                                    .into_any_element(),
+                                PickerRow::Model { model, index } => {
+                                    let is_current = current_model.as_ref().is_some_and(|cur| {
+                                        cur.provider == model.provider && cur.id == model.id
+                                    });
+                                    let selected = model.clone();
+                                    ListItem::new(ElementId::Name(
+                                        format!("model:{}/{}", model.provider, model.id).into(),
+                                    ))
+                                    .toggle_state(*index == highlighted)
+                                    .start_slot(div().w(px(14.)).flex().justify_center().when(
+                                        is_current,
+                                        |this| {
+                                            this.child(
+                                                Icon::new(IconName::Check)
+                                                    .size(IconSize::XSmall)
+                                                    .color(Color::Accent),
+                                            )
+                                        },
+                                    ))
+                                    .child(
+                                        Label::new(model.name.clone())
+                                            .size(LabelSize::Small)
+                                            .truncate(),
+                                    )
+                                    .tooltip(Tooltip::text(match model.context_window {
+                                        Some(tokens) => format!(
+                                            "{}/{} · {}",
+                                            model.provider,
+                                            model.id,
+                                            format_tokens(tokens)
+                                        ),
+                                        None => format!("{}/{}", model.provider, model.id),
+                                    }))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.select_model(selected.clone(), window, cx)
+                                    }))
+                                    .into_any_element()
+                                }
+                            })
+                        })
+                        .collect()
+                }),
+            )
+            .track_scroll(picker.scroll.clone())
+            .w_full()
+            .h(px(list_h));
+            div().p(px(4.)).child(list).into_any_element()
         };
 
         let current_level = self.thinking_level.as_deref().unwrap_or_default();
@@ -486,6 +530,11 @@ impl ChatView {
             .gap(px(7.))
             .occlude()
             .on_action(cx.listener(Self::confirm_model))
+            .on_action(
+                cx.listener(|this, _: &FollowUp, window, cx| {
+                    this.confirm_model(&Submit, window, cx)
+                }),
+            )
             .on_action(cx.listener(Self::dismiss_model_picker))
             .on_action(
                 cx.listener(|this, _: &text_input::Up, _, cx| this.move_model_highlight(-1, cx)),
@@ -718,6 +767,7 @@ mod tests {
         let mut list = loading();
         list.complete(&json!({"id":"picker","success":true,"data":{"models":[
             {"provider":"Z","id":"v1","name":"Example Model"},
+            {"provider":"Z","id":"v1","name":"Duplicate"},
             {"provider":"A","id":"v3"},
             {"provider":"A","id":"v2"}
         ]}}));

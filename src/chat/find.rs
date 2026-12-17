@@ -1,5 +1,5 @@
 //! [INPUT]: 会话行、时间线可见位置和一个单行输入框。
-//! [OUTPUT]: 当前会话内查找（Ctrl+F）：匹配计数、上一条/下一条跳转和浮动查找条。
+//! [OUTPUT]: 当前会话内查找（Ctrl+F / F3）：随历史与流式刷新命中计数、上下跳转和浮动查找条。
 //! [POS]: 只搜索当前可见的行，折叠的过程不参与。与跨会话的全文搜索互补。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -48,10 +48,14 @@ pub(super) fn row_matches_query(row: &Row, query: &str) -> bool {
 
 impl ChatView {
     pub(super) fn open_find(&mut self, _: &OpenFind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tree.is_some() {
+            return;
+        }
         if let Some(bar) = &self.find_bar {
             window.focus(&bar.input.read(cx).focus_handle(cx));
             return;
         }
+        self.close_popovers(cx);
         let input = cx.new(|cx| TextInput::single_line(t!("find-placeholder"), cx));
         let subscription = cx.observe(&input, |this, input, cx| {
             let query = input.read(cx).text().trim().to_lowercase();
@@ -66,6 +70,7 @@ impl ChatView {
             _subscription: subscription,
         });
         window.focus(&focus);
+        self.sync_composer_menu_passthrough(cx);
         cx.notify();
     }
 
@@ -82,16 +87,66 @@ impl ChatView {
         if let Some(&row) = bar.matches.get(bar.current) {
             self.invalidate_row(row);
         }
+        self.sync_composer_menu_passthrough(cx);
         window.focus(&self.composer_focus_handle(cx));
         cx.notify();
     }
 
     pub(super) fn find_next(&mut self, _: &FindNext, _: &mut Window, cx: &mut Context<Self>) {
+        if self.find_bar.is_none() {
+            cx.propagate();
+            return;
+        }
         self.find_step(1, cx);
     }
 
     pub(super) fn find_prev(&mut self, _: &FindPrev, _: &mut Window, cx: &mut Context<Self>) {
+        if self.find_bar.is_none() {
+            cx.propagate();
+            return;
+        }
         self.find_step(-1, cx);
+    }
+
+    /// 重新计算当前查找命中列表（历史加载、流式更新或展开折叠后调用）。
+    pub(super) fn refresh_find_matches(&mut self, cx: &mut Context<Self>) {
+        let Some(query) = self.find_bar.as_ref().map(|bar| bar.query.clone()) else {
+            return;
+        };
+        let old = self.find_current_row();
+        let matches = self.collect_find_matches(&query);
+        if let Some(bar) = &mut self.find_bar {
+            bar.matches = matches;
+            bar.current = old
+                .and_then(|row| bar.matches.iter().position(|&m| m == row))
+                .unwrap_or_else(|| bar.current.min(bar.matches.len().saturating_sub(1)));
+        }
+        let current = self.find_current_row();
+        if old != current {
+            for row in [old, current].into_iter().flatten() {
+                self.invalidate_row(row);
+            }
+        }
+        cx.notify();
+    }
+
+    fn collect_find_matches(&self, query: &str) -> Vec<usize> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(index, row)| {
+                row_matches_query(row, query)
+                    && self.timeline.positions(*index).any(|i| {
+                        self.timeline
+                            .item(i)
+                            .is_some_and(|it| it.kind != timeline::Kind::Trail)
+                    })
+            })
+            .map(|(index, _)| index)
+            .collect()
     }
 
     /// 当前高亮的行；绘制时据此给该行淡底色。
@@ -108,18 +163,7 @@ impl ChatView {
             return;
         }
         let old = self.find_current_row();
-        let matches: Vec<usize> = if query.is_empty() {
-            Vec::new()
-        } else {
-            self.rows
-                .iter()
-                .enumerate()
-                .filter(|(index, row)| {
-                    row_matches_query(row, &query) && self.timeline.position(*index).is_some()
-                })
-                .map(|(index, _)| index)
-                .collect()
-        };
+        let matches = self.collect_find_matches(&query);
         if let Some(bar) = &mut self.find_bar {
             bar.query = query;
             bar.matches = matches;
@@ -186,6 +230,7 @@ impl ChatView {
                 .shadow_md()
                 .occlude()
                 .on_action(cx.listener(|this, _: &Submit, _, cx| this.find_step(1, cx)))
+                .on_action(cx.listener(|this, _: &FollowUp, _, cx| this.find_step(1, cx)))
                 .on_action(cx.listener(Self::find_next))
                 .on_action(cx.listener(Self::find_prev))
                 .on_action(cx.listener(Self::close_find))

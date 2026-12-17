@@ -1,20 +1,47 @@
-//! [INPUT]: MediaSource 图片列表、默认索引与窗口尺寸。
-//! [OUTPUT]: 全窗毛玻璃大图灯箱，支持缩放、上下切换、复制图片到剪贴板、另存为与定位文件。
-//! [POS]: 挂载在 HubView 顶层的图片浏览浮层，由消息内嵌图片与附件缩略图共同触发。
+//! [INPUT]: MediaSource 图片列表、默认索引、窗口尺寸与原焦点句柄。
+//! [OUTPUT]: 全窗毛玻璃大图灯箱，暴露 bind_keys/open/is_open/render，支持快捷键导航缩放、刷新重拉、复制、另存与定位文件并在关闭时归还焦点。
+//! [POS]: 挂载在 HubView 顶层的图片浏览浮层，由消息内嵌图片与附件缩略图共同触发，通过 Lightbox 键位上下文隔离键盘事件。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 use std::io::Cursor;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, Global, MouseButton, RenderImage,
-    ScrollDelta, ScrollWheelEvent, SharedString, Task, Window, canvas, deferred, div, hsla, px,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Global, KeyBinding,
+    MouseButton, RenderImage, ScrollDelta, ScrollWheelEvent, SharedString, Task, Window, actions,
+    canvas, deferred, div, hsla, px,
 };
 use image::ImageReader;
 
 use super::media::{self, MediaSource};
 use super::prelude::*;
 use super::raster::{self, Fit};
+
+const LIGHTBOX_CONTEXT: &str = "Lightbox";
+
+actions!(
+    lightbox,
+    [
+        LightboxClose,
+        LightboxPrev,
+        LightboxNext,
+        LightboxZoomIn,
+        LightboxZoomOut,
+        LightboxZoomReset,
+    ]
+);
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("escape", LightboxClose, Some(LIGHTBOX_CONTEXT)),
+        KeyBinding::new("left", LightboxPrev, Some(LIGHTBOX_CONTEXT)),
+        KeyBinding::new("right", LightboxNext, Some(LIGHTBOX_CONTEXT)),
+        KeyBinding::new("+", LightboxZoomIn, Some(LIGHTBOX_CONTEXT)),
+        KeyBinding::new("=", LightboxZoomIn, Some(LIGHTBOX_CONTEXT)),
+        KeyBinding::new("-", LightboxZoomOut, Some(LIGHTBOX_CONTEXT)),
+        KeyBinding::new("0", LightboxZoomReset, Some(LIGHTBOX_CONTEXT)),
+    ]);
+}
 
 #[derive(Clone)]
 pub struct LightboxItem {
@@ -43,6 +70,9 @@ pub struct LightboxState {
     index: usize,
     zoom: ZoomMode,
     loaded: LoadedView,
+    focus_handle: FocusHandle,
+    previous_focus: Option<FocusHandle>,
+    needs_focus: bool,
     _task: Task<()>,
 }
 
@@ -66,6 +96,7 @@ impl LightboxState {
         self.items = items;
         self.index = index.min(self.items.len() - 1);
         self.zoom = ZoomMode::Fit;
+        self.needs_focus = true;
         self.load_current(cx);
         cx.notify();
     }
@@ -74,8 +105,17 @@ impl LightboxState {
         self.clear_texture(cx);
         self.items.clear();
         self.index = 0;
+        self.previous_focus = None;
+        self.needs_focus = false;
         self._task = Task::ready(());
         cx.notify();
+    }
+
+    fn close_in_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(prev) = self.previous_focus.take() {
+            window.focus(&prev);
+        }
+        self.close(cx);
     }
 
     fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -173,11 +213,14 @@ pub fn init(cx: &mut App) -> Entity<LightboxState> {
     if let Some(existing) = cx.try_global::<ActiveLightbox>() {
         return existing.0.clone();
     }
-    let entity = cx.new(|_| LightboxState {
+    let entity = cx.new(|cx| LightboxState {
         items: Vec::new(),
         index: 0,
         zoom: ZoomMode::Fit,
         loaded: LoadedView::Loading,
+        focus_handle: cx.focus_handle(),
+        previous_focus: None,
+        needs_focus: false,
         _task: Task::ready(()),
     });
     cx.set_global(ActiveLightbox(entity.clone()));
@@ -194,49 +237,29 @@ pub fn is_open(cx: &App) -> bool {
         .is_some_and(|g| !g.0.read(cx).items.is_empty())
 }
 
-pub fn handle_key(key: &str, cx: &mut App) -> bool {
-    let Some(entity) = cx.try_global::<ActiveLightbox>().map(|g| g.0.clone()) else {
-        return false;
-    };
-    if entity.read(cx).items.is_empty() {
-        return false;
-    }
-    entity.update(cx, |state, cx| match key {
-        "escape" => {
-            state.close(cx);
-            true
-        }
-        "left" => {
-            state.step(-1, cx);
-            true
-        }
-        "right" => {
-            state.step(1, cx);
-            true
-        }
-        "+" | "=" => {
-            state.adjust_zoom(1.25, cx);
-            true
-        }
-        "-" => {
-            state.adjust_zoom(0.8, cx);
-            true
-        }
-        "0" => {
-            state.set_zoom(ZoomMode::Fit, cx);
-            true
-        }
-        _ => true,
-    })
-}
-
-pub fn render(window: &mut Window, cx: &App) -> Option<AnyElement> {
+pub fn render(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
     let entity = cx.try_global::<ActiveLightbox>()?.0.clone();
+    if entity.read(cx).items.is_empty() {
+        return None;
+    }
+    if entity.read(cx).needs_focus {
+        let prev = window.focused(cx);
+        let focus = entity.read(cx).focus_handle.clone();
+        entity.update(cx, |s, _| {
+            if prev.as_ref() != Some(&s.focus_handle) {
+                s.previous_focus = prev;
+            }
+            s.needs_focus = false;
+        });
+        window.focus(&focus);
+    }
     let state = entity.read(cx);
     let item = state.current()?.clone();
     let total = state.items.len();
     let index = state.index;
     let zoom = state.zoom;
+    let focus_handle = state.focus_handle.clone();
+    let is_svg = matches!(state.loaded, LoadedView::Svg(_)) || item.source.is_svg_hint();
     let colors = cx.theme().colors.clone();
 
     let (dims_label, fit_size) = match &state.loaded {
@@ -265,6 +288,7 @@ pub fn render(window: &mut Window, cx: &App) -> Option<AnyElement> {
     let body: AnyElement = match &state.loaded {
         LoadedView::Loading => h_flex()
             .gap(px(10.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(Spinner::new().size(IconSize::Large).color(Color::Brand))
             .child(Label::new(t!("media-loading")).size(LabelSize::Default))
             .into_any_element(),
@@ -278,6 +302,7 @@ pub fn render(window: &mut Window, cx: &App) -> Option<AnyElement> {
                 .bg(colors.elevated_surface_background)
                 .border_1()
                 .border_color(colors.border_variant)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     Icon::new(IconName::Warning)
                         .size(IconSize::Large)
@@ -288,7 +313,14 @@ pub fn render(window: &mut Window, cx: &App) -> Option<AnyElement> {
                     Button::new("lb-retry", t!("media-retry"))
                         .style(ButtonStyle::Subtle)
                         .on_click(move |_, _, cx| {
-                            e.update(cx, |s, cx| s.load_current(cx));
+                            e.update(cx, |s, cx| {
+                                if let Some(cur) = s.current()
+                                    && let MediaSource::Remote(url) = &cur.source
+                                {
+                                    media::remove_cached_remote(url.as_ref(), cx);
+                                }
+                                s.load_current(cx);
+                            });
                             cx.stop_propagation();
                         }),
                 )
@@ -334,24 +366,37 @@ pub fn render(window: &mut Window, cx: &App) -> Option<AnyElement> {
                 )
                 .into_any_element()
         }
-        LoadedView::Svg(image) => div()
-            .id("lightbox-svg-frame")
-            .w(px(disp_w))
-            .h(px(disp_h))
-            .flex_none()
-            .p(px(12.))
-            .rounded(px(10.))
-            .bg(colors.elevated_surface_background)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                gpui::img(image.clone())
-                    .size_full()
-                    .object_fit(gpui::ObjectFit::Contain),
-            )
-            .into_any_element(),
+        LoadedView::Svg(image) => {
+            let e = entity.clone();
+            div()
+                .id("lightbox-svg-frame")
+                .w(px(disp_w))
+                .h(px(disp_h))
+                .flex_none()
+                .p(px(12.))
+                .rounded(px(10.))
+                .bg(colors.elevated_surface_background)
+                .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                    if event.click_count >= 2 {
+                        e.update(cx, |s, cx| {
+                            let next = match s.zoom {
+                                ZoomMode::Fit => ZoomMode::Factor(1.0),
+                                ZoomMode::Factor(_) => ZoomMode::Fit,
+                            };
+                            s.set_zoom(next, cx);
+                        });
+                    }
+                    cx.stop_propagation();
+                })
+                .child(
+                    gpui::img(image.clone())
+                        .size_full()
+                        .object_fit(gpui::ObjectFit::Contain),
+                )
+                .into_any_element()
+        }
     };
 
-    let is_svg = item.source.is_svg_hint();
     let copy_source = item.source.clone();
     let save_source = item.source.clone();
     let suggested = item.source.label();
@@ -499,14 +544,41 @@ pub fn render(window: &mut Window, cx: &App) -> Option<AnyElement> {
             IconButton::new("lb-close", IconName::Close)
                 .size(ButtonSize::Compact)
                 .icon_size(IconSize::Small)
-                .on_click(move |_, _, cx| {
-                    e_close.update(cx, |s, cx| s.close(cx));
+                .on_click(move |_, window, cx| {
+                    e_close.update(cx, |s, cx| s.close_in_window(window, cx));
                     cx.stop_propagation();
                 }),
         );
 
+    let k_close = entity.clone();
+    let k_prev = entity.clone();
+    let k_next = entity.clone();
+    let k_in = entity.clone();
+    let k_out = entity.clone();
+    let k_reset = entity.clone();
+
     let overlay = v_flex()
         .id("lightbox-overlay")
+        .key_context(LIGHTBOX_CONTEXT)
+        .track_focus(&focus_handle)
+        .on_action(move |_: &LightboxClose, window, cx| {
+            k_close.update(cx, |s, cx| s.close_in_window(window, cx));
+        })
+        .on_action(move |_: &LightboxPrev, _, cx| {
+            k_prev.update(cx, |s, cx| s.step(-1, cx));
+        })
+        .on_action(move |_: &LightboxNext, _, cx| {
+            k_next.update(cx, |s, cx| s.step(1, cx));
+        })
+        .on_action(move |_: &LightboxZoomIn, _, cx| {
+            k_in.update(cx, |s, cx| s.adjust_zoom(1.25, cx));
+        })
+        .on_action(move |_: &LightboxZoomOut, _, cx| {
+            k_out.update(cx, |s, cx| s.adjust_zoom(0.8, cx));
+        })
+        .on_action(move |_: &LightboxZoomReset, _, cx| {
+            k_reset.update(cx, |s, cx| s.set_zoom(ZoomMode::Fit, cx));
+        })
         .absolute()
         .inset_0()
         .occlude()
@@ -514,8 +586,8 @@ pub fn render(window: &mut Window, cx: &App) -> Option<AnyElement> {
         .p(px(16.))
         .gap(px(12.))
         .items_center()
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-            e_backdrop.update(cx, |s, cx| s.close(cx));
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            e_backdrop.update(cx, |s, cx| s.close_in_window(window, cx));
             cx.stop_propagation();
         })
         .on_scroll_wheel(move |event: &ScrollWheelEvent, _, cx| {

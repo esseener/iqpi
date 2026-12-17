@@ -203,6 +203,27 @@ pub fn format_gpui_keystroke(ks: &gpui::Keystroke) -> Option<String> {
         "pagedown" => "PageDown".to_owned(),
         "printscreen" => "PrintScreen".to_owned(),
         "scrolllock" => "ScrollLock".to_owned(),
+        "!" if ks.modifiers.shift => "1".to_owned(),
+        "@" if ks.modifiers.shift => "2".to_owned(),
+        "#" if ks.modifiers.shift => "3".to_owned(),
+        "$" if ks.modifiers.shift => "4".to_owned(),
+        "%" if ks.modifiers.shift => "5".to_owned(),
+        "^" if ks.modifiers.shift => "6".to_owned(),
+        "&" if ks.modifiers.shift => "7".to_owned(),
+        "*" if ks.modifiers.shift => "8".to_owned(),
+        "(" if ks.modifiers.shift => "9".to_owned(),
+        ")" if ks.modifiers.shift => "0".to_owned(),
+        "~" if ks.modifiers.shift => "`".to_owned(),
+        "_" if ks.modifiers.shift => "-".to_owned(),
+        "+" if ks.modifiers.shift => "=".to_owned(),
+        "{" if ks.modifiers.shift => "[".to_owned(),
+        "}" if ks.modifiers.shift => "]".to_owned(),
+        "|" if ks.modifiers.shift => "\\".to_owned(),
+        ":" if ks.modifiers.shift => ";".to_owned(),
+        "\"" if ks.modifiers.shift => "'".to_owned(),
+        "<" if ks.modifiers.shift => ",".to_owned(),
+        ">" if ks.modifiers.shift => ".".to_owned(),
+        "?" if ks.modifiers.shift => "/".to_owned(),
         _ if lower.len() == 1 && lower.as_bytes()[0].is_ascii_lowercase() => {
             lower.to_ascii_uppercase()
         }
@@ -415,6 +436,21 @@ mod tests {
             assert_eq!(format_hotkey(spec), expected);
             assert_eq!(parse_hotkey(&format_hotkey(spec)).unwrap(), spec);
         }
+    }
+
+    #[test]
+    fn normalizes_windows_shifted_symbol_keystrokes() {
+        let mut ks = gpui::Keystroke::parse("ctrl-shift-!").unwrap();
+        ks.key = "!".into();
+        let formatted = format_gpui_keystroke(&ks).unwrap();
+        assert_eq!(formatted, "Ctrl+Shift+1");
+        let parsed = parse_hotkey(&formatted).unwrap();
+        assert_eq!(format_hotkey(parsed), "Ctrl+Shift+1");
+
+        // Unshifted symbols (e.g. non-US layouts or Numpad '*') are not rewritten to US digits.
+        let mut unshifted = gpui::Keystroke::parse("ctrl-*").unwrap();
+        unshifted.key = "*".into();
+        assert_eq!(format_gpui_keystroke(&unshifted).as_deref(), Some("Ctrl+*"));
     }
 
     #[test]

@@ -1,13 +1,16 @@
 //! [INPUT]: Markdown 图片目标、裸 URL / 本地路径、代理 curl 配置与像素缩放解码器。
-//! [OUTPUT]: 后台拉取并缓存本地/远程/内联图片，提供内置渲染卡片 InlineMediaCard、复制与另存动作。
-//! [POS]: 对话富媒体基础设施，与 lightbox、toast 和 selectable 协同工作。
+//! [OUTPUT]: 后台拉取并缓存本地/远程/内联图片，提供 InlineMediaCard、remove_cached_remote、local_path_matches_text 与按序号增量的 MediaStore 更新追踪。
+//! [POS]: 对话富媒体基础设施，与 lightbox、toast、selectable 和 ChatView 行重排订阅协同工作。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_CACHE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use base64::Engine as _;
 use gpui::{
@@ -170,6 +173,29 @@ fn contains_image_hint(text: &str) -> bool {
 /// 快速判断消息正文是否可能包含 Markdown 图片、data URI 或裸图片链接/路径，供对话行失效重排过滤使用。
 pub fn may_contain_media(text: &str) -> bool {
     text.contains("![") || text.contains("data:image/") || contains_image_hint(text)
+}
+
+/// 匹配已解析的本地图片路径与消息原始文本（兼容相对路径、正斜杠、`file://` 与百分号编码文件名）。
+pub fn local_path_matches_text(path: &Path, text: &str) -> bool {
+    let raw = path.to_string_lossy();
+    if text.contains(raw.as_ref()) {
+        return true;
+    }
+    if raw.contains('\\') && text.contains(&raw.replace('\\', "/")) {
+        return true;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return may_contain_media(text);
+    };
+    let lower_text = text.to_ascii_lowercase();
+    let lower_name = name.to_ascii_lowercase();
+    if lower_text.contains(&lower_name) {
+        return true;
+    }
+    text.contains('%')
+        && crate::selectable::percent_decode(text)
+            .to_ascii_lowercase()
+            .contains(&lower_name)
 }
 
 fn strip_fenced_code(text: &str) -> String {
@@ -378,9 +404,11 @@ fn fetch_remote_bytes(url: &str) -> Result<Vec<u8>, String> {
     if let Some(parent) = cached.parent()
         && std::fs::create_dir_all(parent).is_ok()
     {
-        let tmp = cached.with_extension("tmp");
-        if std::fs::write(&tmp, &bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &cached);
+        let seq = TMP_CACHE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = cached.with_extension(format!("tmp.{}.{}", std::process::id(), seq));
+        let write_ok = std::fs::write(&tmp, &bytes).is_ok();
+        if !write_ok || std::fs::rename(&tmp, &cached).is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
     Ok(bytes)
@@ -455,7 +483,7 @@ pub fn save_image(source: MediaSource, suggested: String, cx: &mut App) {
 #[derive(Clone)]
 enum MediaEntry {
     Loading {
-        touched: u64,
+        job_id: u64,
     },
     ReadyRaster {
         image: Arc<RenderImage>,
@@ -475,8 +503,8 @@ enum MediaEntry {
 impl MediaEntry {
     fn touched(&self) -> u64 {
         match self {
-            Self::Loading { touched }
-            | Self::ReadyRaster { touched, .. }
+            Self::Loading { job_id } => *job_id,
+            Self::ReadyRaster { touched, .. }
             | Self::ReadySvg { touched, .. }
             | Self::Failed { touched, .. } => *touched,
         }
@@ -484,23 +512,68 @@ impl MediaEntry {
 
     fn touch(&mut self, tick: u64) {
         match self {
-            Self::Loading { touched }
-            | Self::ReadyRaster { touched, .. }
+            // 加载中保持 job_id 不变，避免重绘时 request() 覆盖代际号导致完成写回被误拒。
+            Self::Loading { .. } => {}
+            Self::ReadyRaster { touched, .. }
             | Self::ReadySvg { touched, .. }
             | Self::Failed { touched, .. } => *touched = tick,
         }
     }
 }
 
+fn should_commit_loaded(entry: Option<&MediaEntry>, expected_job: u64) -> bool {
+    matches!(
+        entry,
+        Some(MediaEntry::Loading { job_id }) if *job_id == expected_job
+    )
+}
+
 struct GlobalMedia(Entity<MediaStore>);
 impl Global for GlobalMedia {}
+
+const MAX_RECENT_UPDATES: usize = 64;
 
 pub struct MediaStore {
     entries: HashMap<MediaSource, MediaEntry>,
     clock: u64,
+    change_seq: u64,
+    recent_updates: VecDeque<(u64, MediaSource)>,
 }
 
 impl MediaStore {
+    pub fn change_seq(&self) -> u64 {
+        self.change_seq
+    }
+
+    /// 返回自 `since_seq` 之后累积更新的媒体源；超出环形窗口上限时返回 `None` 触发全量保守刷新。
+    pub fn updates_since(&self, since_seq: u64) -> Option<(u64, Vec<MediaSource>)> {
+        if self.change_seq <= since_seq {
+            return Some((since_seq, Vec::new()));
+        }
+        if self
+            .recent_updates
+            .front()
+            .is_none_or(|(seq, _)| *seq > since_seq + 1)
+        {
+            return None;
+        }
+        let sources = self
+            .recent_updates
+            .iter()
+            .filter(|(seq, _)| *seq > since_seq)
+            .map(|(_, src)| src.clone())
+            .collect();
+        Some((self.change_seq, sources))
+    }
+
+    fn record_update(&mut self, source: MediaSource) {
+        self.change_seq += 1;
+        self.recent_updates.push_back((self.change_seq, source));
+        while self.recent_updates.len() > MAX_RECENT_UPDATES {
+            self.recent_updates.pop_front();
+        }
+    }
+
     fn next_tick(&mut self) -> u64 {
         self.clock += 1;
         self.clock
@@ -540,13 +613,24 @@ impl MediaStore {
         if let Some(MediaEntry::ReadyRaster { image, .. }) = self.entries.remove(source) {
             cx.drop_image(image, None);
         }
+        self.record_update(source.clone());
         let _ = self.start_load(source.clone(), tick, cx);
+        cx.notify();
+    }
+
+    fn evict_remote(&mut self, url: &str, cx: &mut Context<Self>) {
+        let _ = std::fs::remove_file(cache_file_for_url(url));
+        let key = MediaSource::Remote(SharedString::from(url.to_string()));
+        if let Some(MediaEntry::ReadyRaster { image, .. }) = self.entries.remove(&key) {
+            cx.drop_image(image, None);
+        }
+        self.record_update(key);
         cx.notify();
     }
 
     fn start_load(&mut self, source: MediaSource, tick: u64, cx: &mut Context<Self>) -> MediaEntry {
         self.evict_if_full(cx);
-        let entry = MediaEntry::Loading { touched: tick };
+        let entry = MediaEntry::Loading { job_id: tick };
         self.entries.insert(source.clone(), entry.clone());
         let decode_job = cx.background_spawn({
             let source = source.clone();
@@ -555,22 +639,30 @@ impl MediaStore {
         cx.spawn(async move |this, cx| {
             let result = decode_job.await;
             let _ = this.update(cx, |store, cx| {
-                let tick = store.next_tick();
+                // 仅当条目仍属于本次加载任务时才写回，避免重试/驱逐后被旧后台任务覆盖。
+                if !should_commit_loaded(store.entries.get(&source), tick) {
+                    if let Ok(DecodedThumb::Raster(image, _)) = result {
+                        cx.drop_image(image, None);
+                    }
+                    return;
+                }
+                let done_tick = store.next_tick();
                 let next = match result {
                     Ok(DecodedThumb::Raster(image, size)) => MediaEntry::ReadyRaster {
                         image,
                         size,
-                        touched: tick,
+                        touched: done_tick,
                     },
                     Ok(DecodedThumb::Svg(bytes)) => MediaEntry::ReadySvg {
                         image: Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Svg, bytes)),
-                        touched: tick,
+                        touched: done_tick,
                     },
                     Err(error) => MediaEntry::Failed {
                         error: error.into(),
-                        touched: tick,
+                        touched: done_tick,
                     },
                 };
+                store.record_update(source.clone());
                 store.entries.insert(source, next);
                 cx.notify();
             });
@@ -601,6 +693,13 @@ async fn decode_thumbnail(source: &MediaSource) -> Result<DecodedThumb, String> 
     Ok(DecodedThumb::Raster(raster::texture(decoded.pixels), size))
 }
 
+pub fn remove_cached_remote(url: &str, cx: &mut App) {
+    let _ = std::fs::remove_file(cache_file_for_url(url));
+    if let Some(store) = cx.try_global::<GlobalMedia>().map(|g| g.0.clone()) {
+        store.update(cx, |s, cx| s.evict_remote(url, cx));
+    }
+}
+
 pub fn init(cx: &mut App) -> Entity<MediaStore> {
     if let Some(existing) = cx.try_global::<GlobalMedia>() {
         return existing.0.clone();
@@ -608,6 +707,8 @@ pub fn init(cx: &mut App) -> Entity<MediaStore> {
     let entity = cx.new(|_| MediaStore {
         entries: HashMap::new(),
         clock: 0,
+        change_seq: 0,
+        recent_updates: VecDeque::new(),
     });
     cx.set_global(GlobalMedia(entity.clone()));
     entity
@@ -754,6 +855,7 @@ impl gpui::RenderOnce for InlineMediaCard {
                     card_group,
                     w,
                     h,
+                    false,
                     canvas(
                         |_, _, _| (),
                         move |bounds, _, window, _| {
@@ -772,6 +874,7 @@ impl gpui::RenderOnce for InlineMediaCard {
                 card_group,
                 320.,
                 220.,
+                true,
                 gpui::img(image)
                     .size_full()
                     .object_fit(gpui::ObjectFit::Contain)
@@ -788,6 +891,7 @@ impl InlineMediaCard {
         group: SharedString,
         w: f32,
         h: f32,
+        ready_is_svg: bool,
         body: AnyElement,
         colors: &crate::ui::ThemeColors,
     ) -> AnyElement {
@@ -796,7 +900,7 @@ impl InlineMediaCard {
         let copy_src = self.source.clone();
         let save_src = self.source.clone();
         let suggested = self.source.label();
-        let is_svg = self.source.is_svg_hint();
+        let is_svg = ready_is_svg || self.source.is_svg_hint();
         let toolbar_bg = colors.elevated_surface_background.opacity(0.92);
 
         div()
@@ -950,5 +1054,60 @@ mod tests {
             DecodedThumb::Raster(_, size) => assert_eq!(size, (32, 20)),
             DecodedThumb::Svg(_) => panic!("expected raster"),
         }
+    }
+
+    #[test]
+    fn local_path_matching_handles_relative_forward_slash_and_encoded_names() {
+        let abs = Path::new(r"D:\iqpi\workspace\docs\my shot.png");
+        assert!(local_path_matches_text(abs, "![pic](docs/my shot.png)"));
+        assert!(local_path_matches_text(
+            abs,
+            "file:///D:/iqpi/workspace/docs/my%20shot.png"
+        ));
+        let cjk = Path::new(r"D:\docs\截图.png");
+        assert!(local_path_matches_text(
+            cjk,
+            "file:///D:/docs/%E6%88%AA%E5%9B%BE.png"
+        ));
+        assert!(local_path_matches_text(abs, "看这里 MY SHOT.PNG"));
+        assert!(!local_path_matches_text(abs, "只有纯文本没有图片"));
+    }
+
+    #[test]
+    fn loading_entry_keeps_job_id_across_redraw_touches_and_rejects_stale_jobs() {
+        let mut entry = MediaEntry::Loading { job_id: 7 };
+        entry.touch(8);
+        entry.touch(9);
+        assert!(should_commit_loaded(Some(&entry), 7));
+        assert!(!should_commit_loaded(None, 7));
+        let retried = MediaEntry::Loading { job_id: 10 };
+        assert!(!should_commit_loaded(Some(&retried), 7));
+        assert!(should_commit_loaded(Some(&retried), 10));
+    }
+
+    #[test]
+    fn media_store_tracks_coalesced_updates_and_overflow_fallback() {
+        let mut store = MediaStore {
+            entries: HashMap::new(),
+            clock: 0,
+            change_seq: 0,
+            recent_updates: VecDeque::new(),
+        };
+        let s1 = MediaSource::Remote("https://example.com/1.png".into());
+        let s2 = MediaSource::Remote("https://example.com/2.png".into());
+        store.record_update(s1.clone());
+        store.record_update(s2.clone());
+        let (seq, batch) = store.updates_since(0).expect("within window");
+        assert_eq!(seq, 2);
+        assert_eq!(batch, vec![s1, s2]);
+        assert_eq!(store.updates_since(2), Some((2, Vec::new())));
+
+        for i in 0..=MAX_RECENT_UPDATES {
+            store.record_update(MediaSource::Remote(
+                format!("https://example.com/{i}.png").into(),
+            ));
+        }
+        assert_eq!(store.updates_since(0), None);
+        assert!(store.updates_since(store.change_seq() - 5).is_some());
     }
 }

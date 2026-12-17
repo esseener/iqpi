@@ -38,7 +38,7 @@ pub(super) struct SearchPage {
     /// The query the current results (or search) belong to.
     query: Query,
     results: Option<Results>,
-    searching: bool,
+    pub(super) searching: bool,
     error: Option<String>,
     /// Index into the flat list of matching lines.
     selected: usize,
@@ -332,6 +332,9 @@ impl HubView {
                         .hover(|style| style.bg(colors.ghost_element_hover))
                 })
                 .tooltip(Tooltip::with_keys(tip, keys))
+                .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+                    window.prevent_default()
+                })
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_search_option(option, cx)))
                 .child(label)
         };

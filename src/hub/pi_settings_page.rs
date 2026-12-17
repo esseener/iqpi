@@ -688,7 +688,17 @@ impl HubView {
                                     .icon(IconName::File)
                                     .size(ButtonSize::Compact)
                                     .style(ButtonStyle::Subtle)
-                                    .on_click(move |_, _, _| super::open_in_editor(&path)),
+                                    .on_click(
+                                        move |_, _, _| {
+                                            if !path.exists() {
+                                                if let Some(parent) = path.parent() {
+                                                    let _ = std::fs::create_dir_all(parent);
+                                                }
+                                                let _ = std::fs::write(&path, "{}\n");
+                                            }
+                                            super::open_in_editor(&path);
+                                        },
+                                    ),
                                 )
                             })
                             .when(show_sync && distinct, |this| {

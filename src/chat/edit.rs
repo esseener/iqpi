@@ -13,6 +13,7 @@ pub(super) struct Revision {
     keep_images: bool,
     pending: Option<Request>,
     branched: bool,
+    pub(super) regenerate: bool,
 }
 
 enum Stage {
@@ -112,6 +113,9 @@ impl ChatView {
             return;
         }
         self.begin_edit_row(user_row, false, window, cx);
+        if let Some(edit) = &mut self.editing {
+            edit.regenerate = true;
+        }
         self.submit_revision(cx);
     }
 
@@ -174,8 +178,10 @@ impl ChatView {
             keep_images: true,
             pending: None,
             branched: false,
+            regenerate: false,
         });
         self.refresh_placeholder(cx);
+        self.sync_composer_menu_passthrough(cx);
         if focus_composer {
             window.focus(&self.composer_focus_handle(cx));
         }
@@ -207,6 +213,7 @@ impl ChatView {
                 cx.notify();
             });
             self.refresh_placeholder(cx);
+            self.sync_composer_menu_passthrough(cx);
             cx.notify();
         }
     }
@@ -228,20 +235,37 @@ impl ChatView {
         let Some(edit) = self.editing.as_ref() else {
             return;
         };
+        let is_regen = edit.regenerate;
         if self.revision_pending() || self.running || self.dialog.is_some() || self.attaching {
+            if is_regen && !self.revision_pending() {
+                self.restore_revision_draft(cx);
+            }
             return;
         }
         let text = self.composer.read(cx).submit_text().trim().to_owned();
         if text.is_empty() {
+            if is_regen {
+                self.restore_revision_draft(cx);
+            }
             return;
         }
         let before = self.rows.len();
+        let session_match = self.session_id == edit.session;
         if is_command(&text) {
             self.push_notice(Tone::Warning, t!("chat-edit-command"));
-        } else if self.session_id != edit.session {
+            if is_regen {
+                self.restore_revision_draft(cx);
+            }
+        } else if !session_match {
             self.push_notice(Tone::Error, t!("chat-command-changed"));
+            if is_regen {
+                self.restore_revision_draft(cx);
+            }
         } else if self.model.is_none() {
             self.push_notice(Tone::Warning, t!("chat-choose-model-hint"));
+            if is_regen {
+                self.restore_revision_draft(cx);
+            }
         } else if edit.branched {
             self.send_chat_message(&text, false, cx);
             return;
@@ -258,7 +282,12 @@ impl ChatView {
                         });
                     }
                 }
-                Err(error) => self.push_notice(Tone::Error, error),
+                Err(error) => {
+                    self.push_notice(Tone::Error, error);
+                    if is_regen {
+                        self.restore_revision_draft(cx);
+                    }
+                }
             }
         }
         self.sync_list(before, Vec::new());
@@ -285,6 +314,7 @@ impl ChatView {
             return false;
         };
         let row = edit.row;
+        let is_regen = edit.regenerate;
         let previous_session = edit.session.clone();
         let data = &record["data"];
         let command = match stage {
@@ -302,6 +332,9 @@ impl ChatView {
                     .as_str()
                     .map_or_else(|| t!("chat-command-changed"), str::to_string),
             );
+            if is_regen {
+                self.restore_revision_draft(cx);
+            }
             return true;
         }
         let stable = self.dialog.is_none()
@@ -320,6 +353,9 @@ impl ChatView {
                     .filter(|_| stable && self.session_id == previous_session)
                 else {
                     self.push_notice(Tone::Warning, t!("chat-fork-not-a-point"));
+                    if is_regen {
+                        self.restore_revision_draft(cx);
+                    }
                     return true;
                 };
                 match self.send(json!({"type":"fork","entryId":entry})) {
@@ -331,6 +367,9 @@ impl ChatView {
                     }),
                     Err(error) => {
                         self.push_notice(Tone::Error, error);
+                        if is_regen {
+                            self.restore_revision_draft(cx);
+                        }
                         None
                     }
                 }
@@ -338,26 +377,40 @@ impl ChatView {
             Stage::Fork => {
                 if data["cancelled"] == true {
                     self.push_notice(Tone::Warning, t!("chat-fork-cancelled"));
+                    if is_regen {
+                        self.restore_revision_draft(cx);
+                    }
                     return true;
                 }
                 // 等新会话状态和历史回执到达再发送，防止行号错位或在旧会话误发。
-                self.reload_transcript(self.session_file.clone(), cx)
+                let next = self
+                    .reload_transcript(self.session_file.clone(), cx)
                     .map(|id| Request {
                         id,
                         stage: Stage::History,
                         text,
                         images,
-                    })
+                    });
+                if next.is_none() && is_regen {
+                    self.restore_revision_draft(cx);
+                }
+                next
             }
             Stage::History => {
                 let Some(messages) = data["messages"].as_array() else {
                     self.push_notice(Tone::Error, t!("chat-command-changed"));
+                    if is_regen {
+                        self.restore_revision_draft(cx);
+                    }
                     return true;
                 };
                 self.restore_messages(messages, cx);
                 self.request_stats();
                 if self.session_id.is_none() || self.session_id == previous_session {
                     self.push_notice(Tone::Warning, t!("chat-command-changed"));
+                    if is_regen {
+                        self.restore_revision_draft(cx);
+                    }
                     return true;
                 }
                 let Some(edit) = self.editing.as_mut() else {
@@ -367,9 +420,14 @@ impl ChatView {
                 edit.session = self.session_id.clone();
                 if !stable || self.model.is_none() {
                     self.push_notice(Tone::Warning, t!("chat-edit-changed"));
+                    if is_regen {
+                        self.restore_revision_draft(cx);
+                    }
                     return true;
                 }
-                self.send_chat_message(&text, false, cx);
+                if !self.send_chat_message(&text, false, cx) && is_regen {
+                    self.restore_revision_draft(cx);
+                }
                 return true;
             }
         };

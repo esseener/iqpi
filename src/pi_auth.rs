@@ -230,8 +230,8 @@ pub enum LoginEvent {
 pub struct LoginProcess {
     input: File,
     child: Arc<Mutex<crate::pty::Child>>,
-    /// The pseudo-terminal; on Windows its console must stay open.
-    _pty: crate::pty::KeepAlive,
+    /// The pseudo-terminal; on Windows its console must stay open while running.
+    pty: Arc<Mutex<Option<crate::pty::KeepAlive>>>,
 }
 
 impl LoginProcess {
@@ -283,7 +283,7 @@ impl LoginProcess {
                 }
             }
             let code = loop {
-                match waiter.lock().unwrap().try_wait() {
+                match waiter.lock().unwrap_or_else(|e| e.into_inner()).try_wait() {
                     crate::pty::Status::Exited(code) => break code,
                     crate::pty::Status::Running => {}
                 }
@@ -295,7 +295,7 @@ impl LoginProcess {
             Self {
                 input,
                 child,
-                _pty: keep_alive,
+                pty: Arc::new(Mutex::new(Some(keep_alive))),
             },
             receiver,
         ))
@@ -312,26 +312,31 @@ impl LoginProcess {
         self.input.flush()
     }
 
-    /// Ctrl+C, as in a terminal; the process is killed if it does not stop.
+    /// Ctrl+C, as in a terminal; 随后杀掉进程树并释放 ConPTY 句柄以解除读取阻塞。
     pub fn cancel(&mut self) {
         self.input.write_all(&[3]).ok();
         let child = self.child.clone();
+        let pty = self.pty.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(2));
-            let mut child = child.lock().unwrap();
-            if matches!(child.try_wait(), crate::pty::Status::Running) {
-                child.kill();
+            std::thread::sleep(Duration::from_millis(600));
+            let mut guard = child.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(guard.try_wait(), crate::pty::Status::Running) {
+                guard.kill();
             }
+            drop(guard);
+            pty.lock().unwrap_or_else(|e| e.into_inner()).take();
         });
     }
 }
 
 impl Drop for LoginProcess {
     fn drop(&mut self) {
-        let mut child = self.child.lock().unwrap();
-        if matches!(child.try_wait(), crate::pty::Status::Running) {
-            child.kill();
+        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(guard.try_wait(), crate::pty::Status::Running) {
+            guard.kill();
         }
+        drop(guard);
+        self.pty.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }
 

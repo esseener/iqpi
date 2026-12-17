@@ -1,5 +1,5 @@
 //! [INPUT]: 工具名、参数 JSON、结果详情、会话链接与主题色。
-//! [OUTPUT]: 将工具调用分类为子智能体、文件修改、命令、MCP 等，并绘制对应的卡片。
+//! [OUTPUT]: 缓存工具参数解析，将工具调用分类为子智能体、文件修改、命令、MCP 等并绘制卡片。
 //! [POS]: transcript 的 Tool 行唯一入口。子智能体卡片带状态色条，文件修改卡片带行内增删预览。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -281,12 +281,65 @@ fn file_edit(args: &Value, log: &ToolLog) -> ToolKind {
     }
 }
 
+const MAX_TOOL_CLASSIFY_CACHE: usize = 256;
+
+struct ToolClassifyCache {
+    map: HashMap<u64, ToolKind>,
+    order: std::collections::VecDeque<u64>,
+}
+
+impl ToolClassifyCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn key(name: &str, detail: &str, log: &ToolLog, links: &[LinkSpec]) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        name.hash(&mut h);
+        detail.hash(&mut h);
+        log.arguments.hash(&mut h);
+        log.details.hash(&mut h);
+        log.cancelled.hash(&mut h);
+        log.exit_code.hash(&mut h);
+        links.is_empty().hash(&mut h);
+        h.finish()
+    }
+}
+
+thread_local! {
+    static CLASSIFY_CACHE: std::cell::RefCell<ToolClassifyCache> =
+        std::cell::RefCell::new(ToolClassifyCache::new());
+}
+
 pub(super) fn classify_tool(
     name: &str,
     detail: &str,
     log: &ToolLog,
     links: &[LinkSpec],
 ) -> ToolKind {
+    let cache_key = ToolClassifyCache::key(name, detail, log, links);
+    if let Some(cached) = CLASSIFY_CACHE.with(|c| c.borrow().map.get(&cache_key).cloned()) {
+        return cached;
+    }
+    let kind = classify_tool_uncached(name, detail, log, links);
+    CLASSIFY_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.map.len() >= MAX_TOOL_CLASSIFY_CACHE
+            && let Some(oldest) = cache.order.pop_front()
+        {
+            cache.map.remove(&oldest);
+        }
+        cache.order.push_back(cache_key);
+        cache.map.insert(cache_key, kind.clone());
+    });
+    kind
+}
+
+fn classify_tool_uncached(name: &str, detail: &str, log: &ToolLog, links: &[LinkSpec]) -> ToolKind {
     let lower = name.trim().to_ascii_lowercase();
     let args = parse_args(log);
     if is_subagent_tool(name, log, links) {

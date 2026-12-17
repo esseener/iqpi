@@ -60,6 +60,40 @@ pub(super) struct SlashCommand {
     pub keys: Option<&'static str>,
     /// The file behind one of pi's commands; for a skill, its `SKILL.md`.
     pub path: Option<PathBuf>,
+    name_lower: String,
+    desc_lower: String,
+}
+
+impl SlashCommand {
+    pub(super) fn new(
+        name: impl Into<SharedString>,
+        description: impl Into<SharedString>,
+        source: Source,
+        arguments: Option<Arguments>,
+        keys: Option<&'static str>,
+        path: Option<PathBuf>,
+    ) -> Self {
+        let name = name.into();
+        let description = description.into();
+        let name_lower = name.to_lowercase();
+        let desc_lower = description.to_lowercase();
+        Self {
+            name,
+            description,
+            source,
+            arguments,
+            keys,
+            path,
+            name_lower,
+            desc_lower,
+        }
+    }
+
+    pub(super) fn set_description(&mut self, description: impl Into<SharedString>) {
+        let description = description.into();
+        self.desc_lower = description.to_lowercase();
+        self.description = description;
+    }
 }
 
 /// The app's commands. Names follow pi's terminal UI.
@@ -67,13 +101,8 @@ pub(super) fn builtin() -> Vec<SlashCommand> {
     let command = |name: &'static str,
                    description: String,
                    arguments: Option<Arguments>,
-                   keys: Option<&'static str>| SlashCommand {
-        name: name.into(),
-        description: description.into(),
-        source: Source::App,
-        arguments,
-        keys,
-        path: None,
+                   keys: Option<&'static str>| {
+        SlashCommand::new(name, description, Source::App, arguments, keys, None)
     };
     let optional = |hint: String| {
         Some(Arguments {
@@ -183,14 +212,14 @@ pub(super) fn catalog(
         if !names.insert(name.to_owned().into()) {
             continue;
         }
-        commands.push(SlashCommand {
-            name: name.to_owned().into(),
-            description: t!("slash-terminal-guide").into(),
-            source: Source::Terminal,
-            arguments: None,
-            keys: None,
-            path: None,
-        });
+        commands.push(SlashCommand::new(
+            name.to_owned(),
+            t!("slash-terminal-guide"),
+            Source::Terminal,
+            None,
+            None,
+            None,
+        ));
     }
     (commands, count)
 }
@@ -233,18 +262,17 @@ pub(super) fn from_pi(data: &Value) -> Vec<SlashCommand> {
                 Some("skill") => Source::Skill,
                 _ => Source::Extension,
             };
-            Some(SlashCommand {
-                name: name.to_string().into(),
-                description: command["description"]
+            Some(SlashCommand::new(
+                name.to_string(),
+                command["description"]
                     .as_str()
                     .map(|text| crate::sessions::one_line(text, 120))
-                    .unwrap_or_default()
-                    .into(),
+                    .unwrap_or_default(),
                 source,
-                arguments: None,
-                keys: None,
-                path: command["sourceInfo"]["path"].as_str().map(PathBuf::from),
-            })
+                None,
+                None,
+                command["sourceInfo"]["path"].as_str().map(PathBuf::from),
+            ))
         })
         .collect()
 }
@@ -283,7 +311,7 @@ pub(super) fn matching_at(commands: &[SlashCommand], start: usize, query: &str) 
         .iter()
         .enumerate()
         .filter(|(_, command)| {
-            let name = command.name.to_lowercase();
+            let name = command.name_lower.as_str();
             command.source == Source::Skill
                 && (name.starts_with(&query)
                     || name
@@ -303,13 +331,13 @@ pub(super) fn matching(commands: &[SlashCommand], query: &str) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter_map(|(index, command)| {
-            let name = command.name.to_lowercase();
-            let short = name.strip_prefix("skill:").unwrap_or(&name);
+            let name = command.name_lower.as_str();
+            let short = name.strip_prefix("skill:").unwrap_or(name);
             let rank = if name.starts_with(&query) || short.starts_with(&query) {
                 0
             } else if name.contains(&query) {
                 1
-            } else if command.description.to_lowercase().contains(&query) {
+            } else if command.desc_lower.contains(&query) {
                 2
             } else {
                 return None;
@@ -429,14 +457,7 @@ mod tests {
     use super::*;
 
     fn skill(name: &str, path: Option<PathBuf>) -> SlashCommand {
-        SlashCommand {
-            name: format!("skill:{name}").into(),
-            description: "".into(),
-            source: Source::Skill,
-            arguments: None,
-            keys: None,
-            path,
-        }
+        SlashCommand::new(format!("skill:{name}"), "", Source::Skill, None, None, path)
     }
 
     #[test]
@@ -592,14 +613,14 @@ mod tests {
     #[test]
     fn prefixes_rank_first_and_skills_match_short_names() {
         let mut commands = builtin();
-        commands.push(SlashCommand {
-            name: "skill:commit".into(),
-            description: "Create a git commit".into(),
-            source: Source::Skill,
-            arguments: None,
-            keys: None,
-            path: None,
-        });
+        commands.push(SlashCommand::new(
+            "skill:commit",
+            "Create a git commit",
+            Source::Skill,
+            None,
+            None,
+            None,
+        ));
         let names = |query| -> Vec<String> {
             matching(&commands, query)
                 .into_iter()

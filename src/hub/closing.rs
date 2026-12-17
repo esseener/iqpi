@@ -153,7 +153,9 @@ impl HubView {
                         crate::platform::hide_window(window);
                     }
                     Some(2) => {
-                        this.request_quit(window, cx);
+                        if this.can_close_now_with(&Target::Quit, true, window, cx) {
+                            this.finish_close(Target::Quit, cx);
+                        }
                     }
                     _ => cx.notify(),
                 }
@@ -209,7 +211,19 @@ impl HubView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.confirming_close || crate::ui::prompt::is_active(&window.context_stack()) {
+        self.can_close_now_with(target, false, window, cx)
+    }
+
+    fn can_close_now_with(
+        &mut self,
+        target: &Target,
+        from_prompt: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.confirming_close
+            || (!from_prompt && crate::ui::prompt::is_active(&window.context_stack()))
+        {
             return false;
         }
         let pending = Pending::collect(target, self, cx);

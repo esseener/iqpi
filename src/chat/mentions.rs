@@ -3,12 +3,13 @@
 //! [POS]: 与 slash 菜单共用键盘导航上下文，按需在后台刷新项目相对路径缓存。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use gpui::{AnyElement, App, Context, Focusable, ScrollHandle, SharedString, div, px};
+use gpui::{AnyElement, App, Context, Focusable, MouseButton, ScrollHandle, SharedString, div, px};
 
 use super::ChatView;
 use super::overlays::hint;
@@ -36,6 +37,8 @@ pub(super) struct MentionState {
     pub highlight: usize,
     pub dismissed: Option<String>,
     pub scroll: ScrollHandle,
+    pub generation: u64,
+    cache: RefCell<Option<(u64, String, Vec<usize>)>>,
 }
 
 impl Default for MentionState {
@@ -47,14 +50,20 @@ impl Default for MentionState {
             highlight: 0,
             dismissed: None,
             scroll: ScrollHandle::new(),
+            generation: 0,
+            cache: RefCell::new(None),
         }
     }
 }
 
-/// 仅当 `@` 位于开头或空白/左括号/标点后才识别为文件提及，邮箱 `a@b.com` 不误触发。
+/// 仅当 `@` 位于开头或空白/左括号/标点后才识别为文件提及，邮箱 `a@b.com` 不误触发；光标在词中时不弹出。
 pub(super) fn typed_mention(text: &str, cursor: usize) -> Option<(Range<usize>, &str)> {
     let cursor = cursor.min(text.len());
     let before = text.get(..cursor)?;
+    let after = text.get(cursor..)?;
+    if after.chars().next().is_some_and(|ch| !ch.is_whitespace()) {
+        return None;
+    }
     let mut at_pos = None;
     for (idx, ch) in before.char_indices().rev() {
         if ch == '@' {
@@ -165,6 +174,9 @@ impl ChatView {
             || self.dialog.is_some()
             || self.editing.is_some()
             || self.snippets_popover.is_some()
+            || self.usage_open
+            || self.find_bar.is_some()
+            || self.log_viewer.is_some()
             || !self.slash_matches(cx).is_empty()
         {
             return None;
@@ -183,7 +195,15 @@ impl ChatView {
         let Some((_, query)) = self.mention_typed(cx) else {
             return Vec::new();
         };
-        rank_files(&self.mentions.files, &query, MAX_VISIBLE_MATCHES)
+        if let Some((epoch, cached_q, cached)) = self.mentions.cache.borrow().as_ref()
+            && *epoch == self.mentions.generation
+            && cached_q == &query
+        {
+            return cached.clone();
+        }
+        let ranked = rank_files(&self.mentions.files, &query, MAX_VISIBLE_MATCHES);
+        *self.mentions.cache.borrow_mut() = Some((self.mentions.generation, query, ranked.clone()));
+        ranked
     }
 
     pub(super) fn maybe_refresh_mentions(&mut self, cx: &mut Context<Self>) {
@@ -206,6 +226,9 @@ impl ChatView {
                 chat.mentions.scanning = false;
                 chat.mentions.scanned_at = Some(Instant::now());
                 chat.mentions.files = files;
+                chat.mentions.generation = chat.mentions.generation.wrapping_add(1);
+                chat.mentions.highlight = 0;
+                *chat.mentions.cache.borrow_mut() = None;
                 let menu_open =
                     !chat.slash_matches(cx).is_empty() || !chat.mention_matches(cx).is_empty();
                 chat.composer
@@ -310,6 +333,13 @@ impl ChatView {
                 .mb(px(6.))
                 .occlude()
                 .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.mentions.dismissed = Some(this.composer.read(cx).text().to_string());
+                    this.composer
+                        .update(cx, |c, _| c.set_vertical_passthrough(false));
+                    cx.notify();
+                }))
                 .child(body)
                 .child(
                     h_flex()
@@ -339,6 +369,7 @@ mod tests {
         assert_eq!(typed_mention("user@example.com", 16), None);
         assert_eq!(typed_mention("看看 @foo bar", 11), Some((7..11, "foo")));
         assert_eq!(typed_mention("看看 @foo bar", "看看 @foo bar".len()), None);
+        assert_eq!(typed_mention("看看 @foobar", 9), None);
     }
 
     #[test]

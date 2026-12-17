@@ -47,7 +47,7 @@ fn attach_images(command: &mut Value, images: &[Arc<gpui::Image>]) {
 }
 
 // Pi 模板和技能沿用 prompt，壳内动作和终端命令没有图片参数。
-fn command_ignores_images(message: &str, commands: &[slash::SlashCommand]) -> bool {
+pub(super) fn command_ignores_images(message: &str, commands: &[slash::SlashCommand]) -> bool {
     shell_request(message).is_some()
         || slash::parse(message).is_some_and(|(name, _)| {
             commands.iter().any(|cmd| {
@@ -137,11 +137,15 @@ impl ChatView {
             self.submit_revision(cx);
             return;
         }
-        if let Some(&index) = self.slash_matches(cx).get(self.slash_highlight) {
-            self.accept_slash(index, true, window, cx);
+        let slash_matches = self.slash_matches(cx);
+        if !slash_matches.is_empty() {
+            let idx = slash_matches[self.slash_highlight.min(slash_matches.len() - 1)];
+            self.accept_slash(idx, true, window, cx);
             return;
         }
-        if let Some(&file_idx) = self.mention_matches(cx).get(self.mentions.highlight) {
+        let mention_matches = self.mention_matches(cx);
+        if !mention_matches.is_empty() {
+            let file_idx = mention_matches[self.mentions.highlight.min(mention_matches.len() - 1)];
             self.accept_mention(file_idx, cx);
             return;
         }
@@ -181,7 +185,9 @@ impl ChatView {
             let preserve = !arguments.is_empty()
                 && (slash::terminal_only(&self.slash_commands, name)
                     || (name == "export"
-                        && super::commands::html_target(&self.workspace, arguments).is_none()));
+                        && super::commands::html_target(&self.workspace, arguments).is_none()
+                        && !arguments.trim().eq_ignore_ascii_case("jsonl")
+                        && super::commands::jsonl_target(&self.workspace, arguments).is_none()));
             if self.run_builtin(name, arguments, window, cx) {
                 let blocked = AssistantAction::parse(name).is_some() && self.action_panel.is_none();
                 if !preserve && !blocked {
@@ -327,6 +333,9 @@ impl ChatView {
                     };
                     changed.push(draft.row);
                     self.first_user_title = history::first_title(&self.rows);
+                }
+                if self.editing.as_ref().is_some_and(|e| e.regenerate) {
+                    self.restore_revision_draft(cx);
                 }
             } else {
                 self.return_draft(reason, changed, cx);

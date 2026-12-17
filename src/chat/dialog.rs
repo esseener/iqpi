@@ -205,6 +205,7 @@ impl ChatView {
             _timeout: timeout,
         });
         self.refresh_placeholder(cx);
+        self.sync_composer_menu_passthrough(cx);
         self.focus_dialog = true;
         true
     }
@@ -259,6 +260,7 @@ impl ChatView {
             cx.notify();
         });
         self.refresh_placeholder(cx);
+        self.sync_composer_menu_passthrough(cx);
         self.focus_dialog = true;
     }
 
@@ -643,10 +645,10 @@ impl ChatView {
                                 .cursor_pointer()
                                 .when(active, |this| this.bg(colors.element_selected))
                                 .hover(|style| style.bg(colors.element_hover))
-                                .child(if confirm {
-                                    KeyHint::new(if position == 0 { "Y" } else { "N" })
+                                .child(if position < 9 {
+                                    KeyHint::new((position + 1).to_string()).into_any_element()
                                 } else {
-                                    KeyHint::new((position + 1).to_string())
+                                    div().w(px(18.)).into_any_element()
                                 })
                                 .child(
                                     v_flex()

@@ -19,9 +19,13 @@ import { type FSWatcher, existsSync, mkdirSync, readdirSync, readFileSync, statS
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-const SECRETS_DIR = join(homedir(), ".pi", "agent", "secrets");
+const AGENT_DIR = process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
+const SECRETS_DIR = join(AGENT_DIR, "secrets");
 const ANSWERS_DIR = join(SECRETS_DIR, ".answers");
-const NAME_RE = /^[A-Za-z0-9_.-]{1,100}$/;
+const NAME_RE = /^[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,98}[A-Za-z0-9_-])?$/;
+const WIN_RESERVED_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$/i;
+const validSecretName = (name: string) =>
+	NAME_RE.test(name) && !name.includes("..") && !WIN_RESERVED_RE.test(name);
 /** Safety net in case a file event is missed; events do the real work. */
 const FALLBACK_POLL_MS = 2000;
 const WAIT_LIMIT_MS = 30 * 60 * 1000;
@@ -86,10 +90,16 @@ function waitForAnswer(callId: string, signal?: AbortSignal): Promise<Answer | n
 }
 
 function usageHint(name: string, path: string): string {
+	const envVar = name.replace(/[^A-Za-z0-9_]/g, "_");
+	const posixQuoted = `'${path.replace(/'/g, "'\\''")}'`;
+	const cmdExample =
+		process.platform === "win32"
+			? `Use it only inside commands, e.g. PowerShell \`$env:${envVar} = (Get-Content -LiteralPath '${path.replace(/'/g, "''")}' -Raw).Trim()\` ...`
+			: `Use it only inside commands, e.g. export ${envVar}="$(cat ${posixQuoted})" or curl -H "Authorization: Bearer $(cat ${posixQuoted})" ...`;
 	return [
 		`Secret ${name} is stored in file: ${path}`,
 		"The value is intentionally hidden. Never print, cat, echo or otherwise output it, and never write it into project files or commit it.",
-		`Use it only inside commands, e.g. export ${name.replace(/[^A-Za-z0-9_]/g, "_")}="$(cat ${path})" or curl -H "Authorization: Bearer $(cat ${path})" ...`,
+		cmdExample,
 		"Any tool output containing the value is automatically redacted to ***.",
 	].join("\n");
 }
@@ -177,11 +187,14 @@ export default function (pi: ExtensionAPI) {
 		promptSnippet: "Ask the user for a secret via a masked field; returns only the file path",
 		promptGuidelines: [
 			"Use request_secret whenever you need an API key, token or password from the user. Never ask them to paste secrets into chat.",
-			`Existing secrets live in ${SECRETS_DIR} (one file per secret). Check with ls before requesting a new one. Never print their contents; reference them as $(cat <path>) inside commands.`,
+			process.platform === "win32"
+				? `Existing secrets live in ${SECRETS_DIR} (one file per secret). Check with Get-ChildItem -Name before requesting a new one. Never print their contents; read them inside commands via Get-Content -LiteralPath '<path>'.`
+				: `Existing secrets live in ${SECRETS_DIR} (one file per secret). Check with ls before requesting a new one. Never print their contents; reference them as "$(cat '<path>')" inside commands.`,
 		],
 		parameters: Type.Object({
 			name: Type.String({
-				description: "Secret identifier used as the file name, e.g. OPENAI_API_KEY. Allowed: letters, digits, _ . -",
+				description:
+					"Secret identifier used as the file name, e.g. OPENAI_API_KEY. Allowed: letters, digits, _ . - (1-100 chars, starts with letter/digit/_, no leading or trailing dot, no '..', no Windows reserved device names).",
 			}),
 			description: Type.Optional(
 				Type.String({ description: "Short explanation shown to the user: what the secret is and where to get it." }),
@@ -191,8 +204,10 @@ export default function (pi: ExtensionAPI) {
 
 		async execute(toolCallId, params, signal) {
 			const name = params.name.trim();
-			if (!NAME_RE.test(name)) {
-				throw new Error(`Invalid secret name "${name}". Use only letters, digits, _ . - (max 100 chars).`);
+			if (!validSecretName(name)) {
+				throw new Error(
+					`Invalid secret name "${name}". Use letters, digits, _ . - (1-100 chars, start with letter/digit/_, no trailing dot, no "..", no reserved Windows device names).`,
+				);
 			}
 			const path = join(SECRETS_DIR, name);
 			const answer = await waitForAnswer(toolCallId, signal);

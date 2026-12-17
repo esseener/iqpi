@@ -1,6 +1,6 @@
 //! [INPUT]: GPUI 应用、HubView、主题确认框与各模块初始化入口。
-//! [OUTPUT]: 创建 iqpi 主窗口。Linux 使用已注册的桌面图标标识。
-//! [POS]: 进程入口把菜单和退出动作交给主窗口。保留未发送内容的确认机会。
+//! [OUTPUT]: 创建 iqpi 主窗口、安装崩溃日志钩子、注册灯箱快捷键与托盘/全局热键分发。
+//! [POS]: 进程入口把菜单、About 和退出动作交给主窗口，保留未发送内容的确认机会，并将崩溃堆栈写入 crash.log。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 // A release build is a window app: started from Explorer it must not open a
@@ -99,38 +99,65 @@ fn sync_wake_hotkey(
             return;
         }
     }
-    cx.global_mut::<GlobalWakeHotkey>().handle = None;
-    let status = match desired.as_deref() {
-        None => settings::WakeHotkeyStatus::default(),
-        Some(raw) => match platform::hotkey::parse_hotkey(raw) {
-            Err(error) => settings::WakeHotkeyStatus {
-                registered: None,
-                error: Some(error),
-            },
-            Ok(spec) => {
-                let canonical = platform::hotkey::format_hotkey(spec);
-                match platform::hotkey::GlobalHotkey::spawn(spec, tx.clone()) {
-                    Ok(handle) => {
-                        cx.global_mut::<GlobalWakeHotkey>().handle = Some(handle);
-                        settings::WakeHotkeyStatus {
-                            registered: Some(canonical),
-                            error: None,
-                        }
-                    }
-                    Err(error) => settings::WakeHotkeyStatus {
-                        registered: None,
-                        error: Some(error),
-                    },
-                }
-            }
-        },
-    };
-    {
+    let Some(raw) = desired.as_deref() else {
+        cx.global_mut::<GlobalWakeHotkey>().handle = None;
         let state = cx.global_mut::<GlobalWakeHotkey>();
         state.initialized = true;
-        state.current = desired;
+        state.current = None;
+        cx.set_global(settings::WakeHotkeyStatus::default());
+        return;
+    };
+    let prev_registered = cx.global::<settings::WakeHotkeyStatus>().registered.clone();
+    match platform::hotkey::parse_hotkey(raw) {
+        Err(error) => {
+            let state = cx.global_mut::<GlobalWakeHotkey>();
+            state.initialized = true;
+            state.current = desired;
+            cx.set_global(settings::WakeHotkeyStatus {
+                registered: prev_registered,
+                error: Some(error),
+            });
+        }
+        Ok(spec) => {
+            let canonical = platform::hotkey::format_hotkey(spec);
+            let had_handle = cx.global::<GlobalWakeHotkey>().handle.is_some();
+            if prev_registered.as_deref() == Some(canonical.as_str()) && had_handle {
+                let state = cx.global_mut::<GlobalWakeHotkey>();
+                state.initialized = true;
+                state.current = desired;
+                cx.set_global(settings::WakeHotkeyStatus {
+                    registered: Some(canonical),
+                    error: None,
+                });
+                return;
+            }
+            // 注册新热键前先保留旧句柄；仅替换同一规范热键时才先释放旧句柄，冲突时保留原热键可用。
+            if prev_registered.as_deref() == Some(canonical.as_str()) {
+                cx.global_mut::<GlobalWakeHotkey>().handle = None;
+            }
+            match platform::hotkey::GlobalHotkey::spawn(spec, tx.clone()) {
+                Ok(handle) => {
+                    let state = cx.global_mut::<GlobalWakeHotkey>();
+                    state.handle = Some(handle);
+                    state.initialized = true;
+                    state.current = desired;
+                    cx.set_global(settings::WakeHotkeyStatus {
+                        registered: Some(canonical),
+                        error: None,
+                    });
+                }
+                Err(error) => {
+                    let state = cx.global_mut::<GlobalWakeHotkey>();
+                    state.initialized = true;
+                    state.current = desired;
+                    cx.set_global(settings::WakeHotkeyStatus {
+                        registered: prev_registered,
+                        error: Some(error),
+                    });
+                }
+            }
+        }
     }
-    cx.set_global(status);
 }
 
 #[cfg(target_os = "windows")]
@@ -147,6 +174,48 @@ fn tray_labels(hotkey: Option<&str>) -> platform::tray::TrayLabels {
         settings: t!("tray-settings"),
         quit: t!("tray-quit"),
     }
+}
+
+fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(dir) = sessions::app_data_directory() {
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join("crash.log");
+            let too_big = std::fs::metadata(&path).is_ok_and(|m| m.len() > 512 * 1024);
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(too_big)
+                .append(!too_big)
+                .open(&path)
+            {
+                use std::io::Write as _;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let thread = std::thread::current();
+                let name = thread.name().unwrap_or("unnamed");
+                let location = info
+                    .location()
+                    .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                    .unwrap_or_else(|| "unknown".into());
+                let payload = info
+                    .payload()
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("<non-string panic payload>");
+                let bt = std::backtrace::Backtrace::force_capture();
+                let _ = writeln!(
+                    file,
+                    "=== iqpi {} unix={now} thread={name} @ {location} ===\n{payload}\n{bt}\n",
+                    env!("CARGO_PKG_VERSION")
+                );
+            }
+        }
+        previous(info);
+    }));
 }
 
 fn main() {
@@ -167,6 +236,7 @@ fn main() {
         print!("{}", two_face::acknowledgement::listing().to_md());
         return;
     }
+    install_panic_hook();
     // Usage: iqpi [--minimized] [workspace | iqpi://link]. A workspace is added to
     // the sidebar and a new session is opened in it.
     let mut start_minimized = false;
@@ -232,6 +302,7 @@ fn main() {
         cx.set_prompt_builder(ui::prompt::render_prompt);
         text_input::bind_keys(cx);
         chat::bind_keys(cx);
+        ui::lightbox::bind_keys(cx);
         file_tree::bind_keys(cx);
         hub::bind_keys(cx);
         cx.bind_keys([KeyBinding::new(&crate::keys::binding("cmd-q"), Quit, None)]);
@@ -247,7 +318,13 @@ fn main() {
         cx.on_action(|_: &Hide, cx| cx.hide());
         cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
         cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
-        cx.on_action(|_: &About, _cx| {});
+        cx.on_action(|_: &About, cx| {
+            cx.defer(|cx| {
+                if let Some(window) = cx.windows().iter().find_map(|w| w.downcast::<HubView>()) {
+                    let _ = window.update(cx, |hub, _, cx| hub.show_about(cx));
+                }
+            });
+        });
         cx.on_action(|_: &Quit, cx| {
             // 菜单和 Alt+F4 共用会话检查。等按键派发结束再借用窗口。
             cx.defer(|cx| {

@@ -50,7 +50,8 @@ use futures::channel::mpsc;
 use gpui::{
     AnyElement, App, AsyncApp, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
     FontWeight, Global, KeyBinding, ListAlignment, ListState, MouseButton, ScrollHandle,
-    SharedString, Subscription, Task, WeakEntity, Window, actions, div, list, px,
+    SharedString, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, actions, div,
+    list, px,
 };
 use serde_json::{Value, json};
 
@@ -156,6 +157,8 @@ pub fn bind_keys(cx: &mut App) {
         ),
         KeyBinding::new("f3", FindNext, Some(find::FIND_CONTEXT)),
         KeyBinding::new("shift-f3", FindPrev, Some(find::FIND_CONTEXT)),
+        KeyBinding::new("f3", FindNext, Some(KEY_CONTEXT)),
+        KeyBinding::new("shift-f3", FindPrev, Some(KEY_CONTEXT)),
         KeyBinding::new(
             &crate::keys::binding("cmd-shift-m"),
             ToggleModelPicker,
@@ -570,9 +573,10 @@ pub struct ChatView {
     slash_highlight: usize,
     /// Composer text at which the user closed the menu with Esc.
     slash_dismissed: Option<SharedString>,
-    slash_scroll: ScrollHandle,
+    slash_scroll: UniformListScrollHandle,
     mentions: mentions::MentionState,
     snippets_popover: Option<snippets::SnippetsPopover>,
+    snippets_closed_at: Option<Instant>,
     find_bar: Option<find::FindBar>,
     compacting: bool,
     tree: Option<TreeView>,
@@ -661,16 +665,38 @@ impl ChatView {
     ) -> Self {
         crate::highlight::preload();
         let composer = cx.new(|cx| TextInput::new(composer_placeholder(), cx).with_attachments());
-        // The send button's state depends on the composer text.
-        let composer_subscription = cx.observe(&composer, |this, composer, cx| {
-            this.slash_highlight = 0;
-            this.mentions.highlight = 0;
+        // The send button's state depends on composer text, cursor, and attachment count.
+        let mut prev_composer: Option<(SharedString, Option<usize>, usize)> = None;
+        let composer_subscription = cx.observe(&composer, move |this, composer, cx| {
+            let (text, cursor, images) = {
+                let comp = composer.read(cx);
+                (comp.text(), comp.cursor(), comp.images().count())
+            };
+            let next = (text.clone(), cursor, images);
+            if prev_composer.as_ref() == Some(&next) {
+                return;
+            }
+            let text_changed = prev_composer
+                .as_ref()
+                .is_none_or(|(prev, _, _)| prev != &text);
+            prev_composer = Some(next);
+            if text_changed {
+                if this.slash_dismissed.as_ref().is_some_and(|d| d != &text) {
+                    this.slash_dismissed = None;
+                }
+                if this
+                    .mentions
+                    .dismissed
+                    .as_deref()
+                    .is_some_and(|d| d != text.as_ref())
+                {
+                    this.mentions.dismissed = None;
+                }
+                this.slash_highlight = 0;
+                this.mentions.highlight = 0;
+            }
             this.maybe_refresh_mentions(cx);
-            let menu_open =
-                !this.slash_matches(cx).is_empty() || !this.mention_matches(cx).is_empty();
-            composer.update(cx, |composer, _| {
-                composer.set_vertical_passthrough(menu_open)
-            });
+            this.sync_composer_menu_passthrough(cx);
             cx.notify();
         });
         let attachment_subscription = cx.subscribe(
@@ -701,6 +727,9 @@ impl ChatView {
             }
             this.timeline = timeline::Timeline::new(details_expanded(cx));
             this.reset_timeline(false);
+            if this.find_bar.is_some() {
+                this.refresh_find_matches(cx);
+            }
             cx.notify();
         });
         let appearance_subscriptions = [
@@ -718,14 +747,14 @@ impl ChatView {
                 let builtin = slash::builtin();
                 for command in &mut this.slash_commands {
                     if command.source == slash::Source::Terminal {
-                        command.description = t!("slash-terminal-guide").into();
+                        command.set_description(t!("slash-terminal-guide"));
                         continue;
                     }
                     let fresh = builtin.iter().find(|fresh| {
                         matches!(command.source, slash::Source::App) && fresh.name == command.name
                     });
                     if let Some(fresh) = fresh {
-                        command.description = fresh.description.clone();
+                        command.set_description(fresh.description.clone());
                         command.arguments = fresh.arguments.clone();
                     }
                 }
@@ -740,21 +769,53 @@ impl ChatView {
             cx.new(|_| TextSelection::new(focus_handle.clone()).with_link_base(link_base));
         let selection_subscription = cx.observe(&selection, |_, _, cx| cx.notify());
         let media = crate::ui::media::init(cx);
-        let media_subscription = cx.observe(&media, |this, _, cx| {
+        let mut seen_media_seq = media.read(cx).change_seq();
+        let media_subscription = cx.observe(&media, move |this, media, cx| {
             let top = this.list_state.logical_scroll_top();
             let count = this.timeline.len();
+            let (sources, fallback_all) = {
+                let store = media.read(cx);
+                match store.updates_since(seen_media_seq) {
+                    Some((seq, list)) => {
+                        seen_media_seq = seq;
+                        if list.is_empty() {
+                            return;
+                        }
+                        (list, false)
+                    }
+                    None => {
+                        seen_media_seq = store.change_seq();
+                        (Vec::new(), true)
+                    }
+                }
+            };
+            let matches_row = |row: &Row| -> bool {
+                let (text, has_images): (&str, bool) = match row {
+                    Row::Assistant { text, .. } => (text.as_str(), false),
+                    Row::User { text, images, .. } => (text.as_str(), !images.is_empty()),
+                    Row::Extension { text, images, .. } => (text.as_ref(), !images.is_empty()),
+                    _ => return false,
+                };
+                if fallback_all {
+                    return has_images || crate::ui::media::may_contain_media(text);
+                }
+                sources.iter().any(|src| match src {
+                    crate::ui::media::MediaSource::Remote(url) => {
+                        has_images || text.contains(url.as_ref())
+                    }
+                    crate::ui::media::MediaSource::Local(path) => {
+                        has_images || crate::ui::media::local_path_matches_text(path, text)
+                    }
+                    crate::ui::media::MediaSource::Inline { .. } => {
+                        has_images || crate::ui::media::may_contain_media(text)
+                    }
+                })
+            };
             let media_rows: Vec<usize> = this
                 .rows
                 .iter()
                 .enumerate()
-                .filter_map(|(row_idx, row)| {
-                    let has_media = match row {
-                        Row::Assistant { text, .. } => crate::ui::media::may_contain_media(text),
-                        Row::User { images, .. } => !images.is_empty(),
-                        _ => false,
-                    };
-                    has_media.then_some(row_idx)
-                })
+                .filter_map(|(row_idx, row)| matches_row(row).then_some(row_idx))
                 .collect();
             if !media_rows.is_empty() {
                 for row_idx in media_rows {
@@ -790,9 +851,10 @@ impl ChatView {
             runtime: runtime::Runtime::default(),
             slash_highlight: 0,
             slash_dismissed: None,
-            slash_scroll: ScrollHandle::new(),
+            slash_scroll: UniformListScrollHandle::new(),
             mentions: mentions::MentionState::default(),
             snippets_popover: None,
+            snippets_closed_at: None,
             find_bar: None,
             compacting: false,
             tree: None,
@@ -903,9 +965,22 @@ impl ChatView {
         });
     }
 
-    /// Renames the session through pi (`set_session_name`).
-    pub fn rename(&mut self, name: &str) {
-        self.send_all([json!({ "type": "set_session_name", "name": name })]);
+    /// Renames the session through pi (`set_session_name`). Returns false if not ready.
+    pub fn rename(&mut self, name: &str) -> bool {
+        if !matches!(self.connection, Connection::Ready(_)) {
+            return false;
+        }
+        self.send(json!({ "type": "set_session_name", "name": name }))
+            .is_ok()
+    }
+
+    pub fn set_session_name(&mut self, name: &str) {
+        let trimmed = name.trim();
+        self.session_name = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+
+    pub fn toggle_model_picker_from_hub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_model_picker(&ToggleModelPicker, window, cx);
     }
 
     pub fn workspace(&self) -> &Path {
@@ -1240,9 +1315,12 @@ impl ChatView {
 
     pub fn close_popovers(&mut self, cx: &mut Context<Self>) {
         self.close_usage(cx);
-        if self.model_picker.take().is_some() || self.snippets_popover.take().is_some() {
+        if self.model_picker.take().is_some() {
+            self.picker_closed_at = Some(Instant::now());
+            self.sync_composer_menu_passthrough(cx);
             cx.notify();
         }
+        self.close_snippets_popover(cx);
     }
 
     pub fn suspend_animation(&mut self, cx: &mut Context<Self>) {
@@ -1302,15 +1380,21 @@ impl ChatView {
         self.tree = None;
         self.log_viewer = None;
         self.model_picker = None;
+        self.snippets_popover = None;
         self.history_loaded = false;
         self.close_usage(cx);
         self.rows.clear();
         self.first_user_title = None;
         self.tool_rows.clear();
+        self.prompt_fields.clear();
         self.active_assistant = None;
         self.markdown_cache.clear();
         self.selection
             .update(cx, |selection, cx| selection.clear(cx));
+        self.sync_composer_menu_passthrough(cx);
+        if self.find_bar.is_some() {
+            self.refresh_find_matches(cx);
+        }
         self.start_process(cx);
         self.reset_timeline(true);
     }
@@ -1416,6 +1500,31 @@ impl ChatView {
         if self.selection.update(cx, |sel, cx| sel.close_menu(cx)) {
             return;
         }
+        if self.snippets_popover.is_some() {
+            self.close_snippets_in_window(window, cx);
+            return;
+        }
+        if self.usage_open {
+            self.close_usage(cx);
+            window.focus(&self.composer_focus_handle(cx));
+            return;
+        }
+        if self.model_picker.is_some() {
+            self.close_model_picker(window, cx);
+            return;
+        }
+        if self.find_bar.is_some() {
+            self.close_find(&CloseFind, window, cx);
+            return;
+        }
+        if self.log_viewer.is_some() {
+            self.close_log(window, cx);
+            return;
+        }
+        if self.tree.is_some() {
+            self.close_tree(window, cx);
+            return;
+        }
         // Esc first dismisses the question pi waits on, then stops the run.
         if self.dialog.is_some() {
             self.cancel_dialog(cx);
@@ -1485,8 +1594,15 @@ impl ChatView {
         if std::mem::take(&mut self.needs_list_reset) {
             self.reset_timeline(true);
             self.apply_reveal();
+            if self.find_bar.is_some() {
+                self.refresh_find_matches(cx);
+            }
         } else {
+            let rows_changed = !changed.is_empty() || self.rows.len() != previous_len;
             self.sync_list(previous_len, changed);
+            if rows_changed && self.find_bar.is_some() {
+                self.refresh_find_matches(cx);
+            }
         }
         if summary_before
             != (
@@ -1964,7 +2080,9 @@ impl ChatView {
         {
             return;
         }
+        self.close_popovers(cx);
         self.usage_open = true;
+        self.sync_composer_menu_passthrough(cx);
         self.request_stats();
         self._usage_tick = cx.spawn(async move |this, cx| {
             loop {
@@ -1982,8 +2100,16 @@ impl ChatView {
             self.usage_open = false;
             self.usage_closed_at = Some(Instant::now());
             self._usage_tick = Task::ready(());
+            self.sync_composer_menu_passthrough(cx);
             cx.notify();
         }
+    }
+
+    pub(super) fn sync_composer_menu_passthrough(&mut self, cx: &mut Context<Self>) {
+        let menu_open = !self.slash_matches(cx).is_empty() || !self.mention_matches(cx).is_empty();
+        self.composer.update(cx, |composer, _| {
+            composer.set_vertical_passthrough(menu_open)
+        });
     }
 
     /// Matching commands while a `/name` is being typed in the composer.
@@ -2001,6 +2127,10 @@ impl ChatView {
             || self.model_picker.is_some()
             || self.dialog.is_some()
             || self.editing.is_some()
+            || self.snippets_popover.is_some()
+            || self.usage_open
+            || self.find_bar.is_some()
+            || self.log_viewer.is_some()
         {
             return None;
         }
@@ -2022,7 +2152,8 @@ impl ChatView {
         if count > 0 {
             self.slash_highlight =
                 (self.slash_highlight as isize + delta).rem_euclid(count as isize) as usize;
-            self.slash_scroll.scroll_to_item(self.slash_highlight);
+            self.slash_scroll
+                .scroll_to_item(self.slash_highlight, gpui::ScrollStrategy::Center);
             cx.notify();
             return;
         }
@@ -2046,12 +2177,19 @@ impl ChatView {
     }
 
     fn slash_complete(&mut self, _: &SlashComplete, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(&index) = self.slash_matches(cx).get(self.slash_highlight) {
+        let matches = self.slash_matches(cx);
+        if !matches.is_empty() {
+            let index = matches[self.slash_highlight.min(matches.len() - 1)];
             self.accept_slash(index, false, window, cx);
-        } else if let Some(&file_idx) = self.mention_matches(cx).get(self.mentions.highlight) {
-            self.accept_mention(file_idx, cx);
         } else {
-            cx.propagate();
+            let mention_matches = self.mention_matches(cx);
+            if !mention_matches.is_empty() {
+                let file_idx =
+                    mention_matches[self.mentions.highlight.min(mention_matches.len() - 1)];
+                self.accept_mention(file_idx, cx);
+            } else {
+                cx.propagate();
+            }
         }
     }
 
@@ -2096,6 +2234,21 @@ impl ChatView {
                 .nth(1)
                 .is_none();
         if runs_now {
+            if !self.can_submit(cx) {
+                return;
+            }
+            if !self.outgoing_images(cx).is_empty()
+                && submission::command_ignores_images(
+                    &format!("/{}", command.name),
+                    &self.slash_commands,
+                )
+            {
+                let before = self.rows.len();
+                self.push_notice(Tone::Warning, t!("chat-images-command"));
+                self.sync_list(before, Vec::new());
+                cx.notify();
+                return;
+            }
             if AssistantAction::parse(&command.name).is_none_or(|kind| self.can_open_action(kind)) {
                 self.composer.update(cx, |composer, cx| composer.clear(cx));
             }
@@ -2109,6 +2262,7 @@ impl ChatView {
                 Some(range) => composer.replace_range(range, &text, cx),
                 None => composer.set_text(text, cx),
             });
+            window.focus(&self.composer.read(cx).focus_handle(cx));
         }
         cx.notify();
     }
@@ -2202,6 +2356,9 @@ impl ChatView {
         if let Some(Row::Summary { expanded, .. }) = self.rows.get_mut(row) {
             *expanded = !*expanded;
             self.invalidate_row(row);
+            if self.find_bar.is_some() {
+                self.refresh_find_matches(cx);
+            }
             cx.notify();
         }
     }
@@ -2230,10 +2387,15 @@ impl ChatView {
         self.history_loaded = false;
         self.rows.clear();
         self.tool_rows.clear();
+        self.prompt_fields.clear();
         self.active_assistant = None;
         self.markdown_cache.clear();
         self.selection
             .update(cx, |selection, cx| selection.clear(cx));
+        self.sync_composer_menu_passthrough(cx);
+        if self.find_bar.is_some() {
+            self.refresh_find_matches(cx);
+        }
         self.needs_list_reset = true;
         self.forked = true;
         // 仅分叉或复制携带父会话。树跳转、配置刷新和其他状态回执不能触发分组继承。
@@ -2267,6 +2429,13 @@ impl ChatView {
         {
             return;
         }
+        self.close_popovers(cx);
+        if self.find_bar.is_some() {
+            self.close_find(&CloseFind, window, cx);
+        }
+        if self.log_viewer.is_some() {
+            self.close_log(window, cx);
+        }
         let focus = cx.focus_handle();
         window.focus(&focus);
         self.tree = Some(TreeView {
@@ -2282,6 +2451,7 @@ impl ChatView {
             preview_drag: None,
         });
         self.send_all([json!({ "type": "get_entries" })]);
+        self.sync_composer_menu_passthrough(cx);
         cx.notify();
     }
 
@@ -2325,6 +2495,7 @@ impl ChatView {
                 cx.set_global(TreePreviewHeight(view.preview_height));
             }
             window.focus(&self.composer.read(cx).focus_handle(cx));
+            self.sync_composer_menu_passthrough(cx);
             cx.notify();
         }
     }
@@ -2661,6 +2832,9 @@ impl ChatView {
             let open = thought_overrides.get(&thought).copied().unwrap_or(default);
             thought_overrides.insert(thought, !open);
             self.invalidate_row(row);
+            if self.find_bar.is_some() {
+                self.refresh_find_matches(cx);
+            }
             cx.notify();
         }
     }
@@ -2670,6 +2844,9 @@ impl ChatView {
         if let Some(Row::Tool { expanded, .. }) = self.rows.get_mut(row) {
             *expanded = Some(!expanded.unwrap_or(default));
             self.invalidate_row(row);
+            if self.find_bar.is_some() {
+                self.refresh_find_matches(cx);
+            }
             cx.notify();
         }
     }
@@ -2764,6 +2941,20 @@ impl ChatView {
                 changed.push(index);
             }
         }
+        self.prompt_fields.retain(|field| {
+            self.tool_rows
+                .get(field.call_id.as_ref())
+                .and_then(|&row_idx| self.rows.get(row_idx))
+                .is_some_and(|row| {
+                    matches!(
+                        row,
+                        Row::Tool {
+                            status: ToolStatus::Running,
+                            ..
+                        }
+                    )
+                })
+        });
     }
 
     fn finish_streaming(&mut self, changed: &mut Vec<usize>) {
@@ -2841,10 +3032,12 @@ impl ChatView {
         self.navigating = None;
         self.tree = None;
         self.model_picker = None;
+        self.snippets_popover = None;
         self.available_models = Catalog::Idle;
         self.close_usage(cx);
         self.finish_streaming(changed);
         self.finish_tools(changed);
+        self.prompt_fields.clear();
         self.close_dialog(dialog::DialogState::Closed, changed, cx);
         self.end_revision_on_exit(cx);
         self.queued_dialog_answer = None;
@@ -2852,6 +3045,7 @@ impl ChatView {
             self.return_draft(t!("chat-no-receipt"), changed, cx);
         }
         self.fail_plugin_calls(cx);
+        self.sync_composer_menu_passthrough(cx);
         let status = status.map_or_else(|| t!("chat-unknown-status"), |status| status.to_string());
         let mut text = t!("chat-pi-exited", status = status);
         let stderr_tail = stderr_tail.trim();
@@ -3087,8 +3281,10 @@ impl Render for ChatView {
                 .child(content)
                 .into_any_element()
         } else {
-            let scrolled_up = !self.rows.is_empty()
-                && self.list_state.logical_scroll_top().item_ix < self.list_state.item_count();
+            let max_scroll = self.list_state.max_offset_for_scrollbar().height;
+            let cur_scroll = -self.list_state.scroll_px_offset_for_scrollbar().y;
+            let scrolled_up =
+                !self.rows.is_empty() && max_scroll > px(2.) && (max_scroll - cur_scroll) > px(16.);
             div()
                 .relative()
                 .flex_1()
@@ -3210,6 +3406,8 @@ impl Render for ChatView {
             .on_action(cx.listener(Self::copy_selection))
             .on_action(cx.listener(Self::select_all_block))
             .on_action(cx.listener(Self::open_find))
+            .on_action(cx.listener(Self::find_next))
+            .on_action(cx.listener(Self::find_prev))
             .size_full()
             .bg(colors.editor_background)
             .text_color(colors.text)

@@ -441,6 +441,13 @@ impl ChatView {
                     .p(px(12.))
                     .rounded(px(12.))
                     .bg(cx.theme().colors.element_background)
+                    .on_mouse_down(MouseButton::Left, {
+                        let focus = p.input.read(cx).focus_handle(cx);
+                        move |_, window, cx| {
+                            window.focus(&focus);
+                            cx.stop_propagation();
+                        }
+                    })
                     .child(p.input.clone()),
             )
             .child(options)

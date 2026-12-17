@@ -1,5 +1,5 @@
 //! [INPUT]: build.rs 从原始金箔采样的 RGB 纹理、主题亮度和控件边界。
-//! [OUTPUT]: 提供填充、空心圆角描边和按字簇采样的文字。
+//! [OUTPUT]: 提供填充、空心圆角描边、按字簇采样的文字及 pub(crate) fn highlights_for 逐簇高亮区间。
 //! [POS]: 各控件共用同一张箔面。描边按圆角和线宽缓存，与窗口宽度无关。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -202,18 +202,31 @@ impl Foil {
         ink
     }
 
-    pub(super) fn text(self, text: SharedString) -> StyledText {
+    pub(crate) fn highlights_for(
+        &self,
+        text: &str,
+    ) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
         let spans = text.grapheme_indices(true).take(96);
         let n = spans.clone().count() as u32;
-        let highlights = spans.enumerate().map(|(i, (start, cluster))| {
-            let x = (2 * i as u32 + 1) * SIDE / (2 * n);
-            let style = HighlightStyle {
-                color: Some(self.ink(x)),
-                ..Default::default()
-            };
-            (start..start + cluster.len(), style)
-        });
-        StyledText::new(text.clone()).with_highlights(highlights)
+        if n == 0 {
+            return Vec::new();
+        }
+        spans
+            .enumerate()
+            .map(|(i, (start, cluster))| {
+                let x = (2 * i as u32 + 1) * SIDE / (2 * n);
+                let style = HighlightStyle {
+                    color: Some(self.ink(x)),
+                    ..Default::default()
+                };
+                (start..start + cluster.len(), style)
+            })
+            .collect()
+    }
+
+    pub(super) fn text(self, text: SharedString) -> StyledText {
+        let highlights = self.highlights_for(&text);
+        StyledText::new(text).with_highlights(highlights)
     }
 }
 

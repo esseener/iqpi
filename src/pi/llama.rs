@@ -46,8 +46,9 @@ pub fn normalize_server_url(raw: &str) -> Result<String, String> {
         return Err(t!("llama-invalid-url"));
     }
     let mut url = trimmed.trim_end_matches('/').to_owned();
-    if url.len() > 3 && url[url.len() - 3..].eq_ignore_ascii_case("/v1") {
-        url.truncate(url.len() - 3);
+    let bytes = url.as_bytes();
+    if bytes.len() > 3 && bytes[bytes.len() - 3..].eq_ignore_ascii_case(b"/v1") {
+        url.truncate(bytes.len() - 3);
         while url.ends_with('/') {
             url.pop();
         }
@@ -371,5 +372,17 @@ mod tests {
     #[test]
     fn url_encode_query_handles_spaces_and_slashes() {
         assert_eq!(url_encode_query("qwen3/coder gguf"), "qwen3%2Fcoder%20gguf");
+    }
+
+    #[test]
+    fn normalize_server_url_handles_cjk_suffix_without_utf8_panic() {
+        assert_eq!(
+            normalize_server_url("http://127.0.0.1:9931/模型1").unwrap(),
+            "http://127.0.0.1:9931/模型1"
+        );
+        assert_eq!(
+            normalize_server_url("http://127.0.0.1:9931/v1/").unwrap(),
+            "http://127.0.0.1:9931"
+        );
     }
 }

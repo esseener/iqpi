@@ -493,8 +493,8 @@ impl ChatView {
                     })
                     .toggle_state(self.snippets_popover.is_some())
                     .tooltip(Tooltip::text(t!("snippets-title")))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_snippets_popover(cx);
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_snippets_popover(window, cx);
                         cx.stop_propagation();
                     })),
             )

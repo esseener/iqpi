@@ -17,7 +17,9 @@ mod menu;
 use draft::Chip;
 pub(crate) use draft::Draft;
 
+use std::cell::RefCell;
 use std::ops::Range;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -479,6 +481,7 @@ impl TextInput {
     /// Hides or shows the text of a field holding a secret.
     pub fn set_masked(&mut self, masked: bool, cx: &mut Context<Self>) {
         self.masked = masked;
+        self.last_layout = None;
         cx.notify();
     }
 
@@ -522,6 +525,7 @@ impl TextInput {
         self.hovered_chip = None;
         self.chip_bounds.clear();
         self.content = self.normalize(text.into().as_ref()).into();
+        self.last_layout = None;
         let end = self.content.len();
         self.select_range(end..end, false);
         self.marked_range = None;
@@ -539,6 +543,7 @@ impl TextInput {
         self.hovered_chip = None;
         self.chip_bounds.clear();
         self.content = SharedString::default();
+        self.last_layout = None;
         self.select_range(0..0, false);
         // An unfinished IME composition refers to the old text; drop it.
         self.marked_range = None;
@@ -622,6 +627,7 @@ impl TextInput {
             &self.content[range.end..]
         )
         .into();
+        self.last_layout = None;
         let end = range.start + text.len();
         self.select_range(end..end, false);
         self.marked_range = None;
@@ -664,6 +670,7 @@ impl TextInput {
 
     fn restore(&mut self, snapshot: Draft, cx: &mut Context<Self>) {
         self.content = snapshot.content;
+        self.last_layout = None;
         self.attachments = snapshot.attachments;
         self.hovered_chip = None;
         self.chip_bounds.clear();
@@ -1105,7 +1112,7 @@ impl TextInput {
     fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize {
         match (&self.last_layout, &self.last_bounds) {
             (Some(layout), Some(bounds)) if !self.content.is_empty() => {
-                layout.offset_for_position(position - bounds.origin)
+                self.clamp_offset(layout.offset_for_position(position - bounds.origin))
             }
             _ => 0,
         }
@@ -1161,16 +1168,7 @@ impl TextInput {
     }
 
     fn offset_from_utf16(&self, offset: usize) -> usize {
-        let mut utf8_offset = 0;
-        let mut utf16_count = 0;
-        for character in self.content.chars() {
-            if utf16_count >= offset {
-                break;
-            }
-            utf16_count += character.len_utf16();
-            utf8_offset += character.len_utf8();
-        }
-        utf8_offset
+        utf16_to_utf8_offset(&self.content, offset)
     }
 
     fn offset_to_utf16(&self, offset: usize) -> usize {
@@ -1284,13 +1282,15 @@ impl EntityInputHandler for TextInput {
             &self.content[range.end..]
         )
         .into();
+        self.last_layout = None;
         self.marked_range =
             (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
-        let selection = new_selected_range_utf16
-            .as_ref()
-            .map(|range_utf16| self.range_from_utf16(range_utf16))
-            .map(|new_range| new_range.start + range.start..new_range.end + range.start)
-            .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
+        let selection = ime_marked_selection(
+            &self.content,
+            range.start,
+            new_text,
+            new_selected_range_utf16,
+        );
         self.select_range(selection, false);
         cx.notify();
     }
@@ -1430,7 +1430,7 @@ impl IntoElement for TextElement {
 }
 
 impl Element for TextElement {
-    type RequestLayoutState = ();
+    type RequestLayoutState = Rc<RefCell<Option<(Option<Pixels>, Vec<WrappedLine>)>>>;
     type PrepaintState = PrepaintState;
 
     fn id(&self) -> Option<ElementId> {
@@ -1452,6 +1452,8 @@ impl Element for TextElement {
         let wrap = self.input.read(cx).wraps();
         let font_size = window.text_style().font_size.to_pixels(window.rem_size());
         let line_height = window.line_height();
+        let cached = Rc::new(RefCell::new(None));
+        let cached_for_measure = cached.clone();
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         let layout_id =
@@ -1460,18 +1462,21 @@ impl Element for TextElement {
                     AvailableSpace::Definite(width) => Some(width),
                     _ => None,
                 });
+                let wrap_width = width.filter(|_| wrap);
                 let lines = window
                     .text_system()
-                    .shape_text(text.clone(), font_size, &runs, width.filter(|_| wrap), None)
+                    .shape_text(text.clone(), font_size, &runs, wrap_width, None)
+                    .map(|lines| lines.into_vec())
                     .unwrap_or_default();
                 let height = lines
                     .iter()
                     .map(|line| line.size(line_height).height)
                     .fold(px(0.), |total, height| total + height)
                     .max(line_height);
+                *cached_for_measure.borrow_mut() = Some((wrap_width, lines));
                 size(width.unwrap_or(px(0.)), height)
             });
-        (layout_id, ())
+        (layout_id, cached)
     }
 
     fn prepaint(
@@ -1479,27 +1484,39 @@ impl Element for TextElement {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&gpui::InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
+        request_layout: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let (text, runs) = self.text_and_runs(window, cx);
         let input = self.input.read(cx);
         let wrap_width = input.wraps().then_some(bounds.size.width);
         let font_size = window.text_style().font_size.to_pixels(window.rem_size());
         let line_height = window.line_height();
-        let Ok(lines) = window
-            .text_system()
-            .shape_text(text, font_size, &runs, wrap_width, None)
-        else {
-            return PrepaintState {
-                layout: None,
-                cursor: None,
-                selections: Vec::new(),
-                chips: Vec::new(),
-            };
+        let lines = if let Some((_, cached_lines)) = request_layout
+            .borrow_mut()
+            .take()
+            .filter(|(w, _)| *w == wrap_width)
+        {
+            cached_lines
+        } else {
+            let (text, runs) = self.text_and_runs(window, cx);
+            match window
+                .text_system()
+                .shape_text(text, font_size, &runs, wrap_width, None)
+            {
+                Ok(lines) => lines.into_vec(),
+                Err(_) => {
+                    return PrepaintState {
+                        layout: None,
+                        cursor: None,
+                        selections: Vec::new(),
+                        chips: Vec::new(),
+                    };
+                }
+            }
         };
-        let mut layout = TextLayout::new(lines.into_vec(), line_height);
+        let input = self.input.read(cx);
+        let mut layout = TextLayout::new(lines, line_height);
         if input.masked && !input.content.is_empty() {
             layout = layout.with_mask(input.content.clone());
         }
@@ -1846,13 +1863,51 @@ fn next_word_end(text: &str, offset: usize) -> usize {
         .map_or(text.len(), |(index, word)| offset + index + word.len())
 }
 
+fn clamp_str_offset(text: &str, mut offset: usize) -> usize {
+    offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
+}
+
+fn utf16_to_utf8_offset(text: &str, offset: usize) -> usize {
+    let mut utf8_offset = 0;
+    let mut utf16_count = 0;
+    for character in text.chars() {
+        if utf16_count >= offset {
+            break;
+        }
+        utf16_count += character.len_utf16();
+        utf8_offset += character.len_utf8();
+    }
+    utf8_offset
+}
+
+fn ime_marked_selection(
+    _content: &str,
+    range_start: usize,
+    new_text: &str,
+    new_selected_range_utf16: Option<Range<usize>>,
+) -> Range<usize> {
+    new_selected_range_utf16
+        .map(|sel| {
+            let start = range_start + utf16_to_utf8_offset(new_text, sel.start);
+            let end = range_start + utf16_to_utf8_offset(new_text, sel.end);
+            start..end.max(start)
+        })
+        .unwrap_or_else(|| range_start + new_text.len()..range_start + new_text.len())
+}
+
 pub(crate) fn word_range_at(text: &str, offset: usize) -> Range<usize> {
+    let offset = clamp_str_offset(text, offset);
     text.split_word_bound_indices()
         .find(|(index, word)| *index <= offset && offset < index + word.len())
         .map_or(offset..offset, |(index, word)| index..index + word.len())
 }
 
 pub(crate) fn paragraph_range_at(text: &str, offset: usize) -> Range<usize> {
+    let offset = clamp_str_offset(text, offset);
     let start = text[..offset].rfind('\n').map_or(0, |index| index + 1);
     let end = text[offset..]
         .find('\n')
@@ -1893,5 +1948,20 @@ mod tests {
             &TEXT[paragraph_range_at(TEXT, 2)],
             "fix the größe bug,  now"
         );
+    }
+
+    #[test]
+    fn ime_selection_and_stale_mouse_offset_handle_cjk_safely() {
+        // "fix " (4 字节) 后 IME 正在输入 "你好" (2 UTF-16 码元, 6 UTF-8 字节)。
+        let content = "fix 你好";
+        assert_eq!(ime_marked_selection(content, 4, "你好", Some(2..2)), 10..10);
+        // 中文前缀后接 ASCII 拼音也不会越界。
+        assert_eq!(ime_marked_selection("中文ni", 6, "ni", Some(1..2)), 7..8);
+        // 文本缩短后若未重绘收到大偏移或非 UTF-8 边界，不 panic。
+        assert_eq!(paragraph_range_at("你", 999), 0..3);
+        assert_eq!(paragraph_range_at("你好", 1), 0..6);
+        assert_eq!(word_range_at("你好", 2), 0..3);
+        assert_eq!(word_range_at("你好", 4), 3..6);
+        assert_eq!(word_range_at("hello", 99), 5..5);
     }
 }

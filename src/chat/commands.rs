@@ -173,7 +173,7 @@ impl ChatView {
         );
         let file = self.session_file.clone();
         let epoch = self.runtime.epoch;
-        let draft = self.composer.read(cx).text();
+        let draft = self.composer.read(cx).draft();
         cx.spawn(async move |this, cx| {
             let approved = answer.await.ok() == Some(1);
             this.update(cx, |this, cx| {
@@ -191,9 +191,10 @@ impl ChatView {
                     if approved {
                         this.push_notice(Tone::Warning, t!("chat-command-changed"));
                     }
-                    if this.composer.read(cx).text().is_empty() && this.dialog.is_none() {
+                    let empty_now = this.composer.read(cx).draft().is_empty();
+                    if empty_now && this.dialog.is_none() {
                         this.composer
-                            .update(cx, |input, cx| input.set_text(draft, cx));
+                            .update(cx, |input, cx| input.restore_draft(draft, cx));
                     }
                 }
                 this.sync_list(before, Vec::new());

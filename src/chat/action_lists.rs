@@ -8,6 +8,7 @@ use std::collections::HashSet;
 
 fn search(input: &Entity<TextInput>, cx: &App) -> gpui::Div {
     let colors = &cx.theme().colors;
+    let focus = input.read(cx).focus_handle(cx);
     h_flex()
         .gap(px(8.))
         .h(px(38.))
@@ -16,6 +17,10 @@ fn search(input: &Entity<TextInput>, cx: &App) -> gpui::Div {
         .px(px(12.))
         .rounded(px(12.))
         .bg(colors.element_background)
+        .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+            window.focus(&focus);
+            cx.stop_propagation();
+        })
         .child(Icon::new(IconName::Search).color(Color::Muted))
         .child(div().flex_1().min_w(px(0.)).child(input.clone()))
 }

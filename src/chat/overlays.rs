@@ -10,6 +10,7 @@ use super::*;
 
 const TREE_LINE_HEIGHT: f32 = 26.;
 const TREE_GUTTER_WIDTH: f32 = 16.;
+const SLASH_ROW_HEIGHT: f32 = 30.;
 
 impl ChatView {
     pub(super) fn render_slash_menu(
@@ -24,53 +25,74 @@ impl ChatView {
         let in_text = self
             .slash_typed(cx)
             .is_some_and(|(range, _)| range.start > 0);
-        let rows = matches.iter().enumerate().map(|(position, &index)| {
-            let command = &self.slash_commands[index];
-            let active = position == highlighted;
-            h_flex()
-                .id(("slash-command", index))
-                .h(px(30.))
-                .px(px(10.))
-                .gap(px(8.))
-                .rounded(px(5.))
-                .cursor_pointer()
-                .when(active, |this| this.bg(colors.element_active))
-                .hover(|style| style.bg(colors.element_hover))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.accept_slash(index, true, window, cx)
-                }))
-                .child(
-                    h_flex()
-                        .flex_none()
-                        .gap(px(4.))
-                        .child(
-                            Label::new(format!("/{}", command.name))
-                                .size(LabelSize::Small)
-                                .weight(FontWeight::MEDIUM),
+        let matches_vec = matches.to_vec();
+        let count = matches_vec.len();
+        let visible = count.min(8);
+        let list = gpui::uniform_list(
+            "slash-commands",
+            count,
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                let colors = cx.theme().colors.clone();
+                range
+                    .filter_map(|position| {
+                        let &index = matches_vec.get(position)?;
+                        let command = this.slash_commands.get(index)?;
+                        let active = position == highlighted;
+                        Some(
+                            h_flex()
+                                .id(("slash-command", index))
+                                .h(px(SLASH_ROW_HEIGHT))
+                                .px(px(10.))
+                                .gap(px(8.))
+                                .rounded(px(5.))
+                                .cursor_pointer()
+                                .when(active, |this| this.bg(colors.element_active))
+                                .hover(|style| style.bg(colors.element_hover))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.accept_slash(index, true, window, cx)
+                                }))
+                                .child(
+                                    h_flex()
+                                        .flex_none()
+                                        .gap(px(4.))
+                                        .child(
+                                            Label::new(format!("/{}", command.name))
+                                                .size(LabelSize::Small)
+                                                .weight(FontWeight::MEDIUM),
+                                        )
+                                        .when_some(command.arguments.clone(), |this, arguments| {
+                                            this.child(
+                                                Label::new(arguments.hint)
+                                                    .size(LabelSize::Small)
+                                                    .color(Color::Placeholder),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div().flex_1().min_w(px(0.)).child(
+                                        Label::new(command.description.clone())
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted)
+                                            .truncate(),
+                                    ),
+                                )
+                                .when_some(command.keys, |this, keys| {
+                                    this.child(KeyHint::new(keys))
+                                })
+                                .child(
+                                    Label::new(command.source.label())
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Placeholder),
+                                )
+                                .into_any_element(),
                         )
-                        .when_some(command.arguments.clone(), |this, arguments| {
-                            this.child(
-                                Label::new(arguments.hint)
-                                    .size(LabelSize::Small)
-                                    .color(Color::Placeholder),
-                            )
-                        }),
-                )
-                .child(
-                    div().flex_1().min_w(px(0.)).child(
-                        Label::new(command.description.clone())
-                            .size(LabelSize::Small)
-                            .color(Color::Muted)
-                            .truncate(),
-                    ),
-                )
-                .when_some(command.keys, |this, keys| this.child(KeyHint::new(keys)))
-                .child(
-                    Label::new(command.source.label())
-                        .size(LabelSize::XSmall)
-                        .color(Color::Placeholder),
-                )
-        });
+                    })
+                    .collect()
+            }),
+        )
+        .track_scroll(self.slash_scroll.clone())
+        .h(px((visible as f32) * SLASH_ROW_HEIGHT))
+        .w_full();
 
         colors
             .popup_block(v_flex())
@@ -81,15 +103,14 @@ impl ChatView {
             .mb(px(6.))
             .occlude()
             .overflow_hidden()
-            .child(
-                div()
-                    .id("slash-commands")
-                    .max_h(px(280.))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.slash_scroll)
-                    .p(px(4.))
-                    .children(rows),
-            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.slash_dismissed = Some(this.composer.read(cx).text());
+                this.composer
+                    .update(cx, |c, _| c.set_vertical_passthrough(false));
+                cx.notify();
+            }))
+            .child(div().p(px(4.)).child(list))
             .child(
                 h_flex()
                     .gap(px(12.))

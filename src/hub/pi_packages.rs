@@ -1049,10 +1049,21 @@ impl HubView {
             );
         }
 
-        let ctx_files = context_files::discover(
-            page.pi.scope.agent_dir().as_deref(),
-            self.viewed_project(cx).as_deref(),
-        );
+        let ctx_files = {
+            let agent_dir = page.pi.scope.agent_dir();
+            let project_dir = self.viewed_project(cx);
+            let cache_key = (agent_dir.clone(), project_dir.clone());
+            let mut cache = page.context_files_cache.borrow_mut();
+            if let Some((cached_key, cached_list)) = cache.as_ref()
+                && cached_key == &cache_key
+            {
+                cached_list.clone()
+            } else {
+                let fresh = context_files::discover(agent_dir.as_deref(), project_dir.as_deref());
+                *cache = Some((cache_key, fresh.clone()));
+                fresh
+            }
+        };
         if !ctx_files.is_empty() {
             let mut ctx_col = v_flex().gap(px(4.)).pt(px(4.)).child(
                 Label::new(t!("pi-res-context-title"))

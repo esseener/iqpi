@@ -3,14 +3,16 @@
 //! [POS]: 仅由 src/markdown.rs 渲染调用，复用了其 HorizontalScroll 与应用内 Lightbox、Toast 组件。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash as _, Hasher as _};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, ElementId, Entity, ImageFormat, SharedString, Task,
-    Window, div, px,
+    AnyElement, App, ClipboardItem, ElementId, Entity, Global, ImageFormat, SharedString, Window,
+    div, px,
 };
 
 use crate::markdown::{HorizontalScroll, Inline};
@@ -225,28 +227,78 @@ pub fn table_as_tsv(rows: &[Vec<Inline>]) -> String {
         .join("\n")
 }
 
-#[derive(Default)]
+const MAX_CODE_UI_STATES: usize = 512;
+
+#[derive(Clone, Copy, Default)]
 struct CodeBlockUi {
     wrapped: bool,
     collapsed: bool,
     copied: bool,
-    _copy_timer: Option<Task<()>>,
+    copy_seq: u64,
 }
 
-impl CodeBlockUi {
-    fn mark_copied(&mut self, cx: &mut Context<Self>) {
-        self.copied = true;
-        self._copy_timer = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(1500))
-                .await;
-            let _ = this.update(cx, |ui, cx| {
-                ui.copied = false;
-                cx.notify();
-            });
-        }));
-        cx.notify();
+#[derive(Default)]
+struct CodeBlockStore {
+    entries: HashMap<u64, CodeBlockUi>,
+    order: VecDeque<u64>,
+}
+
+impl Global for CodeBlockStore {}
+
+impl CodeBlockStore {
+    fn hash_key(key: &str, text: &str) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut h);
+        text.len().hash(&mut h);
+        text.as_bytes()[..text.len().min(128)].hash(&mut h);
+        h.finish()
     }
+
+    fn get(&self, id: u64) -> CodeBlockUi {
+        self.entries.get(&id).copied().unwrap_or_default()
+    }
+
+    fn update(&mut self, id: u64, f: impl FnOnce(&mut CodeBlockUi)) {
+        if !self.entries.contains_key(&id) {
+            if self.entries.len() >= MAX_CODE_UI_STATES
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.entries.remove(&oldest);
+            }
+            self.order.push_back(id);
+        }
+        let entry = self.entries.entry(id).or_default();
+        f(entry);
+    }
+}
+
+fn mark_copied_global(id: u64, cx: &mut App) {
+    let seq = {
+        let store = cx.default_global::<CodeBlockStore>();
+        let mut next = 0u64;
+        store.update(id, |s| {
+            s.copied = true;
+            s.copy_seq = s.copy_seq.wrapping_add(1);
+            next = s.copy_seq;
+        });
+        next
+    };
+    cx.refresh_windows();
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(Duration::from_millis(1500))
+            .await;
+        let _ = cx.update(|cx| {
+            let store = cx.default_global::<CodeBlockStore>();
+            if let Some(entry) = store.entries.get_mut(&id)
+                && entry.copy_seq == seq
+            {
+                entry.copied = false;
+                cx.refresh_windows();
+            }
+        });
+    })
+    .detach();
 }
 
 fn preview_first_lines(text: &str, count: usize) -> String {
@@ -305,18 +357,17 @@ impl CodeBlockCard {
 }
 
 impl gpui::RenderOnce for CodeBlockCard {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
         let colors = cx.theme().colors.clone();
         let dark = cx.theme().is_dark();
         let line_count = self.text.lines().count().max(1);
         let collapsible = line_count >= COLLAPSE_THRESHOLD_LINES;
 
-        let ui = window.use_keyed_state(
-            SharedString::from(format!("code-block-ui:{}", self.key)),
-            cx,
-            |_, _| CodeBlockUi::default(),
-        );
-        let state = ui.read(cx);
+        let ui_id = CodeBlockStore::hash_key(&self.key, &self.text);
+        let state = cx
+            .try_global::<CodeBlockStore>()
+            .map(|store| store.get(ui_id))
+            .unwrap_or_default();
         let wrapped = state.wrapped;
         let collapsed = collapsible && state.collapsed;
         let copied = state.copied;
@@ -364,10 +415,6 @@ impl gpui::RenderOnce for CodeBlockCard {
             .into_any_element()
         };
 
-        let ui_wrap = ui.clone();
-        let ui_collapse = ui.clone();
-        let ui_more = ui.clone();
-        let ui_copy = ui;
         let copy_code = self.text.clone();
         let save_code = self.text.clone();
         let save_lang = self.language.clone();
@@ -425,10 +472,10 @@ impl gpui::RenderOnce for CodeBlockCard {
                 .size(ButtonSize::Compact)
                 .style(ButtonStyle::Subtle)
                 .on_click(move |_, _, cx| {
-                    ui_wrap.update(cx, |s, cx| {
+                    cx.default_global::<CodeBlockStore>().update(ui_id, |s| {
                         s.wrapped = !s.wrapped;
-                        cx.notify();
                     });
+                    cx.refresh_windows();
                     cx.stop_propagation();
                 }),
             )
@@ -445,10 +492,10 @@ impl gpui::RenderOnce for CodeBlockCard {
                     .size(ButtonSize::Compact)
                     .style(ButtonStyle::Subtle)
                     .on_click(move |_, _, cx| {
-                        ui_collapse.update(cx, |s, cx| {
+                        cx.default_global::<CodeBlockStore>().update(ui_id, |s| {
                             s.collapsed = !s.collapsed;
-                            cx.notify();
                         });
+                        cx.refresh_windows();
                         cx.stop_propagation();
                     }),
                 )
@@ -481,7 +528,7 @@ impl gpui::RenderOnce for CodeBlockCard {
                 .tooltip(Tooltip::text(t!("chat-copy-code")))
                 .on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(copy_code.clone()));
-                    ui_copy.update(cx, |s, cx| s.mark_copied(cx));
+                    mark_copied_global(ui_id, cx);
                     toast::success(t!("toast-copied"), cx);
                     cx.stop_propagation();
                 }),
@@ -548,10 +595,10 @@ impl gpui::RenderOnce for CodeBlockCard {
                                 .cursor_pointer()
                                 .hover(|s| s.bg(colors.element_hover))
                                 .on_click(move |_, _, cx| {
-                                    ui_more.update(cx, |s, cx| {
+                                    cx.default_global::<CodeBlockStore>().update(ui_id, |s| {
                                         s.collapsed = false;
-                                        cx.notify();
                                     });
+                                    cx.refresh_windows();
                                     cx.stop_propagation();
                                 })
                                 .child(

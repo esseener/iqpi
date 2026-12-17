@@ -31,7 +31,7 @@ pub mod user_theme;
 pub use animation::AnimationTicker;
 pub use button::{Button, ButtonSize, ButtonStyle, IconButton, TintColor};
 pub use icon::{Assets, Icon, IconName, IconSize, Spinner, assistant_avatar};
-pub use label::{Label, LabelSize, LoadingLabel};
+pub use label::{Label, LabelSize, LoadingLabel, clamped_text};
 pub use list_item::{Indicator, KeyHint, ListItem, Tooltip};
 pub use theme::{ActiveTheme, Color, SyntaxColors, Theme, ThemeColors};
 
@@ -51,7 +51,7 @@ pub mod prelude {
     pub use super::{
         ActiveTheme as _, Button, ButtonSize, ButtonStyle, Color, Icon, IconButton, IconName,
         IconSize, Indicator, KeyHint, Label, LabelSize, ListItem, LoadingLabel, Spinner, TintColor,
-        Tooltip, assistant_avatar, h_flex, v_flex,
+        Tooltip, assistant_avatar, clamped_text, h_flex, v_flex,
     };
     pub use gpui::prelude::*;
 }

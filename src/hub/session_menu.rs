@@ -52,6 +52,22 @@ impl HubView {
         cx.notify();
     }
 
+    pub(super) fn session_menu_step_back(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if matches!(
+            self.session_menu.as_ref().map(|m| &m.page),
+            Some(MenuPage::Group(_) | MenuPage::Snooze)
+        ) {
+            self.session_menu_action(Item::Back, window, cx);
+            true
+        } else {
+            false
+        }
+    }
+
     fn session_menu_action(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
         let Some(mut menu) = self.session_menu.take() else {
             return;
@@ -420,8 +436,13 @@ impl HubView {
                         .p(px(5.))
                         .overflow_y_scroll()
                         .occlude()
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            this.session_menu = None;
+                        .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                            if let Some(menu) = this.session_menu.take()
+                                && let MenuPage::Group(ref text) = menu.page
+                                && text.read(cx).focus_handle(cx).is_focused(window)
+                            {
+                                this.focus_active_chat = true;
+                            }
                             cx.notify();
                         }))
                         .children(choices),

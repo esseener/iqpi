@@ -717,11 +717,10 @@ impl ChatView {
                     div()
                         .w_full()
                         .flex_none()
-                        .line_clamp(3)
-                        .text_ellipsis()
+                        .overflow_hidden()
                         .text_size(LabelSize::Small.pixels())
                         .line_height(LabelSize::Small.line_height())
-                        .child(sample),
+                        .child(clamped_text(sample, 3)),
                 );
             }
             body = body.child(

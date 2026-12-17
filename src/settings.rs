@@ -566,7 +566,9 @@ fn reload_if_changed(cx: &mut App) {
             }
         }
         Err(error) => {
-            eprintln!("iqpi: {}: {error}", path.display());
+            if file.error.as_deref() != Some(error.as_str()) {
+                eprintln!("iqpi: {}: {error}", path.display());
+            }
             file.error = Some(error);
         }
     }

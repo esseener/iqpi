@@ -110,6 +110,7 @@ pub struct FilesPanel {
     refreshing: bool,
     scroll: UniformListScrollHandle,
     focus_handle: FocusHandle,
+    animation: crate::ui::AnimationTicker,
     menu: Option<FileMenu>,
     _refresh_task: Task<()>,
 }
@@ -130,6 +131,7 @@ impl FilesPanel {
             refreshing: false,
             scroll: UniformListScrollHandle::new(),
             focus_handle: cx.focus_handle(),
+            animation: crate::ui::AnimationTicker::default(),
             menu: None,
             _refresh_task: Task::ready(()),
         }
@@ -137,6 +139,10 @@ impl FilesPanel {
 
     pub fn workspace(&self) -> Option<&Path> {
         self.workspace.as_deref()
+    }
+
+    pub fn is_refreshing(&self) -> bool {
+        self.refreshing
     }
 
     /// Follows the active session's project.
@@ -550,26 +556,29 @@ impl FilesPanel {
             cx.notify();
         }));
         deferred(
-            anchored().position(menu.position).child(
-                v_flex()
-                    .id("file-menu")
-                    .w(px(190.))
-                    .p(px(4.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.elevated_surface_background)
-                    .shadow_lg()
-                    .occlude()
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.menu = None;
-                        cx.notify();
-                    }))
-                    .children(open)
-                    .child(insert)
-                    .child(reveal)
-                    .child(copy),
-            ),
+            anchored()
+                .position(menu.position)
+                .snap_to_window_with_margin(px(8.))
+                .child(
+                    v_flex()
+                        .id("file-menu")
+                        .w(px(190.))
+                        .p(px(4.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(colors.border)
+                        .bg(colors.elevated_surface_background)
+                        .shadow_lg()
+                        .occlude()
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            this.menu = None;
+                            cx.notify();
+                        }))
+                        .children(open)
+                        .child(insert)
+                        .child(reveal)
+                        .child(copy),
+                ),
         )
         .with_priority(1)
         .into_any_element()
@@ -594,6 +603,8 @@ impl FilesPanel {
 
 impl Render for FilesPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.animation
+            .set_active(self.rows.is_empty() && self.refreshing, cx);
         let colors = cx.theme().colors.clone();
         let content = if self.workspace.is_none() {
             self.render_message(t!("files-no-session"))

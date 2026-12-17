@@ -9,13 +9,14 @@
 //! tree; every text block renders as one selectable text element.
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash as _, Hasher as _};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Bounds, Element, ElementId, Entity, FontWeight, GlobalElementId, Hsla,
+    AnyElement, App, Bounds, Element, ElementId, Entity, FontWeight, Global, GlobalElementId, Hsla,
     LayoutId, Pixels, ScrollHandle, SharedString, TextRun, Window, div, px,
 };
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
@@ -771,16 +772,30 @@ impl Renderer<'_> {
                     .children(self.children(key, children, window))
                     .into_any_element()
             }
-            Node::Details { summary, children } => DetailsCard {
-                key: SharedString::from(key.to_string()),
-                summary: if summary.trim().is_empty() {
+            Node::Details { summary, children } => {
+                let summary_text = if summary.trim().is_empty() {
                     SharedString::from(t!("md-details"))
                 } else {
                     SharedString::from(summary.clone())
-                },
-                body: self.children(key, children, window),
+                };
+                let state_id = DetailsStore::hash_key(key, summary_text.as_ref());
+                let open = self
+                    .cx
+                    .try_global::<DetailsStore>()
+                    .is_some_and(|s| s.is_open(state_id));
+                DetailsCard {
+                    key: SharedString::from(key.to_string()),
+                    state_id,
+                    open,
+                    summary: summary_text,
+                    body: if open {
+                        self.children(key, children, window)
+                    } else {
+                        Vec::new()
+                    },
+                }
+                .into_any_element()
             }
-            .into_any_element(),
             Node::MathBlock { raw, display } => {
                 let copy = raw.clone();
                 let inline = Inline {
@@ -1268,24 +1283,58 @@ fn text_width(text: &str, family: Option<&SharedString>, size: f32, window: &mut
         .fold(px(0.), Pixels::max)
 }
 
-/// `<details>` 折叠块。展开状态按消息和块位置保存在窗口的键控状态里。
+const MAX_DETAILS_STATES: usize = 512;
+
+#[derive(Default)]
+struct DetailsStore {
+    open: HashMap<u64, bool>,
+    order: VecDeque<u64>,
+}
+
+impl Global for DetailsStore {}
+
+impl DetailsStore {
+    fn hash_key(key: &str, summary: &str) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut h);
+        summary.hash(&mut h);
+        h.finish()
+    }
+
+    fn is_open(&self, id: u64) -> bool {
+        self.open.get(&id).copied().unwrap_or(false)
+    }
+
+    fn toggle(&mut self, id: u64) {
+        if let Some(v) = self.open.get_mut(&id) {
+            *v = !*v;
+            return;
+        }
+        if self.open.len() >= MAX_DETAILS_STATES
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.open.remove(&oldest);
+        }
+        self.order.push_back(id);
+        self.open.insert(id, true);
+    }
+}
+
+/// `<details>` 折叠块。展开状态按稳定内容键保存在全局受限表中，跨虚拟列表滚出恢复仍保持一致。
 #[derive(gpui::IntoElement)]
 struct DetailsCard {
     key: SharedString,
+    state_id: u64,
+    open: bool,
     summary: SharedString,
     body: Vec<AnyElement>,
 }
 
 impl gpui::RenderOnce for DetailsCard {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
         let colors = cx.theme().colors.clone();
-        let state = window.use_keyed_state(
-            SharedString::from(format!("md-details:{}", self.key)),
-            cx,
-            |_, _| false,
-        );
-        let open = *state.read(cx);
-        let toggle = state.clone();
+        let open = self.open;
+        let state_id = self.state_id;
         v_flex()
             .mb(px(PARAGRAPH_SPACING))
             .rounded(px(6.))
@@ -1300,10 +1349,9 @@ impl gpui::RenderOnce for DetailsCard {
                     .cursor_pointer()
                     .hover(|style| style.bg(colors.ghost_element_hover))
                     .on_click(move |_, _, cx| {
-                        toggle.update(cx, |open, cx| {
-                            *open = !*open;
-                            cx.notify();
-                        });
+                        cx.default_global::<DetailsStore>().toggle(state_id);
+                        cx.refresh_windows();
+                        cx.stop_propagation();
                     })
                     .child(
                         Icon::new(if open {

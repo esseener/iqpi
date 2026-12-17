@@ -905,9 +905,19 @@ pub fn open_link(link: &str, base: Option<&Path>, cx: &mut App) {
 }
 
 pub(crate) fn resolve_file_link(link: &str, base: Option<&Path>) -> Option<PathBuf> {
+    let file_url = link.starts_with("file://");
     let raw = link.strip_prefix("file://").unwrap_or(link);
     let raw = raw.split('#').next().unwrap_or(raw);
-    let decoded = percent_decode(raw);
+    let mut decoded = percent_decode(raw);
+    // `file:///C:/dir/a.png` 在剥掉 `file://` 后会留下前导 `/C:/...`，Windows 下需去掉前导斜杠。
+    if file_url
+        && cfg!(target_os = "windows")
+        && let Some(rest) = decoded.strip_prefix('/')
+        && rest.as_bytes().get(1) == Some(&b':')
+        && rest.as_bytes()[0].is_ascii_alphabetic()
+    {
+        decoded = rest.to_string();
+    }
     let mut candidates = vec![decoded.clone()];
     // `src/main.rs:12` or `src/main.rs:12:5`.
     let mut trimmed = decoded.as_str();
@@ -933,7 +943,7 @@ pub(crate) fn resolve_file_link(link: &str, base: Option<&Path>) -> Option<PathB
 }
 
 /// `%20` and friends; invalid sequences stay as they are.
-fn percent_decode(text: &str) -> String {
+pub(crate) fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -985,6 +995,11 @@ mod tests {
         );
         let absolute = format!("file://{}", file.display()).replace(' ', "%20");
         assert_eq!(resolve_file_link(&absolute, None), Some(file.clone()));
+        if cfg!(target_os = "windows") {
+            let win_uri = format!("file:///{}", file.display().to_string().replace('\\', "/"))
+                .replace(' ', "%20");
+            assert_eq!(resolve_file_link(&win_uri, None), Some(file.clone()));
+        }
         assert_eq!(
             resolve_file_link(&format!("{}:12", file.display()), None),
             Some(file.clone())

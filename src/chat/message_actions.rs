@@ -476,13 +476,11 @@ impl ChatView {
                         .flex_none()
                         .px(px(14.))
                         .pb(px(8.))
-                        // 列布局先按最小宽度测量。单行限高让文字在实际宽度下重新排版。
-                        .line_clamp(1)
-                        .text_ellipsis()
+                        .overflow_hidden()
                         .text_size(LabelSize::Small.pixels())
                         .line_height(LabelSize::Small.line_height())
                         .text_color(colors.text)
-                        .child(text),
+                        .child(clamped_text(text, 1)),
                 )
             });
         Some(

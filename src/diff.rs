@@ -557,8 +557,12 @@ fn untracked_file(root: &Path, path: &str) -> FileDiff {
     let full_path = root.join(path);
     let too_big =
         fs::metadata(&full_path).is_ok_and(|metadata| metadata.len() > MAX_UNTRACKED_BYTES);
+    if too_big {
+        file.binary = true;
+        return file;
+    }
     match fs::read(&full_path) {
-        Ok(bytes) if !too_big && !bytes.contains(&0) => {
+        Ok(bytes) if bytes.len() as u64 <= MAX_UNTRACKED_BYTES && !bytes.contains(&0) => {
             let text = String::from_utf8_lossy(&bytes);
             file.lines = text
                 .lines()
@@ -804,5 +808,19 @@ Binary files a/logo.png and b/logo.png differ
         assert_eq!(files[3].path, "c d.txt");
         assert_eq!(files[3].old_path.as_deref(), Some("a b.txt"));
         assert!(files[4].binary);
+    }
+
+    #[test]
+    fn untracked_oversized_file_is_skipped_without_reading_text() {
+        let dir = std::env::temp_dir().join(format!("iqpi-diff-big-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("big.bin");
+        let f = std::fs::File::create(&file_path).unwrap();
+        f.set_len(MAX_UNTRACKED_BYTES + 1024).unwrap();
+        drop(f);
+        let diff = untracked_file(&dir, "big.bin");
+        assert!(diff.binary);
+        assert!(diff.lines.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

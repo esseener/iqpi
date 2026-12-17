@@ -3,16 +3,20 @@
 // Protocol (docs/PLUGINS.md): the app sends `tool.start` when pi calls
 // `request_secret`. We open a `prompt.input` field in that tool call; the
 // answer comes back as `prompt.result`. We store the value in
-// ~/.pi/agent/secrets/<NAME> and leave the outcome (never the value) in
-// ~/.pi/agent/secrets/.answers/<callId>.json, where the tool is waiting for it.
+// ${PI_CODING_AGENT_DIR:-~/.pi/agent}/secrets/<NAME> and leave the outcome (never the value) in
+// ${PI_CODING_AGENT_DIR:-~/.pi/agent}/secrets/.answers/<callId>.json, where the tool is waiting for it.
 import { chmodSync, existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import readline from "node:readline";
 
-const SECRETS_DIR = join(homedir(), ".pi", "agent", "secrets");
+const AGENT_DIR = process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
+const SECRETS_DIR = join(AGENT_DIR, "secrets");
 const ANSWERS_DIR = join(SECRETS_DIR, ".answers");
-const NAME_RE = /^[A-Za-z0-9_.-]{1,100}$/;
+const NAME_RE = /^[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,98}[A-Za-z0-9_-])?$/;
+const WIN_RESERVED_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$/i;
+const validSecretName = (name) =>
+	NAME_RE.test(name) && !name.includes("..") && !WIN_RESERVED_RE.test(name);
 
 /** Open prompts: call id → secret name and whether it existed. */
 const pending = new Map();
@@ -42,7 +46,7 @@ function answer(callId, result) {
 
 function ask(callId, args) {
 	const name = String(args?.name ?? "").trim();
-	if (!NAME_RE.test(name)) {
+	if (!validSecretName(name)) {
 		return; // The tool rejects the name itself.
 	}
 	const exists = existsSync(join(SECRETS_DIR, name));

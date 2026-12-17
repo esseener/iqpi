@@ -108,7 +108,7 @@ impl Timeline {
             .or_else(|| range.clone().next())
     }
 
-    fn positions(&self, row: usize) -> std::ops::Range<usize> {
+    pub(super) fn positions(&self, row: usize) -> std::ops::Range<usize> {
         let first = self.items.partition_point(|item| item.row < row);
         let end = first + self.items[first..].partition_point(|item| item.row == row);
         first..end

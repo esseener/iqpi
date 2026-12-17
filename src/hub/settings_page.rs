@@ -102,7 +102,7 @@ impl HubView {
             return header.into_any_element();
         }
         let agents_md_path = Settings::get(cx)
-            .launch(&self.providers_setup)
+            .launch(&self.viewed_setup(cx))
             .agent_directory()
             .map(|dir| dir.join("AGENTS.md"));
         let editor = v_flex()
@@ -755,7 +755,7 @@ impl HubView {
                 ),
             ));
             let autostart_control = if platform::autostart::available() {
-                let enabled = platform::autostart::is_enabled();
+                let enabled = page.autostart_enabled;
                 h_flex()
                     .gap(px(4.))
                     .child(
@@ -766,9 +766,14 @@ impl HubView {
                             } else {
                                 ButtonStyle::Subtle
                             })
-                            .on_click(cx.listener(|_, _, _, cx| {
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 match platform::autostart::set_enabled(true) {
-                                    Ok(()) => toast::success(t!("toast-autostart-enabled"), cx),
+                                    Ok(()) => {
+                                        if let Some(p) = &mut this.settings_page {
+                                            p.autostart_enabled = true;
+                                        }
+                                        toast::success(t!("toast-autostart-enabled"), cx);
+                                    }
                                     Err(error) => toast::error(
                                         t!("toast-autostart-failed", error = error),
                                         cx,
@@ -785,9 +790,14 @@ impl HubView {
                             } else {
                                 ButtonStyle::Subtle
                             })
-                            .on_click(cx.listener(|_, _, _, cx| {
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 match platform::autostart::set_enabled(false) {
-                                    Ok(()) => toast::info(t!("toast-autostart-disabled"), cx),
+                                    Ok(()) => {
+                                        if let Some(p) = &mut this.settings_page {
+                                            p.autostart_enabled = false;
+                                        }
+                                        toast::info(t!("toast-autostart-disabled"), cx);
+                                    }
                                     Err(error) => toast::error(
                                         t!("toast-autostart-failed", error = error),
                                         cx,

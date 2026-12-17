@@ -9,6 +9,7 @@
 //! Every opened session owns its own pi process. Switching between them never
 //! stops work; closing the app closes stdin of each process.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,8 +17,8 @@ use std::path::{Path, PathBuf};
 use gpui::{
     AnyElement, AnyView, App, ClickEvent, Context, ElementId, Entity, FocusHandle, Focusable,
     FontWeight, KeyBinding, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    Pixels, Point, ScrollHandle, SharedString, StyleRefinement, Subscription, Task, Window,
-    actions, anchored, deferred, div, px,
+    Pixels, Point, ScrollHandle, SharedString, StyleRefinement, Subscription, Task, WeakEntity,
+    Window, actions, anchored, deferred, div, px,
 };
 use serde_json::{Value, json};
 
@@ -167,7 +168,11 @@ pub fn bind_keys(cx: &mut App) {
         if hub.read(cx).has_open_menu() {
             window.prevent_default();
             cx.stop_propagation();
-            hub.update(cx, |hub, cx| hub.dismiss_menus(cx));
+            hub.update(cx, |hub, cx| {
+                if !hub.session_menu_step_back(window, cx) {
+                    hub.dismiss_menus(cx);
+                }
+            });
         } else if !hub.read(cx).selection.is_empty() {
             window.prevent_default();
             cx.stop_propagation();
@@ -341,6 +346,11 @@ enum UpdatePopover {
     Extensions,
 }
 
+type ContextFilesCache = Option<(
+    (Option<PathBuf>, Option<PathBuf>),
+    Vec<crate::pi::context_files::ContextFile>,
+)>;
+
 /// 仅在弹窗打开期间保留编辑器和滚动状态。
 struct SettingsPage {
     more_categories: bool,
@@ -364,6 +374,8 @@ struct SettingsPage {
     pub(in crate::hub) mcp: mcp_page::McpPageState,
     pub(in crate::hub) custom_models: models_editor::CustomModelsState,
     pub(in crate::hub) llama: llama_page::LlamaPageState,
+    pub(in crate::hub) autostart_enabled: bool,
+    pub(in crate::hub) context_files_cache: RefCell<ContextFilesCache>,
     focus_handle: FocusHandle,
     scroll: ScrollHandle,
 }
@@ -486,7 +498,7 @@ pub struct HubView {
     workspaces: Vec<WorkspaceEntry>,
     active_chat: Option<Entity<ChatView>>,
     /// 最近一次在后台触发桌面通知的会话，点击托盘通知唤起时优先切回。
-    last_notified_chat: Option<Entity<ChatView>>,
+    last_notified_chat: Option<WeakEntity<ChatView>>,
     /// The pi of each setup; the default setup has the key `None`.
     setups: HashMap<SetupKey, SetupState>,
     known_versions: HashMap<SetupKey, pi::Version>,
@@ -611,6 +623,14 @@ impl HubView {
                     (
                         page.wake_hotkey_input.clone(),
                         settings.wake_hotkey.clone().unwrap_or_default().into(),
+                    ),
+                    (
+                        page.app_update_mirror.clone(),
+                        settings
+                            .app_update_mirror
+                            .clone()
+                            .unwrap_or_default()
+                            .into(),
                     ),
                 ] {
                     input.update(cx, |input, cx| {
@@ -1310,6 +1330,15 @@ impl HubView {
         let removed = self.workspaces.remove(index);
         self.selection.clear();
         for chat in &removed.chats {
+            let id = chat.view.entity_id();
+            self.tab_order.retain(|tab| *tab != id);
+            if self
+                .last_notified_chat
+                .as_ref()
+                .is_some_and(|weak| weak.entity_id() == id)
+            {
+                self.last_notified_chat = None;
+            }
             let handle = chat.view.read(cx).handle().to_string();
             self.plugins
                 .update(cx, |registry, cx| registry.session_closed(&handle, cx));
@@ -2150,7 +2179,7 @@ impl HubView {
                         &t!("notify-waiting-body", title = title),
                         true,
                     );
-                    self.last_notified_chat = Some(chat.clone());
+                    self.last_notified_chat = Some(chat.downgrade());
                 }
                 cx.notify();
             }
@@ -2227,7 +2256,7 @@ impl HubView {
                             false,
                         );
                     }
-                    self.last_notified_chat = Some(chat.clone());
+                    self.last_notified_chat = Some(chat.downgrade());
                 }
                 // The run is written to disk now; refresh titles and order.
                 let workspace = chat.read(cx).workspace().to_path_buf();
@@ -2332,6 +2361,9 @@ impl HubView {
                 && self.providers_busy())
             || self.pi_updating.is_some()
             || !self.reloading.is_empty()
+            || !self.renaming_sessions.is_empty()
+            || self.search.as_ref().is_some_and(|s| s.searching)
+            || self.files_panel.read(cx).is_refreshing()
             || self.opening_session.is_some()
             || self.plugins.read(cx).has_busy_status()
             || self.workspaces.iter().any(|entry| {
@@ -2393,20 +2425,23 @@ impl HubView {
             }),
         );
         deferred(
-            anchored().position(menu.position).child(
-                colors
-                    .popup_block(v_flex())
-                    .id("panel-menu")
-                    .w(px(180.))
-                    .p(px(4.))
-                    .occlude()
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.panel_menu = None;
-                        cx.notify();
-                    }))
-                    .child(move_item)
-                    .child(hide),
-            ),
+            anchored()
+                .position(menu.position)
+                .snap_to_window_with_margin(px(8.))
+                .child(
+                    colors
+                        .popup_block(v_flex())
+                        .id("panel-menu")
+                        .w(px(180.))
+                        .p(px(4.))
+                        .occlude()
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            this.panel_menu = None;
+                            cx.notify();
+                        }))
+                        .child(move_item)
+                        .child(hide),
+                ),
         )
         .with_priority(1)
         .into_any_element()
@@ -2525,11 +2560,7 @@ impl HubView {
                 window.prevent_default();
                 cx.stop_propagation();
                 this.app_menu = None;
-                this.notice = Some((
-                    t!("hub-about-iqpi", version = env!("CARGO_PKG_VERSION")),
-                    Color::Default,
-                ));
-                cx.notify();
+                this.show_about(cx);
             }),
         );
         let quit = item("app-menu-quit", t!("hub-quit"), Some("⌘Q")).on_mouse_down(
@@ -2907,10 +2938,13 @@ impl HubView {
         if name.is_empty() || name == row.title {
             return;
         }
-        if let Some(view) = &row.open_chat {
-            view.update(cx, |chat, _| chat.rename(&name));
+        if let Some(view) = &row.open_chat
+            && view.update(cx, |chat, _| chat.rename(&name))
+        {
             return;
         }
+        let open_chat = row.open_chat.clone();
+        let renamed_title = name.clone();
         let Some(file) = row.file.clone() else {
             return;
         };
@@ -2936,8 +2970,16 @@ impl HubView {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.renaming_sessions.remove(&file);
-                if let Err(error) = result {
-                    this.notice = Some((t!("hub-could-not-rename", error = error), Color::Warning));
+                match result {
+                    Ok(()) => {
+                        if let Some(chat) = &open_chat {
+                            chat.update(cx, |chat, _| chat.set_session_name(&renamed_title));
+                        }
+                    }
+                    Err(error) => {
+                        this.notice =
+                            Some((t!("hub-could-not-rename", error = error), Color::Warning));
+                    }
                 }
                 this.load_sessions(&workspace, cx);
                 cx.notify();
@@ -2969,6 +3011,18 @@ impl HubView {
         else {
             return;
         };
+        let id = view.entity_id();
+        let handle = view.read(cx).handle().to_string();
+        self.plugins
+            .update(cx, |registry, cx| registry.session_closed(&handle, cx));
+        self.tab_order.retain(|tab| *tab != id);
+        if self
+            .last_notified_chat
+            .as_ref()
+            .is_some_and(|weak| weak.entity_id() == id)
+        {
+            self.last_notified_chat = None;
+        }
         let entry = &mut self.workspaces[index];
         let position = entry.chats.iter().position(|chat| &chat.view == view);
         entry.chats.retain(|chat| &chat.view != view);
@@ -3142,8 +3196,20 @@ impl HubView {
             .unwrap_or_else(|| "iqpi".to_string())
     }
 
+    pub fn show_about(&mut self, cx: &mut Context<Self>) {
+        self.notice = Some((
+            t!("hub-about-iqpi", version = env!("CARGO_PKG_VERSION")),
+            Color::Default,
+        ));
+        cx.notify();
+    }
+
     pub fn focus_notified_chat(&mut self, cx: &mut Context<Self>) {
-        if let Some(chat) = self.last_notified_chat.take() {
+        if let Some(chat) = self
+            .last_notified_chat
+            .take()
+            .and_then(|weak| weak.upgrade())
+        {
             let exists = self
                 .workspaces
                 .iter()
@@ -3226,6 +3292,8 @@ impl HubView {
                 mcp,
                 custom_models,
                 llama,
+                autostart_enabled: platform::autostart::is_enabled(),
+                context_files_cache: RefCell::new(None),
                 focus_handle: cx.focus_handle(),
                 scroll: ScrollHandle::new(),
             });
@@ -3633,14 +3701,6 @@ impl Render for HubView {
             .relative()
             .overflow_hidden()
             .key_context(KEY_CONTEXT)
-            .when(crate::ui::lightbox::is_open(cx), |view| {
-                view.capture_key_down(|event: &gpui::KeyDownEvent, window, cx| {
-                    if crate::ui::lightbox::handle_key(event.keystroke.key.as_str(), cx) {
-                        window.prevent_default();
-                        cx.stop_propagation();
-                    }
-                })
-            })
             .when(self.app_menu.is_some(), |view| {
                 view.capture_key_down(cx.listener(|this, key: &gpui::KeyDownEvent, window, cx| {
                     if key.keystroke.key != "escape"
@@ -3677,6 +3737,26 @@ impl Render for HubView {
             .on_action(cx.listener(Self::toggle_changes))
             .on_action(cx.listener(Self::reload_sessions))
             .on_action(cx.listener(Self::reload_all_sessions))
+            .on_action(
+                cx.listener(|this, _: &crate::chat::ToggleTree, window, cx| {
+                    if !this.showing_settings()
+                        && !this.search_open
+                        && let Some(chat) = this.active_chat.clone()
+                    {
+                        chat.update(cx, |chat, cx| chat.toggle_tree(window, cx));
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::chat::ToggleModelPicker, window, cx| {
+                    if !this.showing_settings()
+                        && !this.search_open
+                        && let Some(chat) = this.active_chat.clone()
+                    {
+                        chat.update(cx, |chat, cx| chat.toggle_model_picker_from_hub(window, cx));
+                    }
+                }),
+            )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 let Some(drag) = &mut this.resizing_dock else {
                     return;

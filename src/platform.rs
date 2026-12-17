@@ -429,12 +429,15 @@ pub fn reveal_in_file_manager(path: &std::path::Path) {
     let result = if cfg!(target_os = "macos") {
         Command::new("open").arg("-R").arg(path).spawn().map(drop)
     } else if cfg!(target_os = "windows") {
-        // `/select,<path>` opens the folder with the file selected; Explorer
-        // treats a folder as "open it".
-        Command::new("explorer")
-            .arg(format!("/select,{}", path.display()))
-            .spawn()
-            .map(drop)
+        // `/select,"<path>"` 必须整体作为 raw_arg，避免空格/正斜杠路径触发 Rust 引号转义导致 Explorer 失灵。
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt as _;
+            let arg = explorer_select_arg(path);
+            Command::new("explorer").raw_arg(arg).spawn().map(drop)
+        }
+        #[cfg(not(target_os = "windows"))]
+        unreachable!()
     } else {
         // The freedesktop FileManager1 interface selects the file (Nautilus,
         // Dolphin, Nemo, Thunar…); otherwise just open its folder.
@@ -481,7 +484,12 @@ pub fn open_in_editor(path: &std::path::Path) {
         command.arg(path).spawn().map(drop)
     } else if cfg!(target_os = "windows") {
         match crate::pi::find_on_path("zed") {
-            Some(zed) => Command::new(zed).arg(path).spawn().map(drop),
+            Some(zed) => {
+                let mut command = Command::new(zed);
+                command.arg(path);
+                hide_console(&mut command);
+                command.spawn().map(drop)
+            }
             // `start` (a cmd built-in) opens the file with its associated app.
             None => {
                 let mut command = Command::new("cmd");
@@ -827,6 +835,14 @@ fn strip_verbatim(text: &str) -> Option<String> {
     })
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn explorer_select_arg(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy();
+    let plain = strip_verbatim(&text).unwrap_or_else(|| text.into_owned());
+    let win = plain.replace('/', r"\").replace('"', "");
+    format!("/select,\"{win}\"")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -868,5 +884,13 @@ mod tests {
         // Deleting a missing/unsaved session file is a clean no-op.
         move_to_trash(&file).expect("missing file should return Ok(())");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explorer_select_arg_normalizes_slashes_and_quotes_spaces() {
+        assert_eq!(
+            explorer_select_arg(std::path::Path::new(r"\\?\D:/iqpi/my dir/a,b.png")),
+            r#"/select,"D:\iqpi\my dir\a,b.png""#
+        );
     }
 }

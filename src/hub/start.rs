@@ -189,9 +189,7 @@ impl HubView {
                                 .text_size(px(12.5))
                                 .text_color(colors.text)
                                 .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(command),
+                                .child(clamped_text(command, 1)),
                         )
                         .child(
                             Button::new(id, t!("setup-copy"))

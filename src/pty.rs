@@ -172,18 +172,42 @@ mod windows_impl {
     use std::os::windows::io::{FromRawHandle, RawHandle};
     use std::path::Path;
 
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows::Win32::System::Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON};
     use windows::Win32::System::Pipes::CreatePipe;
     use windows::Win32::System::Threading::{
         CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-        EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList,
+        EXTENDED_STARTUPINFO_PRESENT, GetProcessId, InitializeProcThreadAttributeList,
         LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION,
-        STARTUPINFOEXW, UpdateProcThreadAttribute,
+        STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
     };
     use windows::core::{PCWSTR, PWSTR};
 
     use super::{COLUMNS, Pty, ROWS, Status};
+
+    struct OwnedHandle(HANDLE);
+
+    impl OwnedHandle {
+        fn raw(&self) -> HANDLE {
+            self.0
+        }
+
+        fn into_raw(mut self) -> HANDLE {
+            let raw = self.0;
+            self.0 = INVALID_HANDLE_VALUE;
+            raw
+        }
+    }
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() && !self.0.0.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
 
     /// The ConPTY side of the terminal. It must stay open while the child runs.
     pub struct Console(HPCON);
@@ -240,6 +264,18 @@ mod windows_impl {
         }
 
         pub fn kill(&mut self) {
+            if matches!(self.try_wait(), Status::Exited(_)) {
+                return;
+            }
+            // 先按进程树终止（cmd.exe 启动的 node.exe 孙进程会挂在 ConPTY 上），再用 TerminateProcess 兜底。
+            let pid = unsafe { GetProcessId(self.process) };
+            if pid != 0 {
+                use std::os::windows::process::CommandExt as _;
+                let mut cmd = std::process::Command::new("taskkill");
+                cmd.args(["/T", "/F", "/PID", &pid.to_string()]);
+                cmd.creation_flags(0x0800_0000);
+                let _ = cmd.output();
+            }
             // SAFETY: the handle is valid; a process that already exited makes
             // TerminateProcess fail, which is fine.
             unsafe {
@@ -257,24 +293,21 @@ mod windows_impl {
         let (output_read, output_write) = pipe()?;
 
         // SAFETY: the two pipe ends are open; on success the console owns them
-        // and we close our copies right after.
+        // and we drop our copies right after.
         let console = unsafe {
             CreatePseudoConsole(
                 COORD {
                     X: COLUMNS as i16,
                     Y: ROWS as i16,
                 },
-                input_read,
-                output_write,
+                input_read.raw(),
+                output_write.raw(),
                 0,
             )
         }
         .map_err(|error| std::io::Error::other(error.to_string()))?;
-        // SAFETY: the console took its own references to these ends.
-        unsafe {
-            let _ = CloseHandle(input_read);
-            let _ = CloseHandle(output_write);
-        }
+        drop(input_read);
+        drop(output_write);
         let console = Console(console);
 
         let mut command_line = command_line(program, args)?;
@@ -283,6 +316,8 @@ mod windows_impl {
         let mut process = PROCESS_INFORMATION::default();
         let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
         startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        // 父进程标准句柄被管道重定向时，阻止子进程跳过 ConPTY 继承管道。
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         startup.lpAttributeList = attributes.list;
 
         // SAFETY: the command line is null-terminated and mutable, the
@@ -312,8 +347,8 @@ mod windows_impl {
         }
 
         // SAFETY: the pipes are open and nobody else owns these ends.
-        let input = unsafe { File::from_raw_handle(input_write.0 as RawHandle) };
-        let reader = unsafe { File::from_raw_handle(output_read.0 as RawHandle) };
+        let input = unsafe { File::from_raw_handle(input_write.into_raw().0 as RawHandle) };
+        let reader = unsafe { File::from_raw_handle(output_read.into_raw().0 as RawHandle) };
         Ok(Pty {
             input,
             reader,
@@ -325,13 +360,13 @@ mod windows_impl {
         })
     }
 
-    fn pipe() -> std::io::Result<(HANDLE, HANDLE)> {
+    fn pipe() -> std::io::Result<(OwnedHandle, OwnedHandle)> {
         let mut read = HANDLE(std::ptr::null_mut());
         let mut write = HANDLE(std::ptr::null_mut());
         // SAFETY: CreatePipe writes the two handles into our variables.
         unsafe { CreatePipe(&mut read, &mut write, None, 0) }
             .map_err(|error| std::io::Error::other(error.to_string()))?;
-        Ok((read, write))
+        Ok((OwnedHandle(read), OwnedHandle(write)))
     }
 
     /// The process-wide attribute list that carries the HPCON to the child.
@@ -363,7 +398,7 @@ mod windows_impl {
                             list,
                             0,
                             PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
-                            Some(&console as *const HPCON as *const std::ffi::c_void),
+                            Some(console.0 as *const std::ffi::c_void),
                             size_of::<HPCON>(),
                             None,
                             None,
@@ -537,6 +572,44 @@ mod windows_impl {
             assert!(line(r"C:\R&D\pi.cmd", &["auth"]).is_err());
             // A real program gets the plain quoting and takes anything.
             assert!(line(r"C:\pi.exe", &["a&b", "two words"]).is_ok());
+        }
+
+        #[test]
+        fn conpty_spawns_and_reads_child_output() {
+            let shell = std::env::var_os("ComSpec").unwrap_or_else(|| OsString::from("cmd.exe"));
+            let args = [OsString::from("/c"), OsString::from("echo conpty-ok")];
+            let pty = spawn(Path::new(&shell), &args, &[]).expect("spawn conpty");
+            let mut reader = pty.reader;
+            let mut child = pty.child;
+            let keep_alive = pty.keep_alive;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let reader_thread = std::thread::spawn(move || {
+                let mut buf = [0u8; 256];
+                let mut total = Vec::new();
+                while total.len() < 4096 {
+                    match std::io::Read::read(&mut reader, &mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            total.extend_from_slice(&buf[..n]);
+                            if String::from_utf8_lossy(&total).contains("conpty-ok") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = tx.send(total);
+            });
+            let total = rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap_or_default();
+            child.kill();
+            drop(keep_alive);
+            let _ = reader_thread.join();
+            assert!(
+                String::from_utf8_lossy(&total).contains("conpty-ok"),
+                "ConPTY output missing marker: {:?}",
+                String::from_utf8_lossy(&total)
+            );
         }
     }
 }
