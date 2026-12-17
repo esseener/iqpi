@@ -1,13 +1,13 @@
-//! [INPUT]: Pi 会话用量、压缩阈值、缓存和计费统计。
-//! [OUTPUT]: 绘制上下文环，点击后按区块显示用量与手动压缩。
-//! [POS]: 短窗口限制弹层高度。滚动只发生在弹层内部。
+//! [INPUT]: Pi 会话用量、压缩阈值、缓存、计费统计、回答速率与活跃扩展状态。
+//! [OUTPUT]: 绘制上下文环与输入栏内底部遥测注释条，点击后按区块显示用量与手动压缩。
+//! [POS]: 统一承担 ChatView 用量弹窗与输入栏底部紧凑状态条渲染，短窗口限制弹层高度。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
-use super::{ChatView, Compact, format_tokens, usage};
+use super::{ChatView, Compact, Connection, ToggleModelPicker, format_tokens, usage};
 use crate::ui::prelude::*;
 use gpui::{
-    AnyElement, Context, Corner, FontWeight, MouseButton, Pixels, Point, Window, anchored,
-    deferred, div, px,
+    AnyElement, Context, Corner, ElementId, FontWeight, MouseButton, Pixels, Point, Window,
+    anchored, deferred, div, px,
 };
 
 impl ChatView {
@@ -111,7 +111,7 @@ impl ChatView {
     }
 
     /// Where pi compacts, as a share of the window.
-    fn compact_at_fraction(&self) -> Option<f32> {
+    pub(super) fn compact_at_fraction(&self) -> Option<f32> {
         let window = self.usage_stats.as_ref()?.context_window?;
         let reserve = self.compaction_reserve?;
         (window > reserve).then(|| (window - reserve) as f32 / window as f32)
@@ -311,5 +311,230 @@ impl ChatView {
                     .child(section)
             }))
             .into_any_element()
+    }
+
+    pub(super) fn render_composer_footer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !matches!(self.connection, Connection::Ready(_)) {
+            return None;
+        }
+        let colors = cx.theme().colors.clone();
+        let narrow = self.narrow_composer;
+        let compact_at = self.compact_at_fraction();
+        let extra = self.usage_extra.as_ref();
+
+        let push_item = |items: &mut Vec<AnyElement>, item: AnyElement| {
+            if !items.is_empty() {
+                items.push(
+                    div()
+                        .flex_none()
+                        .child(
+                            Label::new("·")
+                                .size(LabelSize::XSmall)
+                                .color(Color::Placeholder),
+                        )
+                        .into_any_element(),
+                );
+            }
+            items.push(div().flex_none().child(item).into_any_element());
+        };
+        let hover_bg = colors.ghost_element_hover;
+        let footer_pill = |id: ElementId| {
+            h_flex()
+                .id(id)
+                .flex_none()
+                .px(px(3.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover_bg))
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+        };
+
+        let mut left_items: Vec<AnyElement> = Vec::new();
+        if let Some(stats) = &self.usage_stats
+            && let Some((text, warning)) = stats.context_summary(compact_at, narrow)
+        {
+            let tip = match stats.context_fraction() {
+                Some(fraction) => t!(
+                    "chat-context-used",
+                    percent = format!("{:.0}", fraction * 100.)
+                ),
+                None => t!("chat-context-usage"),
+            };
+            push_item(
+                &mut left_items,
+                footer_pill("composer-footer-context".into())
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_usage(cx)))
+                    .tooltip(Tooltip::text(tip))
+                    .child(Label::new(text).size(LabelSize::XSmall).color(if warning {
+                        Color::Warning
+                    } else {
+                        Color::Muted
+                    }))
+                    .into_any_element(),
+            );
+        }
+        if let Some(speed) = self.last_speed {
+            push_item(
+                &mut left_items,
+                div()
+                    .id("composer-footer-speed")
+                    .flex_none()
+                    .tooltip(Tooltip::text(speed.detail()))
+                    .child(
+                        Label::new(speed.label())
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if !narrow && let Some(stats) = &self.usage_stats {
+            if let Some(totals) = stats.token_totals_label() {
+                let detail = format!(
+                    "{}: {} / {}",
+                    t!("chat-input-output"),
+                    format_tokens(stats.input),
+                    format_tokens(stats.output)
+                );
+                push_item(
+                    &mut left_items,
+                    div()
+                        .id("composer-footer-tokens")
+                        .flex_none()
+                        .tooltip(Tooltip::text(detail))
+                        .child(
+                            Label::new(totals)
+                                .size(LabelSize::XSmall)
+                                .color(Color::Placeholder),
+                        )
+                        .into_any_element(),
+                );
+            }
+            if let Some(cache) = usage::cache_label(extra) {
+                push_item(
+                    &mut left_items,
+                    Label::new(cache)
+                        .size(LabelSize::XSmall)
+                        .color(Color::Placeholder)
+                        .into_any_element(),
+                );
+            }
+            if let Some(cost) = stats.cost_label(extra) {
+                push_item(
+                    &mut left_items,
+                    Label::new(cost)
+                        .size(LabelSize::XSmall)
+                        .color(Color::Placeholder)
+                        .into_any_element(),
+                );
+            }
+        }
+
+        let mut right_items: Vec<AnyElement> = Vec::new();
+        if let Some(level) = self
+            .thinking_level
+            .as_deref()
+            .filter(|l| !(l.is_empty() || (narrow && *l == "off")))
+        {
+            push_item(
+                &mut right_items,
+                footer_pill("composer-footer-thinking".into())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_model_picker(&ToggleModelPicker, window, cx)
+                    }))
+                    .tooltip(Tooltip::with_keys(t!("slash-thinking"), "⌘⇧M"))
+                    .child(
+                        Label::new(t!(
+                            "chat-footer-thinking",
+                            level = crate::pi::thinking_level_name(level)
+                        ))
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let (tool_total, running_tool) = self.composer_tool_summary();
+        if let Some(name) = running_tool {
+            let accent = if colors.is_wallpaper_mode() {
+                Color::Brand
+            } else {
+                Color::Accent
+            };
+            push_item(
+                &mut right_items,
+                Label::new(t!(
+                    "chat-footer-tool-running",
+                    count = tool_total,
+                    name = name
+                ))
+                .size(LabelSize::XSmall)
+                .color(accent)
+                .into_any_element(),
+            );
+        } else if tool_total > 0 && !narrow {
+            push_item(
+                &mut right_items,
+                Label::new(t!("chat-footer-tools", count = tool_total))
+                    .size(LabelSize::XSmall)
+                    .color(Color::Placeholder)
+                    .into_any_element(),
+            );
+        }
+
+        for (index, badge) in self.runtime_badges().into_iter().take(2).enumerate() {
+            push_item(
+                &mut right_items,
+                footer_pill(("composer-footer-badge", index).into())
+                    .gap(px(4.))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.show_extension_text(window, cx);
+                    }))
+                    .tooltip(Tooltip::text(badge.raw))
+                    .child(Indicator::dot(badge.tone.dot_color()))
+                    .child(
+                        Label::new(badge.label)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        if left_items.is_empty() && right_items.is_empty() {
+            return None;
+        }
+        let has_right = !right_items.is_empty();
+        let left = h_flex()
+            .flex_1()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .items_center()
+            .gap(px(6.))
+            .children(left_items);
+        let right = h_flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .children(right_items);
+        Some(
+            h_flex()
+                .w_full()
+                .min_w(px(0.))
+                .justify_between()
+                .items_center()
+                .gap(px(8.))
+                .pt(px(4.))
+                .px(px(6.))
+                .border_t_1()
+                .border_color(colors.border_variant.opacity(0.45))
+                .child(left)
+                .when(has_right, |bar| bar.child(right))
+                .into_any_element(),
+        )
     }
 }

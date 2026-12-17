@@ -8,7 +8,6 @@
 - `check.svg` 标记选中项。
 - `chevron_down.svg` 展开菜单。
 - `chevron_right.svg` 展开下一层。
-- `close_all.svg` 关闭全部标签。
 - `close.svg` 关闭当前项。
 - `compact.svg` 压缩上下文。
 - `copy.svg` 复制内容。

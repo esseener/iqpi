@@ -96,7 +96,6 @@ hub-add-project = Add project
 hub-new-session = New session
 hub-close-question = Close "{ $title }"?
 hub-close-about = pi is still working in this session. Closing it stops the run. The session itself is kept.
-hub-close-drafts-question = Close all sessions with unsent drafts?
 hub-remove-drafts-question = Remove this project from the list?
 hub-quit-question = Quit iqpi?
 hub-unsent-warning = Unsent text and attachments will be lost.
@@ -104,7 +103,6 @@ hub-close-changed = A session changed. Closing was cancelled.
 hub-close = Close
 hub-cancel = Cancel
 hub-projects-not-saved = Could not save the project list: { $error }
-hub-close-all-sessions = Close all sessions
 hub-settings = Settings
 hub-close-settings = Close settings
 hub-close-session = Close session
@@ -187,7 +185,6 @@ hub-pi-not-ready = pi is not ready yet; try again in a moment.
 hub-rename-open-elsewhere = This session is open in { $holder }. Rename it there or close it first.
 hub-could-not-rename = Could not rename the session: { $error }
 hub-close-all-about = Closing stops the runs. The sessions themselves are kept.
-hub-close-all = Close All
 hub-delete-question = Delete "{ $title }"?
 hub-delete-about = The session file moves to the Trash, so it can still be restored from there.
 hub-delete-confirm = Delete
@@ -197,10 +194,6 @@ hub-could-not-delete = Could not delete the session: { $error }
 hub-hidden-sessions = { $count ->
     [one] { $count } hidden session
    *[other] { $count } hidden sessions
-}
-hub-close-all-question = { $count ->
-    [one] pi is working in a session. Close all anyway?
-   *[other] pi is working in { $count } sessions. Close all anyway?
 }
 
 ## Notices and questions of the window
@@ -527,6 +520,13 @@ chat-input-output = Input / Output
 chat-cache-read-write = Cache read / write
 chat-cost = Cost
 chat-subscription = Subscription
+chat-footer-context = Context { $percent }% ({ $tokens }/{ $window })
+chat-footer-context-short = Ctx { $percent }%
+chat-footer-context-window = Context —/{ $window }
+chat-footer-cache = Cache { $percent }%
+chat-footer-thinking = Think: { $level }
+chat-footer-tools = Tools { $count }
+chat-footer-tool-running = Tools { $count } · { $name }
 
 ## Chat: the commands after "/"
 

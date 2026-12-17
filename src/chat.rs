@@ -1750,6 +1750,7 @@ impl ChatView {
                     self.begin_assistant(&record["message"], changed);
                 }
                 self.apply_assistant_end(&record["message"], changed);
+                self.request_stats();
                 self.runtime.notices.assistant(
                     &record["message"],
                     self.model.as_ref(),
@@ -2183,6 +2184,28 @@ impl ChatView {
         if matches!(self.connection, Connection::Ready(_)) {
             let _ = self.send(json!({ "type": "get_session_stats" }));
         }
+    }
+
+    /// 统计当前会话已执行/运行中的非手动工具调用，供输入框底部状态栏显示。
+    pub(super) fn composer_tool_summary(&self) -> (u64, Option<String>) {
+        let mut live = 0u64;
+        let mut running = None;
+        for row in self.rows.iter().rev() {
+            if let Row::Tool {
+                manual: false,
+                status,
+                name,
+                ..
+            } = row
+            {
+                live += 1;
+                if running.is_none() && *status == ToolStatus::Running {
+                    running = Some(truncate_chars(name, 14));
+                }
+            }
+        }
+        let recorded = self.usage_stats.as_ref().map_or(0, |s| s.tool_calls);
+        (recorded.max(live), running)
     }
 
     fn toggle_usage(&mut self, cx: &mut Context<Self>) {

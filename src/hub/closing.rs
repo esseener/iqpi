@@ -8,7 +8,6 @@ use super::*;
 #[derive(Clone)]
 enum Target {
     Session(Entity<ChatView>),
-    All,
     Project(PathBuf),
     Quit,
     RestartToUpdate,
@@ -60,14 +59,6 @@ impl Pending {
                     title = sessions::one_line(&view.read(cx).title(), 60)
                 ),
                 t!("hub-close"),
-            ),
-            Target::All => (
-                if self.running.is_empty() {
-                    t!("hub-close-drafts-question")
-                } else {
-                    t!("hub-close-all-question", count = self.running.len())
-                },
-                t!("hub-close-all"),
             ),
             Target::Project(_) => (t!("hub-remove-drafts-question"), t!("hub-remove-project")),
             Target::Quit => (t!("hub-quit-question"), t!("hub-quit")),
@@ -200,10 +191,6 @@ impl HubView {
         self.request_close(Target::Session(view), window, cx);
     }
 
-    pub(super) fn confirm_close_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.request_close(Target::All, window, cx);
-    }
-
     fn request_close(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
         if self.can_close_now(&target, window, cx) {
             self.finish_close(target, cx);
@@ -274,11 +261,6 @@ impl HubView {
     fn finish_close(&mut self, target: Target, cx: &mut Context<Self>) {
         match target {
             Target::Session(view) => self.close_chat(&view, cx),
-            Target::All => {
-                for chat in self.open_chats() {
-                    self.close_chat(&chat, cx);
-                }
-            }
             Target::Project(path) => self.remove_workspace(&path, cx),
             Target::Quit => {
                 self.shutdown_open_chats(cx);

@@ -1,6 +1,6 @@
-//! [INPUT]: 会话编辑器、模型选择、附件、Pi 运行状态、命令与主题样式。
-//! [OUTPUT]: 接收输入栏与侧栏附件。同栏编辑、换模型、补充、排队和停止。
-//! [POS]: 文件选择、拖放和粘贴共用后台队列。输入栏空白区也能唤起编辑菜单。
+//! [INPUT]: 会话编辑器、模型选择、附件、Pi 运行状态、用量统计、命令与主题样式。
+//! [OUTPUT]: 接收输入栏与侧栏附件；并在输入框内底部绘制上下文/速率/用量/思考等级/工具与扩展渠道遥测条。同栏编辑、换模型、补充、排队和停止。
+//! [POS]: 文件选择、拖放和粘贴共用后台队列。输入栏空白区也能唤起编辑菜单；底部遥测条复用 ChatView 与 usage 真实指标。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 use super::dialog::DialogKind;
@@ -534,8 +534,9 @@ impl ChatView {
             })
             .child(actions);
 
-        let radius = if expanded {
-            20.
+        let footer = self.render_composer_footer(cx);
+        let radius = if expanded || footer.is_some() {
+            if narrow { 18. } else { 20. }
         } else if narrow {
             24.
         } else {
@@ -554,7 +555,8 @@ impl ChatView {
             .gap(px(4.))
             .pl(px(if narrow { 10. } else { 12. }))
             .pr(px(if narrow { 7. } else { 9. }))
-            .py(px(8.))
+            .pt(px(8.))
+            .pb(px(if footer.is_some() { 5. } else { 8. }))
             .map(|bar| colors.composer_block(bar, radius, focused || self.model_picker.is_some()))
             .on_mouse_down(
                 MouseButton::Right,
@@ -589,7 +591,8 @@ impl ChatView {
             .children(self.render_model_popover(window, cx))
             .children(self.render_edit_header(cx))
             .when(expanded, |bar| bar.child(self.composer.clone()))
-            .child(controls);
+            .child(controls)
+            .children(footer);
 
         div()
             .flex_none()

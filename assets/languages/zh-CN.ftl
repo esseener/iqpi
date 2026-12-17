@@ -85,7 +85,6 @@ hub-add-project = 添加项目
 hub-new-session = 新建会话
 hub-close-question = 关闭“{ $title }”？
 hub-close-about = pi 仍在这个会话中工作。关闭会话会停止运行，会话本身会保留。
-hub-close-drafts-question = 存在未发送的内容，仍要关闭所有会话吗？
 hub-remove-drafts-question = 仍要从列表中移除这个项目吗？
 hub-quit-question = 退出 iqpi？
 hub-unsent-warning = 未发送的文字和附件会丢失。
@@ -93,7 +92,6 @@ hub-close-changed = 会话状态已变化，已取消关闭。
 hub-close = 关闭
 hub-cancel = 取消
 hub-projects-not-saved = 无法保存项目列表：{ $error }
-hub-close-all-sessions = 关闭所有会话
 hub-settings = 设置
 hub-close-settings = 关闭设置
 hub-close-session = 关闭会话
@@ -176,7 +174,6 @@ hub-pi-not-ready = pi 还没准备好，请稍后再试。
 hub-rename-open-elsewhere = 这个会话已在{ $holder }中打开。请在那里重命名，或先把它关闭。
 hub-could-not-rename = 无法重命名会话：{ $error }
 hub-close-all-about = 关闭会停止运行，会话本身会保留。
-hub-close-all = 全部关闭
 hub-delete-question = 删除会话“{ $title }”？
 hub-delete-about = 会话将移到回收站，需要时可以恢复。
 hub-delete-confirm = 删除
@@ -184,7 +181,6 @@ hub-delete-changed = 会话已变化或仍在运行，已取消删除。
 hub-delete-open-elsewhere = 这个会话已在{ $holder }中打开。请先在那里关闭它。
 hub-could-not-delete = 无法删除会话：{ $error }
 hub-hidden-sessions = { $count } 个隐藏的会话
-hub-close-all-question = pi 正在 { $count } 个会话中工作。仍要全部关闭吗？
 
 ## Notices and questions of the window
 
@@ -496,6 +492,13 @@ chat-input-output = 输入 / 输出
 chat-cache-read-write = 缓存读取 / 写入
 chat-cost = 费用
 chat-subscription = 订阅
+chat-footer-context = 上下文 { $percent }% ({ $tokens }/{ $window })
+chat-footer-context-short = 上下文 { $percent }%
+chat-footer-context-window = 上下文 —/{ $window }
+chat-footer-cache = 缓存 { $percent }%
+chat-footer-thinking = 思考：{ $level }
+chat-footer-tools = 工具 { $count }
+chat-footer-tool-running = 工具 { $count } · { $name }
 
 ## Chat: the commands after "/"
 

@@ -85,7 +85,6 @@ hub-add-project = Додати проєкт
 hub-new-session = Нова сесія
 hub-close-question = Закрити «{ $title }»?
 hub-close-about = pi ще працює в цій сесії. Якщо її закрити, робота зупиниться. Сама сесія збережеться.
-hub-close-drafts-question = Закрити всі сесії разом із чернетками?
 hub-remove-drafts-question = Прибрати цей проєкт зі списку?
 hub-quit-question = Вийти з iqpi?
 hub-unsent-warning = Ненадісланий текст і вкладення буде втрачено.
@@ -93,7 +92,6 @@ hub-close-changed = Стан сесії змінився. Закриття ск�
 hub-close = Закрити
 hub-cancel = Скасувати
 hub-projects-not-saved = Не вдалося зберегти список проєктів: { $error }
-hub-close-all-sessions = Закрити всі сесії
 hub-settings = Налаштування
 hub-close-settings = Закрити налаштування
 hub-close-session = Закрити сесію
@@ -176,7 +174,6 @@ hub-pi-not-ready = pi ще не готовий, спробуйте за кіль
 hub-rename-open-elsewhere = Цю сесію відкрито в { $holder }. Перейменуйте її там або спершу закрийте.
 hub-could-not-rename = Не вдалося перейменувати сесію: { $error }
 hub-close-all-about = Після закриття робота зупиниться. Самі сесії збережуться.
-hub-close-all = Закрити всі
 hub-delete-question = Видалити «{ $title }»?
 hub-delete-about = Файл сесії переміститься в Кошик, звідти його можна відновити.
 hub-delete-confirm = Видалити
@@ -187,10 +184,6 @@ hub-hidden-sessions = { $count ->
     [one] { $count } прихована сесія
     [few] { $count } приховані сесії
    *[many] { $count } прихованих сесій
-}
-hub-close-all-question = { $count ->
-    [one] pi працює в { $count } сесії. Усе одно закрити всі?
-   *[other] pi працює в { $count } сесіях. Усе одно закрити всі?
 }
 
 ## Notices and questions of the window
@@ -522,6 +515,13 @@ chat-input-output = Вхід / вихід
 chat-cache-read-write = Кеш: читання / запис
 chat-cost = Вартість
 chat-subscription = Підписка
+chat-footer-context = Контекст { $percent }% ({ $tokens }/{ $window })
+chat-footer-context-short = Конт { $percent }%
+chat-footer-context-window = Контекст —/{ $window }
+chat-footer-cache = Кеш { $percent }%
+chat-footer-thinking = Думка: { $level }
+chat-footer-tools = Інстр. { $count }
+chat-footer-tool-running = Інстр. { $count } · { $name }
 
 ## Chat: the commands after "/"
 

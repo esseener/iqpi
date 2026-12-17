@@ -1,3 +1,8 @@
+//! [INPUT]: Pi RPC `get_session_stats`、Pi 本地设置文件中的自动压缩阈值与桥接扩展的 `setStatus` 数据。
+//! [OUTPUT]: 提供会话用量结构 `Stats`/`Extra`/`Turn`、输入栏底部遥测文案格式化辅助及用量弹窗/时间格式化工具。
+//! [POS]: `src/chat/` 的用量数据模型与格式化纯逻辑层，供 `usage_popup.rs` 与 `composer.rs` 复用，不持有 UI 状态。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 //! Context, prompt cache, plan limits and token totals for the usage popover
 //! next to the model chip.
 //!
@@ -27,6 +32,7 @@ pub(super) struct Stats {
     pub output: u64,
     pub cache_read: u64,
     pub cache_write: u64,
+    pub tool_calls: u64,
     pub cost: f64,
 }
 
@@ -40,6 +46,7 @@ impl Stats {
             output: tokens("output"),
             cache_read: tokens("cacheRead"),
             cache_write: tokens("cacheWrite"),
+            tool_calls: data["toolCalls"].as_u64().unwrap_or_default(),
             cost: data["cost"].as_f64().unwrap_or_default(),
         }
     }
@@ -49,6 +56,66 @@ impl Stats {
         let (tokens, window) = (self.context_tokens?, self.context_window?);
         (window > 0).then(|| (tokens as f32 / window as f32).clamp(0., 1.))
     }
+
+    /// 输入框内底部注释栏的上下文摘要及是否接近自动压缩/上限的告警标志。
+    pub fn context_summary(&self, compact_at: Option<f32>, narrow: bool) -> Option<(String, bool)> {
+        let window = self.context_window.filter(|&w| w > 0)?;
+        match self.context_tokens {
+            Some(tokens) => {
+                let fraction = (tokens as f32 / window as f32).clamp(0., 1.);
+                let warning = compact_at.is_some_and(|at| fraction >= at - 0.05) || fraction >= 0.9;
+                let percent = format!("{:.0}", fraction * 100.);
+                let text = if narrow {
+                    t!("chat-footer-context-short", percent = percent)
+                } else {
+                    t!(
+                        "chat-footer-context",
+                        percent = percent,
+                        tokens = super::format_tokens(tokens),
+                        window = super::format_tokens(window)
+                    )
+                };
+                Some((text, warning))
+            }
+            None if !narrow => Some((
+                t!(
+                    "chat-footer-context-window",
+                    window = super::format_tokens(window)
+                ),
+                false,
+            )),
+            None => None,
+        }
+    }
+
+    /// 会话累计输入/输出 token 紧凑展示。
+    pub fn token_totals_label(&self) -> Option<String> {
+        (self.input > 0 || self.output > 0).then(|| {
+            format!(
+                "↑{} ↓{}",
+                super::format_tokens(self.input),
+                super::format_tokens(self.output)
+            )
+        })
+    }
+
+    /// 会话费用或订阅状态标签；未计费且接近 0 时隐藏避免噪音。
+    pub fn cost_label(&self, extra: Option<&Extra>) -> Option<String> {
+        if extra.is_some_and(|e| e.subscription) {
+            Some(t!("chat-subscription"))
+        } else if self.cost >= 0.005 {
+            Some(format!("${:.2}", self.cost))
+        } else {
+            None
+        }
+    }
+}
+
+/// 上一轮提示词缓存命中率摘要；与四舍五入百分比保持一致，避免出现 `0%`。
+pub(super) fn cache_label(extra: Option<&Extra>) -> Option<String> {
+    let fraction = extra?.last_turn.as_ref().and_then(Turn::cached_fraction)?;
+    let percent = (fraction * 100.).round() as u32;
+    (percent >= 1).then(|| t!("chat-footer-cache", percent = percent))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -215,11 +282,13 @@ mod tests {
     fn stats_and_bridge_report_parse() {
         let stats = Stats::from_session_stats(&json!({
             "tokens": { "input": 509_000, "output": 493_000, "cacheRead": 155_000_000, "cacheWrite": 7_900_000 },
+            "toolCalls": 17,
             "cost": 12.5,
             "contextUsage": { "tokens": 328_000, "contextWindow": 1_000_000, "percent": 32.8 }
         }));
         assert_eq!(stats.context_fraction(), Some(0.328));
         assert_eq!(stats.cache_read, 155_000_000);
+        assert_eq!(stats.tool_calls, 17);
 
         let extra = Extra::parse(
             &json!({
@@ -285,5 +354,78 @@ mod tests {
             None
         );
         let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn footer_helpers_format_context_tokens_cache_and_cost() {
+        let stats = Stats {
+            context_tokens: Some(42_000),
+            context_window: Some(200_000),
+            input: 12_000,
+            output: 3_500,
+            cache_read: 0,
+            cache_write: 0,
+            tool_calls: 4,
+            cost: 0.42,
+        };
+        assert_eq!(
+            stats.context_summary(Some(0.85), false),
+            Some(("Context 21% (42k/200k)".to_string(), false))
+        );
+        assert_eq!(
+            stats.context_summary(Some(0.85), true),
+            Some(("Ctx 21%".to_string(), false))
+        );
+        assert_eq!(stats.token_totals_label(), Some("↑12k ↓3k".to_string()));
+        assert_eq!(stats.cost_label(None), Some("$0.42".to_string()));
+
+        let high = Stats {
+            context_tokens: Some(170_000),
+            context_window: Some(200_000),
+            cost: 0.002,
+            ..Stats::default()
+        };
+        assert_eq!(
+            high.context_summary(Some(0.88), false),
+            Some(("Context 85% (170k/200k)".to_string(), true))
+        );
+        assert_eq!(high.token_totals_label(), None);
+        assert_eq!(high.cost_label(None), None);
+
+        let extra = Extra {
+            subscription: true,
+            last_turn: Some(Turn {
+                input: 100,
+                cache_read: 900,
+                cache_write: 0,
+            }),
+            ..Extra::default()
+        };
+        assert_eq!(
+            high.cost_label(Some(&extra)),
+            Some("Subscription".to_string())
+        );
+        assert_eq!(cache_label(Some(&extra)), Some("Cache 90%".to_string()));
+
+        let tiny_cache = Extra {
+            last_turn: Some(Turn {
+                input: 199,
+                cache_read: 1,
+                cache_write: 0,
+            }),
+            ..Extra::default()
+        };
+        assert_eq!(cache_label(Some(&tiny_cache)), Some("Cache 1%".to_string()));
+
+        let window_only = Stats {
+            context_tokens: None,
+            context_window: Some(128_000),
+            ..Stats::default()
+        };
+        assert_eq!(
+            window_only.context_summary(None, false),
+            Some(("Context —/128k".to_string(), false))
+        );
+        assert_eq!(window_only.context_summary(None, true), None);
     }
 }

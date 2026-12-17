@@ -244,29 +244,6 @@ impl HubView {
             .enumerate()
             .map(|(index, (name, view))| self.render_tab(index + 1, &name, view, cx))
             .collect();
-        let close_all = (sessions > 1).then(|| {
-            div()
-                .flex_none()
-                .h_full()
-                .px(px(4.))
-                .flex()
-                .items_center()
-                .map(|item| colors.wallpaper_block(item))
-                .when(!wallpaper, |icon| {
-                    icon.border_r_1()
-                        .border_b_1()
-                        .border_color(colors.border_variant)
-                })
-                .child(
-                    IconButton::new("close-all-tabs", IconName::CloseAll)
-                        .size(ButtonSize::Compact)
-                        .icon_size(IconSize::Small)
-                        .tooltip(Tooltip::text(t!("hub-close-all-sessions")))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.confirm_close_all(window, cx);
-                        })),
-                )
-        });
         Some(
             h_flex()
                 .id("session-tabs")
@@ -278,7 +255,6 @@ impl HubView {
                 })
                 .when(!wallpaper, |bar| bar.bg(colors.panel_background))
                 .overflow_x_scroll()
-                .children(close_all)
                 .children(tabs)
                 // Fills the rest of the strip and carries its bottom border.
                 // Dropping a tab here moves it to the end.

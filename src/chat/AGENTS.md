@@ -1,7 +1,7 @@
 # src/chat/
 > L2 | Parent: ../AGENTS.md
 
-- `composer.rs` 排布模型和编辑区。选图、粘贴、拖入附件与 `@` 文件引用/常用提示词共用草稿入口。右键打开编辑菜单。
+- `composer.rs` 排布模型、编辑区与内底部遥测容器。选图、粘贴、拖入附件与 `@` 文件引用/常用提示词共用草稿入口。右键打开编辑菜单。
 - `submission.rs` 核对图片能力并填入 prompt.images。提交后唤醒侧栏会话；拦截 `/wechat start|login` 交由主窗口平滑接管；拒收保留草稿。
 - `commands.rs` 优先分派本机面板。手动命令与 HTML/JSONL 导出复用窗口内确认框。
 - `action_panel.rs` 绑定六项菜单操作、更新日志与命令。按进程和会话隔离异步结果。
@@ -36,7 +36,7 @@
 - `slash.rs` 合并助理菜单、壳内动作、`/mcp` 与 `/llama` 管理入口、运行时资源和终端入口。拦截失效命令。
 - `snippets.rs` 提供持久化的常用提示词库浮层与实时输入校验，支持一键插入到输入框以及新建或删除模板。
 - `tree.rs` 将 get_entries 分支展开为平面行。
-- `usage.rs` 汇总会话上下文、缓存、用量及限额。
-- `usage_popup.rs` 按区块呈现用量并提供压缩入口。
+- `usage.rs` 汇总会话上下文、缓存、用量、工具调用计数及限额，并提供输入栏底部遥测摘要格式化。
+- `usage_popup.rs` 按区块呈现用量、上下文环、输入框内底部遥测注释条并提供压缩入口。
 
 [PROTOCOL]: Update this header on change, then check AGENTS.md
