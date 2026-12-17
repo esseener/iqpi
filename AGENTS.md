@@ -3,7 +3,7 @@
 ## iqpi 项目地图
 
 Rust 1.90.0（edition 2024）+ GPUI 0.2.2 + Pi JSONL RPC。
-iqpi 1.1.0 使用 MIT 许可证。Windows x64 发布便携包。
+iqpi 1.1.1 使用 MIT 许可证。Windows x64 发布便携包。
 支持 Pi 1.4.0 起的 1.x，已适配到 1.10.x。
 按启动配置探测 Pi 安装。默认每六小时查询官方版本。
 Windows x64 仅在缺少 Pi 时提供安装引导。
