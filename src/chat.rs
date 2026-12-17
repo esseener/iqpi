@@ -1,6 +1,6 @@
-//! [INPUT]: 单个 Pi RPC 进程、编辑器、壁纸主题和插件事件。
-//! [OUTPUT]: 同步会话、模型、命令、草稿、工具回执与用量提醒。向侧栏报告分叉、等待和未发内容。
-//! [POS]: 会话限制渲染缓存。内核更新后只重启空闲会话。
+//! [INPUT]: 单个 Pi RPC 进程、编辑器、壁纸主题、wechat_guard 守卫与插件事件。
+//! [OUTPUT]: 同步会话、模型、命令、草稿、工具回执、用量提醒及微信渠道保活/静默指令与意外退出上报。向侧栏报告分叉、等待和未发内容。
+//! [POS]: 会话限制渲染缓存并阻止活跃外部渠道被空闲休眠回收。内核更新后只重启空闲会话。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 //! One pi session: transcript, composer and its own `pi --mode rpc` process.
@@ -312,6 +312,12 @@ pub enum ChatEvent {
     AssistantApplied,
     /// `/login [provider]` or `/logout`: the app's provider settings.
     Login { provider: Option<String> },
+    /// 当前会话发出的 `/wechat start|login`，由主窗口协同清理僵死锁与平滑接管旧会话。
+    WechatCommand { command: String },
+    /// 当前会话显式发出了 `/wechat stop|logout`，解除主窗口自动重连宿主绑定。
+    WechatStopped,
+    /// Pi 子进程非主动关闭地意外退出，供主窗口判定是否自动恢复微信常驻会话。
+    ProcessExited,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -619,6 +625,9 @@ pub struct ChatView {
     transcript_width: f32,
     focus_handle: FocusHandle,
     _events_task: Task<()>,
+    wechat_auto_start: bool,
+    wechat_session_expired: bool,
+    _wechat_start_task: Task<()>,
     _composer_subscription: Subscription,
     _attachment_subscription: Subscription,
     plugins: Entity<PluginRegistry>,
@@ -900,6 +909,9 @@ impl ChatView {
             transcript_width: crate::settings::DEFAULT_CONTENT_WIDTH,
             focus_handle,
             _events_task: Task::ready(()),
+            wechat_auto_start: false,
+            wechat_session_expired: false,
+            _wechat_start_task: Task::ready(()),
             _composer_subscription: composer_subscription,
             _attachment_subscription: attachment_subscription,
             plugins,
@@ -991,7 +1003,65 @@ impl ChatView {
     /// handles are released before deleting or closing on Windows.
     pub fn disconnect(&mut self) {
         self._events_task = Task::ready(());
+        self._wechat_start_task = Task::ready(());
+        self.wechat_auto_start = false;
         self.connection = Connection::Exited(String::new());
+    }
+
+    /// 提取活跃的 pi RPC 进程句柄用于退出时并发优雅停机。
+    pub fn take_process_for_shutdown(&mut self) -> Option<crate::jsonl::JsonlProcess> {
+        self._events_task = Task::ready(());
+        self._wechat_start_task = Task::ready(());
+        self.wechat_auto_start = false;
+        match std::mem::replace(&mut self.connection, Connection::Exited(String::new())) {
+            Connection::Ready(process) => Some(process),
+            other => {
+                self.connection = other;
+                None
+            }
+        }
+    }
+
+    pub fn has_active_channel(&self) -> bool {
+        self.wechat_auto_start || self.runtime.has_active_channel()
+    }
+
+    pub fn has_wechat_active(&self) -> bool {
+        self.runtime.has_wechat_active()
+    }
+
+    pub fn has_wechat_connected(&self) -> bool {
+        self.runtime.has_wechat_connected()
+    }
+
+    pub fn has_slash_command(&self, name: &str) -> bool {
+        self.slash_commands.iter().any(|cmd| cmd.name == name)
+    }
+
+    pub fn agent_directory(&self) -> Option<PathBuf> {
+        self.installation
+            .launch
+            .agent_directory()
+            .or_else(|| crate::sessions::home_directory().map(|h| h.join(".pi").join("agent")))
+    }
+
+    pub fn set_wechat_auto_start(&mut self, enabled: bool) {
+        self.wechat_auto_start = enabled;
+    }
+
+    pub fn wechat_session_expired(&self) -> bool {
+        self.wechat_session_expired
+    }
+
+    /// 静默向已加载扩展下发命令（不写用户消息行，不修改标题与草稿）。
+    pub fn send_extension_command(&mut self, command: &str) -> Result<String, String> {
+        let Some((name, _)) = slash::parse(command) else {
+            return Err("extension command must start with '/'".to_string());
+        };
+        if !self.has_slash_command(name) {
+            return Err(format!("extension command /{name} is not available"));
+        }
+        self.send(json!({ "type": "prompt", "message": command }))
     }
 
     pub fn can_hibernate(&self) -> bool {
@@ -1001,6 +1071,7 @@ impl ChatView {
             && self.action_panel.is_none()
             && self.session_file.is_some()
             && !self.handing_off()
+            && !self.has_active_channel()
     }
 
     /// 释放空闲后台会话的 Pi 子进程，保留已渲染消息、滚动位置与输入草稿。
@@ -1009,6 +1080,7 @@ impl ChatView {
             return false;
         }
         self._events_task = Task::ready(());
+        self._wechat_start_task = Task::ready(());
         self.connection = Connection::Hibernated;
         true
     }
@@ -1964,6 +2036,51 @@ impl ChatView {
                 (self.slash_commands, self.dynamic_commands) =
                     slash::catalog(data, &self.installation.capabilities);
                 self.slash_highlight = 0;
+                if self.wechat_auto_start {
+                    if !self.has_slash_command("wechat") {
+                        self.wechat_auto_start = false;
+                    } else {
+                        let agent_dir = self.agent_directory();
+                        self._wechat_start_task = cx.spawn(async move |this, cx| {
+                            // 给扩展自身的 session_start 自动启动留出缓冲；期间保留 wechat_auto_start 防休眠。
+                            cx.background_executor()
+                                .timer(Duration::from_millis(1500))
+                                .await;
+                            let should_start = this
+                                .update(cx, |this, _| {
+                                    let keep = !this.has_wechat_active()
+                                        && !this.wechat_session_expired
+                                        && this.has_slash_command("wechat")
+                                        && matches!(this.connection, Connection::Ready(_));
+                                    if !keep {
+                                        this.wechat_auto_start = false;
+                                    }
+                                    keep
+                                })
+                                .unwrap_or(false);
+                            if !should_start {
+                                return;
+                            }
+                            if let Some(dir) = agent_dir {
+                                cx.background_spawn(async move {
+                                    let _ = crate::wechat_guard::heal_stale_locks(&dir);
+                                })
+                                .await;
+                            }
+                            let _ = this.update(cx, |this, cx| {
+                                this.wechat_auto_start = false;
+                                if !this.has_wechat_active()
+                                    && !this.wechat_session_expired
+                                    && this.has_slash_command("wechat")
+                                    && matches!(this.connection, Connection::Ready(_))
+                                {
+                                    let _ = this.send_extension_command("/wechat start");
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    }
+                }
             }
             "get_entries" => {
                 if let Some(jump) = self.jumping.take() {
@@ -2986,6 +3103,9 @@ impl ChatView {
                     _ => Tone::Info,
                 };
                 let text = record["message"].as_str().unwrap_or_default().to_string();
+                if text.contains("微信凭证失效") || text.contains("SESSION_EXPIRED") {
+                    self.wechat_session_expired = true;
+                }
                 self.push_notice(tone, text);
             }
             "set_editor_text" => {
@@ -3046,6 +3166,8 @@ impl ChatView {
         }
         self.fail_plugin_calls(cx);
         self.sync_composer_menu_passthrough(cx);
+        self._wechat_start_task = Task::ready(());
+        self.wechat_auto_start = false;
         let status = status.map_or_else(|| t!("chat-unknown-status"), |status| status.to_string());
         let mut text = t!("chat-pi-exited", status = status);
         let stderr_tail = stderr_tail.trim();
@@ -3055,6 +3177,7 @@ impl ChatView {
         }
         // 连接横幅已提供原因和重试，避免将子进程日志再次写入会话和 stderr。
         self.connection = Connection::Exited(text);
+        cx.emit(ChatEvent::ProcessExited);
     }
 
     fn push_notice(&mut self, tone: Tone, text: String) {

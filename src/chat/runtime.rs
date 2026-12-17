@@ -1,6 +1,6 @@
 //! [INPUT]: 队列、命令输出、扩展状态、追加条目和本配置的显示偏好。
-//! [OUTPUT]: 配对队列与草稿。拼接命令增量。分发公开消息、压缩摘要和用量。
-//! [POS]: 状态只属于本次连接。临时组件不进入历史，不改写用户命名。
+//! [OUTPUT]: 配对队列与草稿。拼接命令增量。分发公开消息、压缩摘要、用量、活跃扩展渠道在线判定与凭证过期状态复位。
+//! [POS]: 状态只属于本次连接（包含渠道活跃/已连判定），临时组件不进入历史，不改写用户命名。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 use super::*;
@@ -373,6 +373,32 @@ impl Runtime {
             "abort"
         }
     }
+
+    /// 判断当前是否存在活跃或连接中的外部扩展渠道（如微信），供空闲休眠保护使用。
+    pub(super) fn has_active_channel(&self) -> bool {
+        self.statuses.iter().any(|(key, raw)| {
+            matches!(
+                parse_badge(key, raw).tone,
+                BadgeTone::Active | BadgeTone::Pending
+            )
+        })
+    }
+
+    pub(super) fn has_wechat_active(&self) -> bool {
+        self.statuses.get("wechat").is_some_and(|raw| {
+            matches!(
+                parse_badge("wechat", raw).tone,
+                BadgeTone::Active | BadgeTone::Pending
+            )
+        })
+    }
+
+    /// 仅当微信明确处于 `Active`（已连接在线）时返回 true；扫码/连接中 `Pending` 返回 false。
+    pub(super) fn has_wechat_connected(&self) -> bool {
+        self.statuses
+            .get("wechat")
+            .is_some_and(|raw| parse_badge("wechat", raw).tone == BadgeTone::Active)
+    }
 }
 
 impl ChatView {
@@ -503,6 +529,9 @@ impl ChatView {
         if self.runtime.update_ui(record) {
             if let Some(viewer) = &mut self.log_viewer {
                 viewer.invalidate_extension();
+            }
+            if record["method"].as_str() == Some("setStatus") && self.has_wechat_connected() {
+                self.wechat_session_expired = false;
             }
             if matches!(record["method"].as_str(), Some("setStatus" | "setTitle")) {
                 cx.emit(ChatEvent::Changed);
@@ -837,6 +866,34 @@ mod tests {
         state.update_ui(&json!({"method":"setTitle","title":""}));
         assert!(state.statuses.is_empty() && state.title.is_none());
         assert!(!state.update_ui(&json!({"method":"other"})));
+    }
+
+    #[test]
+    fn active_or_pending_wechat_status_protects_session_from_hibernation() {
+        let mut state = Runtime::default();
+        assert!(!state.has_active_channel());
+        assert!(!state.has_wechat_active());
+        assert!(!state.has_wechat_connected());
+
+        state
+            .update_ui(&json!({"method":"setStatus","statusKey":"wechat","statusText":"[微信 ▶]"}));
+        assert!(state.has_active_channel());
+        assert!(state.has_wechat_active());
+        assert!(state.has_wechat_connected());
+
+        state.update_ui(
+            &json!({"method":"setStatus","statusKey":"wechat","statusText":"[微信 ⏳ 扫码]"}),
+        );
+        assert!(state.has_active_channel());
+        assert!(state.has_wechat_active());
+        assert!(!state.has_wechat_connected());
+
+        state.update_ui(
+            &json!({"method":"setStatus","statusKey":"wechat","statusText":"[微信 ⏸️]"}),
+        );
+        assert!(!state.has_active_channel());
+        assert!(!state.has_wechat_active());
+        assert!(!state.has_wechat_connected());
     }
 
     #[test]

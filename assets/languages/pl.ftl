@@ -1725,6 +1725,10 @@ settings-autostart-portable-only = Dostępne tylko w zainstalowanej wersji przen
 toast-autostart-enabled = Włączono autostart systemu Windows
 toast-autostart-disabled = Wyłączono autostart systemu Windows
 toast-autostart-failed = Nie udało się zmienić autostartu: { $error }
+settings-wechat-auto-connect = Utrzymuj WeChat połączony z iqpi
+settings-wechat-auto-connect-about = Czyść stare blokady przy starcie, blokuj usypianie w tle, wznawiaj po awarii i rozłączaj bezpiecznie przy wyjściu.
+hub-wechat-reconnecting = Sesja mostu WeChat zakończyła się nieoczekiwanie; ponowne łączenie…
+hub-wechat-taking-over = Przełączanie połączenia WeChat z poprzedniej karty do bieżącej sesji…
 
 chat-export-markdown = Zapisz odpowiedź jako Markdown
 chat-retry-turn = Ponów

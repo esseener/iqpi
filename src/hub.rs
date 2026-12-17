@@ -1,5 +1,5 @@
-//! [INPUT]: GPUI 窗口尺寸、壁纸投影与调节控件、会话、Pi 安装信息和设置。
-//! [OUTPUT]: 按 Pi 事件更新侧栏并继承分组。多选和组内草稿只在窗口生效。关闭前核对未发内容。
+//! [INPUT]: GPUI 窗口尺寸、壁纸投影与调节控件、会话、Pi 安装信息、wechat_guard 与设置。
+//! [OUTPUT]: 按 Pi 事件更新侧栏并协调微信自连、断线退避重连、跨标签页接管与退出前并发停机。关闭前核对未发内容。
 //! [POS]: 按启动配置隔离首页状态。Windows 会话每帧重新登记输入焦点。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -578,6 +578,13 @@ pub struct HubView {
     _ui_subscriptions: Vec<Subscription>,
     _prompt_task: Task<()>,
     _open_task: Task<()>,
+    wechat_boot_attempted: bool,
+    wechat_host: Option<WeakEntity<ChatView>>,
+    wechat_reconnect_attempts: u8,
+    known_wechat_auto_connect: bool,
+    _wechat_boot_task: Task<()>,
+    _wechat_reconnect_task: Task<()>,
+    _wechat_takeover_task: Task<()>,
     /// The projects whose pi is checked before their open sessions get a
     /// fresh one.
     reloading: HashSet<PathBuf>,
@@ -643,6 +650,23 @@ impl HubView {
             if Settings::get(cx).pi_setups != this.known_setups {
                 this.setups_changed(cx);
                 this.follow_pi_scope(cx);
+            }
+            let want_wechat = Settings::get(cx).wechat_auto_connect;
+            if want_wechat != this.known_wechat_auto_connect {
+                this.known_wechat_auto_connect = want_wechat;
+                if want_wechat {
+                    this.wechat_boot_attempted = false;
+                    let keys: Vec<SetupKey> = this.setups.keys().cloned().collect();
+                    for key in keys {
+                        this.maybe_autostart_wechat(&key, cx);
+                    }
+                } else {
+                    this._wechat_boot_task = Task::ready(());
+                    this._wechat_reconnect_task = Task::ready(());
+                    for open in this.open_chats() {
+                        open.update(cx, |chat, _| chat.set_wechat_auto_start(false));
+                    }
+                }
             }
             if Settings::get(cx).pi_update_reminders {
                 for key in this.setups.keys().cloned().collect::<Vec<_>>() {
@@ -770,7 +794,8 @@ impl HubView {
         ];
         let state_save = crate::storage::PendingSave::default();
         let final_save = state_save.clone();
-        cx.on_app_quit(move |_, _| {
+        cx.on_app_quit(move |this, cx| {
+            this.shutdown_open_chats(cx);
             if let Err(error) = final_save.flush() {
                 eprintln!("iqpi: saving workspace failed: {error}");
             }
@@ -832,6 +857,13 @@ impl HubView {
             _ui_subscriptions: ui_subscriptions,
             _prompt_task: Task::ready(()),
             _open_task: Task::ready(()),
+            wechat_boot_attempted: false,
+            wechat_host: None,
+            wechat_reconnect_attempts: 0,
+            known_wechat_auto_connect: Settings::get(cx).wechat_auto_connect,
+            _wechat_boot_task: Task::ready(()),
+            _wechat_reconnect_task: Task::ready(()),
+            _wechat_takeover_task: Task::ready(()),
             reloading: HashSet::new(),
             state_save,
             _save_task: Task::ready(()),
@@ -892,6 +924,16 @@ impl HubView {
             .iter()
             .flat_map(|entry| entry.chats.iter().map(|chat| chat.view.clone()))
             .collect()
+    }
+
+    /// 退出前同步关闭所有活跃 Pi 子进程写端并等待收尾，避免外部通道扩展（如微信）残留 `.mutex` 死锁或孤儿进程。
+    pub(in crate::hub) fn shutdown_open_chats(&mut self, cx: &mut Context<Self>) {
+        let processes: Vec<_> = self
+            .open_chats()
+            .into_iter()
+            .filter_map(|chat| chat.update(cx, |view, _| view.take_process_for_shutdown()))
+            .collect();
+        crate::jsonl::JsonlProcess::shutdown_all(processes, std::time::Duration::from_secs(6));
     }
 
     // The pi of each setup.
@@ -1196,6 +1238,7 @@ impl HubView {
                             if this.viewed_setup(cx) == key {
                                 this.poll_visible_profile(cx);
                             }
+                            this.maybe_autostart_wechat(&key, cx);
                         }
                         Err(error) => {
                             eprintln!("iqpi: {error}");
@@ -1338,6 +1381,14 @@ impl HubView {
                 .is_some_and(|weak| weak.entity_id() == id)
             {
                 self.last_notified_chat = None;
+            }
+            if self
+                .wechat_host
+                .as_ref()
+                .is_some_and(|weak| weak.entity_id() == id)
+            {
+                self.wechat_host = None;
+                self._wechat_reconnect_task = Task::ready(());
             }
             let handle = chat.view.read(cx).handle().to_string();
             self.plugins
@@ -2144,6 +2195,7 @@ impl HubView {
     fn on_chat_event(&mut self, chat: Entity<ChatView>, event: &ChatEvent, cx: &mut Context<Self>) {
         match event {
             ChatEvent::Changed | ChatEvent::Submitted => {
+                self.sync_wechat_host(&chat, cx);
                 self.update_sidebar(&chat, event, cx);
                 self.resume_updated_chat(&chat, cx);
                 self.report_session_state(&chat, cx);
@@ -2226,6 +2278,7 @@ impl HubView {
                 }
             }
             ChatEvent::Settled => {
+                self.sync_wechat_host(&chat, cx);
                 self.update_sidebar(&chat, event, cx);
                 self.resume_updated_chat(&chat, cx);
                 let activity = chat.read(cx).session_activity();
@@ -2269,6 +2322,303 @@ impl HubView {
                     self.refresh_files(cx);
                 }
             }
+            ChatEvent::WechatCommand { command } => {
+                self.run_wechat_command(chat, command.clone(), cx);
+            }
+            ChatEvent::WechatStopped => {
+                self.stop_wechat_host(&chat, cx);
+            }
+            ChatEvent::ProcessExited => {
+                self.schedule_wechat_reconnect(chat, cx);
+            }
+        }
+    }
+
+    fn has_any_wechat_active(&self, cx: &App) -> bool {
+        self.open_chats()
+            .into_iter()
+            .any(|chat| chat.read(cx).has_wechat_active())
+    }
+
+    fn workspace_for_wechat(&self, saved: Option<&str>) -> Option<PathBuf> {
+        if let Some(saved) = saved.map(str::trim).filter(|s| !s.is_empty()) {
+            #[cfg(target_os = "windows")]
+            let normalize = |p: &Path| {
+                p.to_string_lossy()
+                    .replace('/', "\\")
+                    .trim_end_matches('\\')
+                    .to_ascii_lowercase()
+            };
+            if let Some(found) = self.workspaces.iter().find(|entry| {
+                #[cfg(target_os = "windows")]
+                {
+                    normalize(&entry.path) == normalize(Path::new(saved))
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    entry.path == Path::new(saved)
+                }
+            }) {
+                return Some(found.path.clone());
+            }
+        }
+        self.workspaces.first().map(|entry| entry.path.clone())
+    }
+
+    fn sync_wechat_host(&mut self, chat: &Entity<ChatView>, cx: &mut Context<Self>) {
+        if !chat.read(cx).has_wechat_active() {
+            return;
+        }
+        self.wechat_host = Some(chat.downgrade());
+        self.wechat_reconnect_attempts = 0;
+        let ws = chat.read(cx).workspace().to_string_lossy().into_owned();
+        if Settings::get(cx).wechat_workspace.as_deref() != Some(ws.as_str()) {
+            settings::set(cx, "wechat_workspace", json!(ws));
+        }
+    }
+
+    fn maybe_autostart_wechat(&mut self, ready_key: &SetupKey, cx: &mut Context<Self>) {
+        if !Settings::get(cx).wechat_auto_connect
+            || self.wechat_boot_attempted
+            || self.has_any_wechat_active(cx)
+        {
+            return;
+        }
+        let saved_ws = Settings::get(cx).wechat_workspace.clone();
+        let Some(workspace) = self.workspace_for_wechat(saved_ws.as_deref()) else {
+            return;
+        };
+        let ws_key = self.setup_key(&workspace, cx);
+        if &ws_key != ready_key {
+            return;
+        }
+        let InstallationState::Ready(installation) = self.installation_of(&ws_key) else {
+            return;
+        };
+        let installation = installation.clone();
+        let Some(agent_dir) = installation
+            .launch
+            .agent_directory()
+            .or_else(|| sessions::home_directory().map(|h| h.join(".pi").join("agent")))
+        else {
+            return;
+        };
+        self.wechat_boot_attempted = true;
+        let keep = self.sidebar.keep_visible();
+        self._wechat_boot_task = cx.spawn(async move |this, cx| {
+            let latest = cx
+                .background_spawn(async move {
+                    if !crate::wechat_guard::has_credentials(&agent_dir) {
+                        return None;
+                    }
+                    let _ = crate::wechat_guard::heal_stale_locks(&agent_dir);
+                    let (list, _) = sessions::sidebar_sessions(&workspace, 1, &keep, Vec::new());
+                    Some((workspace, list.into_iter().next().map(|s| s.path)))
+                })
+                .await;
+            let Some((workspace, session)) = latest else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if !Settings::get(cx).wechat_auto_connect
+                    || this.wechat_host.is_some()
+                    || this.has_any_wechat_active(cx)
+                {
+                    return;
+                }
+                if let Some(existing) = this
+                    .entry_mut(&workspace)
+                    .and_then(|e| e.chats.first().map(|c| c.view.clone()))
+                {
+                    existing.update(cx, |chat, _| {
+                        if chat.has_slash_command("wechat") {
+                            if !chat.has_wechat_active() {
+                                let _ = chat.send_extension_command("/wechat start");
+                            }
+                        } else {
+                            chat.set_wechat_auto_start(true);
+                        }
+                    });
+                    this.wechat_host = Some(existing.downgrade());
+                    cx.notify();
+                    return;
+                }
+                let activate =
+                    this.active_chat.is_none() && !this.showing_settings() && !this.search_open;
+                if let Some(view) = this.start_chat_with(&workspace, session, activate, cx) {
+                    view.update(cx, |chat, _| chat.set_wechat_auto_start(true));
+                    this.wechat_host = Some(view.downgrade());
+                }
+            });
+        });
+    }
+
+    fn schedule_wechat_reconnect(&mut self, chat: Entity<ChatView>, cx: &mut Context<Self>) {
+        if !Settings::get(cx).wechat_auto_connect
+            || self
+                .wechat_host
+                .as_ref()
+                .is_none_or(|weak| weak.entity_id() != chat.entity_id())
+            || chat.read(cx).wechat_session_expired()
+        {
+            return;
+        }
+        const BACKOFF_SECS: [u64; 5] = [5, 15, 30, 60, 60];
+        let idx = usize::from(self.wechat_reconnect_attempts);
+        let Some(&delay_secs) = BACKOFF_SECS.get(idx) else {
+            return;
+        };
+        self.wechat_reconnect_attempts += 1;
+        let Some(agent_dir) = chat.read(cx).agent_directory() else {
+            return;
+        };
+        let key = self.setup_key(chat.read(cx).workspace(), cx);
+        let InstallationState::Ready(installation) = self.installation_of(&key) else {
+            return;
+        };
+        let installation = installation.clone();
+        self.notice = Some((t!("hub-wechat-reconnecting"), Color::Default));
+        cx.notify();
+        self._wechat_reconnect_task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(delay_secs))
+                .await;
+            cx.background_spawn(async move {
+                let _ = crate::wechat_guard::heal_stale_locks(&agent_dir);
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                if !Settings::get(cx).wechat_auto_connect
+                    || this.has_any_wechat_active(cx)
+                    || this
+                        .wechat_host
+                        .as_ref()
+                        .is_none_or(|w| w.entity_id() != chat.entity_id())
+                {
+                    return;
+                }
+                let still_open = this.open_chats().iter().any(|open| open == &chat);
+                if !still_open {
+                    return;
+                }
+                chat.update(cx, |view, cx| {
+                    if !view.wechat_session_expired() {
+                        view.set_wechat_auto_start(true);
+                        view.restart(installation.clone(), cx);
+                    }
+                });
+                cx.notify();
+            });
+        });
+    }
+
+    fn stop_wechat_host(&mut self, chat: &Entity<ChatView>, cx: &mut Context<Self>) {
+        chat.update(cx, |view, _| view.set_wechat_auto_start(false));
+        if self
+            .wechat_host
+            .as_ref()
+            .is_some_and(|weak| weak.entity_id() == chat.entity_id())
+        {
+            self.wechat_host = None;
+            self.wechat_reconnect_attempts = 0;
+            self._wechat_reconnect_task = Task::ready(());
+            self._wechat_boot_task = Task::ready(());
+        }
+    }
+
+    fn run_wechat_command(
+        &mut self,
+        chat: Entity<ChatView>,
+        command: String,
+        cx: &mut Context<Self>,
+    ) {
+        let mut tokens = command.split_whitespace();
+        let is_start_or_login =
+            tokens.next() == Some("/wechat") && matches!(tokens.next(), Some("start" | "login"));
+        if !is_start_or_login {
+            chat.update(cx, |view, cx| {
+                let _ = view.send_extension_command(&command);
+                cx.notify();
+            });
+            return;
+        }
+        // 手动触发启动/登录时取消任何滞留重连或开机自启任务，防止中途重连杀掉新会话。
+        self._wechat_reconnect_task = Task::ready(());
+        self._wechat_boot_task = Task::ready(());
+        self.wechat_reconnect_attempts = 0;
+        for open in self.open_chats() {
+            if open != chat {
+                open.update(cx, |view, _| view.set_wechat_auto_start(false));
+            }
+        }
+        let other = self
+            .open_chats()
+            .into_iter()
+            .find(|open| open != &chat && open.read(cx).has_wechat_active());
+        let Some(agent_dir) = chat.read(cx).agent_directory() else {
+            chat.update(cx, |view, cx| {
+                let _ = view.send_extension_command(&command);
+                cx.notify();
+            });
+            return;
+        };
+        if let Some(old_chat) = other {
+            self.notice = Some((t!("hub-wechat-taking-over"), Color::Default));
+            self.wechat_host = Some(chat.downgrade());
+            old_chat.update(cx, |view, cx| {
+                view.set_wechat_auto_start(false);
+                let _ = view.send_extension_command("/wechat stop");
+                cx.notify();
+            });
+            cx.notify();
+            self._wechat_takeover_task = cx.spawn(async move |this, cx| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+                while std::time::Instant::now() < deadline {
+                    let old_still_active = this
+                        .update(cx, |_, cx| old_chat.read(cx).has_wechat_active())
+                        .unwrap_or(false);
+                    let lock_free = {
+                        let dir = agent_dir.clone();
+                        cx.background_spawn(async move { crate::wechat_guard::is_lock_free(&dir) })
+                            .await
+                    };
+                    if !old_still_active && lock_free {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(150))
+                        .await;
+                }
+                cx.background_spawn(async move {
+                    let _ = crate::wechat_guard::heal_stale_locks(&agent_dir);
+                })
+                .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.open_chats().iter().any(|open| open == &chat) {
+                        chat.update(cx, |view, cx| {
+                            let _ = view.send_extension_command(&command);
+                            cx.notify();
+                        });
+                        this.wechat_host = Some(chat.downgrade());
+                    }
+                });
+            });
+        } else {
+            self.wechat_host = Some(chat.downgrade());
+            self._wechat_takeover_task = cx.spawn(async move |this, cx| {
+                cx.background_spawn(async move {
+                    let _ = crate::wechat_guard::heal_stale_locks(&agent_dir);
+                })
+                .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.open_chats().iter().any(|open| open == &chat) {
+                        chat.update(cx, |view, cx| {
+                            let _ = view.send_extension_command(&command);
+                            cx.notify();
+                        });
+                    }
+                });
+            });
         }
     }
 
@@ -3022,6 +3372,14 @@ impl HubView {
             .is_some_and(|weak| weak.entity_id() == id)
         {
             self.last_notified_chat = None;
+        }
+        if self
+            .wechat_host
+            .as_ref()
+            .is_some_and(|weak| weak.entity_id() == id)
+        {
+            self.wechat_host = None;
+            self._wechat_reconnect_task = Task::ready(());
         }
         let entry = &mut self.workspaces[index];
         let position = entry.chats.iter().position(|chat| &chat.view == view);

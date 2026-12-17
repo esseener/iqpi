@@ -1,5 +1,5 @@
 //! [INPUT]: HubView、主题、项目的 Pi 配置、壁纸滑轨状态和各分类渲染器。
-//! [OUTPUT]: 提供分类切换及壳内的助理口吻、外观、Windows 托盘开关和语言控件。
+//! [OUTPUT]: 提供分类切换及壳内的助理口吻、外观、Windows 托盘/通知/自启、微信随软保活开关和语言控件。
 //! [POS]: 每次只构建当前分类，保持会话原位。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -819,6 +819,22 @@ impl HubView {
                 autostart_control,
             ));
         }
+        out.push(row(
+            t!("settings-wechat-auto-connect").into(),
+            t!("settings-wechat-auto-connect-about").into(),
+            segmented(
+                "wechat_auto_connect",
+                vec![
+                    (json!(true), t!("wallpaper-on"), current.wechat_auto_connect),
+                    (
+                        json!(false),
+                        t!("wallpaper-off"),
+                        !current.wechat_auto_connect,
+                    ),
+                ],
+                cx,
+            ),
+        ));
         out
     }
 

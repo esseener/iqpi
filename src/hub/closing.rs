@@ -1,5 +1,5 @@
 //! [INPUT]: 打开的 Pi 会话、未发送内容、窗口退出事件、更新重启请求与主题确认框。
-//! [OUTPUT]: 关闭会话、移除项目、退出窗口和重启更新前统一提示；Windows 开启托盘关闭隐藏且托盘存活时先隐藏窗口。
+//! [OUTPUT]: 关闭会话、移除项目、退出窗口和重启更新前统一提示并在真退出前并发停机全部活跃 Pi 子进程；Windows 开启托盘关闭隐藏且托盘存活时先隐藏窗口。
 //! [POS]: 只决定是否可以关闭或重启。HubView 与 AutoUpdater 负责执行释放和切换。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -116,8 +116,14 @@ impl HubView {
                     crate::settings::CloseBehavior::Quit => {}
                 }
             }
-            hub.update(cx, |hub, cx| hub.can_close_now(&Target::Quit, window, cx))
-                .unwrap_or(true)
+            hub.update(cx, |hub, cx| {
+                let can = hub.can_close_now(&Target::Quit, window, cx);
+                if can {
+                    hub.shutdown_open_chats(cx);
+                }
+                can
+            })
+            .unwrap_or(true)
         });
     }
 
@@ -274,8 +280,12 @@ impl HubView {
                 }
             }
             Target::Project(path) => self.remove_workspace(&path, cx),
-            Target::Quit => cx.quit(),
+            Target::Quit => {
+                self.shutdown_open_chats(cx);
+                cx.quit();
+            }
             Target::RestartToUpdate => {
+                self.shutdown_open_chats(cx);
                 crate::updater::AutoUpdater::global(cx)
                     .update(cx, |updater, cx| updater.restart_to_update(cx));
             }

@@ -1,5 +1,5 @@
-//! [INPUT]: JSONC 文件、Pi 更新提醒偏好、主题、语言和壁纸覆盖状态。
-//! [OUTPUT]: 更新全局设置。回复口吻在下一次启动会话时生效。
+//! [INPUT]: JSONC 文件、Pi 更新提醒偏好、主题、语言、微信保活开关与上次工作区和壁纸覆盖状态。
+//! [OUTPUT]: 更新全局设置（含 `wechat_auto_connect` 与 `wechat_workspace`）。回复口吻在下一次启动会话时生效。
 //! [POS]: 转换配置文件与 GPUI 应用状态。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -67,6 +67,8 @@ const DEFAULT_FILE: &str = r#"// iqpi settings.
   // "app_update_mirror": "https://ghfast.top",
   // 后台非活跃会话空闲 N 分钟后自动释放 Pi 子进程以节省内存（0 为关闭，默认 10 分钟）。
   "idle_hibernate_minutes": 10,
+  // 随 iqpi 自动恢复并保持已登录微信在线（启动清理僵死锁、免休眠保护、异常重连并在退出时同步关闭）。
+  "wechat_auto_connect": true,
 
   // pi setups: a pi of its own for some projects, for example one agent
   // folder (accounts, settings, extensions) per Claude subscription. A
@@ -153,6 +155,10 @@ pub struct Settings {
     pub app_update_mirror: Option<String>,
     /// 后台空闲会话自动休眠分钟数（0 表示关闭，上限 240 分钟）。
     pub idle_hibernate_minutes: u64,
+    /// 启动 iqpi 时自动清理陈旧锁并恢复已登录的微信桥接，保持免休眠与崩溃重连。
+    pub wechat_auto_connect: bool,
+    /// 上次承载微信桥接的工作区路径，用于重启后自动续接其最新会话。
+    pub wechat_workspace: Option<String>,
     pub ui_font_family: SharedString,
     pub agent_font_size: f32,
     /// Widest the transcript column gets; `None` is the whole window.
@@ -184,6 +190,8 @@ impl Default for Settings {
             wake_hotkey: None,
             app_update_mirror: None,
             idle_hibernate_minutes: 10,
+            wechat_auto_connect: true,
+            wechat_workspace: None,
             ui_font_family: ".SystemUIFont".into(),
             agent_font_size: 14.,
             content_max_width: Some(DEFAULT_CONTENT_WIDTH),
@@ -280,6 +288,14 @@ impl Settings {
                 .as_u64()
                 .map(|minutes| minutes.min(240))
                 .unwrap_or(defaults.idle_hibernate_minutes),
+            wechat_auto_connect: value["wechat_auto_connect"]
+                .as_bool()
+                .unwrap_or(defaults.wechat_auto_connect),
+            wechat_workspace: value["wechat_workspace"]
+                .as_str()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(str::to_string),
             ui_font_family: text("ui_font_family", defaults.ui_font_family),
             agent_font_size: size("agent_font_size", defaults.agent_font_size),
             content_max_width: match &value["content_max_width"] {
@@ -1289,6 +1305,21 @@ mod tests {
                 name: "Code Review".into(),
                 content: "Review for bugs and edge cases.".into(),
             }]
+        );
+    }
+
+    #[test]
+    fn wechat_settings_default_enabled_and_trim_workspace() {
+        assert!(Settings::default().wechat_auto_connect);
+        assert_eq!(Settings::default().wechat_workspace, None);
+        let parsed = parse(r#"{"wechat_auto_connect": false, "wechat_workspace": "  "}"#).unwrap();
+        assert!(!parsed.wechat_auto_connect);
+        assert_eq!(parsed.wechat_workspace, None);
+        let with_ws = parse(r#"{"wechat_workspace": " D:\\iqpi\\日常助理 "}"#).unwrap();
+        assert!(with_ws.wechat_auto_connect);
+        assert_eq!(
+            with_ws.wechat_workspace.as_deref(),
+            Some(r"D:\iqpi\日常助理")
         );
     }
 }

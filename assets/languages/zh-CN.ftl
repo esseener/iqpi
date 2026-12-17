@@ -1653,6 +1653,10 @@ settings-autostart-portable-only = 仅正式便携版可执行此设置
 toast-autostart-enabled = 已开启 Windows 开机自启
 toast-autostart-disabled = 已关闭 Windows 开机自启
 toast-autostart-failed = 更新开机自启失败：{ $error }
+settings-wechat-auto-connect = 随 iqpi 自动保持微信在线
+settings-wechat-auto-connect-about = 软件启动或开机自启时自动清理陈旧锁并连接上次微信工作区，后台永不休眠，异常掉线自动重连，软件退出时同步优雅断开。
+hub-wechat-reconnecting = 微信会话意外断开，正在自动恢复连接…
+hub-wechat-taking-over = 正在从旧会话平滑切换微信连接到当前会话…
 
 chat-export-markdown = 另存此回答为 Markdown
 chat-retry-turn = 重试本轮

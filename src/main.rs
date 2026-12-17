@@ -48,6 +48,7 @@ mod text_input;
 mod ui;
 mod updater;
 mod wallpaper;
+mod wechat_guard;
 mod window_frame;
 
 use std::path::PathBuf;

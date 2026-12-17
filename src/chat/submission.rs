@@ -1,5 +1,5 @@
 //! [INPUT]: 输入栏草稿、问答、命令、Pi 请求编号和回执。
-//! [OUTPUT]: 分流命令、编辑重发与普通提交。发出提问时通知侧栏。拒收时恢复图文草稿。
+//! [OUTPUT]: 分流命令（含 `/wechat start|login` 接管转发）、编辑重发与普通提交。发出提问时通知侧栏。拒收时恢复图文草稿。
 //! [POS]: 按钮与回车共用 Pi 的 prompt.images。先校验模型，再提交或分叉。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -181,6 +181,33 @@ impl ChatView {
                 self.sync_list(before, Vec::new());
                 cx.notify();
                 return;
+            }
+            if name == "wechat" && self.has_slash_command("wechat") {
+                let sub = arguments.split_whitespace().next();
+                if matches!(sub, Some("start" | "login")) {
+                    let before = self.rows.len();
+                    if !matches!(self.connection, Connection::Ready(_)) {
+                        self.push_notice(Tone::Error, t!("chat-pi-is-not-connected"));
+                        self.sync_list(before, Vec::new());
+                        cx.notify();
+                        return;
+                    }
+                    if self.running || self.pending_prompt {
+                        self.push_notice(Tone::Warning, t!("chat-bash-wait"));
+                        self.sync_list(before, Vec::new());
+                        cx.notify();
+                        return;
+                    }
+                    self.composer.update(cx, |composer, cx| composer.clear(cx));
+                    cx.emit(ChatEvent::WechatCommand {
+                        command: message.to_owned(),
+                    });
+                    cx.notify();
+                    return;
+                }
+                if matches!(sub, Some("stop" | "logout")) {
+                    cx.emit(ChatEvent::WechatStopped);
+                }
             }
             let preserve = !arguments.is_empty()
                 && (slash::terminal_only(&self.slash_commands, name)

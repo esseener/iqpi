@@ -1,6 +1,6 @@
 //! [INPUT]: Pi 和插件进程的标准输入、输出及错误流。
-//! [OUTPUT]: 提供带背压的 JSONL 通道、退出通知和独占交接前的停止确认。
-//! [POS]: 隔离阻塞读写，关闭会话时回收子进程。
+//! [OUTPUT]: 提供带背压的 JSONL 通道、退出通知、独占交接停等，以及退出前并发优雅停机 `shutdown_all`。
+//! [POS]: 隔离阻塞读写，关闭会话或退出应用时协同回收子进程并保护外部扩展收尾落盘。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 //! Child processes that speak line-delimited JSON over stdio: pi in RPC mode
@@ -28,7 +28,7 @@ const STDERR_LINE_BYTES: usize = 4096;
 const REUSABLE_RECORD_BYTES: usize = 256 * 1024;
 // 聊天页最多显示 300 个字符。多留一个完整字符用于判断截断。
 const MALFORMED_PREVIEW_BYTES: usize = (300 + 1) * 4;
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(8);
 
 /// What the reader threads deliver to the UI.
 pub enum JsonlMessage {
@@ -47,6 +47,7 @@ pub enum JsonlMessage {
 pub struct JsonlProcess {
     commands: Option<std_mpsc::Sender<String>>,
     child: Arc<Mutex<Child>>,
+    shutdown_completed: bool,
 }
 
 impl JsonlProcess {
@@ -82,9 +83,54 @@ impl JsonlProcess {
             Self {
                 commands: Some(commands),
                 child,
+                shutdown_completed: false,
             },
             receiver,
         ))
+    }
+
+    /// 关闭写端触发子进程走正常退出收尾，不阻塞等待。
+    pub fn begin_shutdown(&mut self) {
+        self.commands.take();
+    }
+
+    /// 检查子进程是否已结束（锁出错视为已无可管理进程）。
+    pub fn try_exited(&self) -> bool {
+        self.child
+            .lock()
+            .map(|mut child| matches!(child.try_wait(), Ok(Some(_))))
+            .unwrap_or(true)
+    }
+
+    /// 在优雅宽限超时后强杀残留子进程树。
+    pub fn force_kill(&mut self) {
+        if let Ok(mut child) = self.child.lock()
+            && let Err(error) = crate::platform::kill_process_tree(&mut child)
+        {
+            eprintln!("iqpi: failed to stop a child process: {error}");
+        }
+        self.shutdown_completed = true;
+    }
+
+    /// 并发关停一批子进程：先同时关闭各自 stdin 让外部扩展同步收尾，超时再强杀残留进程。
+    pub fn shutdown_all(mut processes: Vec<Self>, grace: Duration) {
+        if processes.is_empty() {
+            return;
+        }
+        for process in &mut processes {
+            process.begin_shutdown();
+        }
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline && processes.iter().any(|p| !p.try_exited()) {
+            thread::sleep(Duration::from_millis(40));
+        }
+        for process in &mut processes {
+            if !process.try_exited() {
+                process.force_kill();
+            } else {
+                process.shutdown_completed = true;
+            }
+        }
     }
 
     /// 交给原生终端前，须确认旧进程已停止，防止两个写入者共用会话。
@@ -123,6 +169,9 @@ impl JsonlProcess {
 impl Drop for JsonlProcess {
     fn drop(&mut self) {
         self.commands.take();
+        if self.shutdown_completed {
+            return;
+        }
         let child = self.child.clone();
         thread::spawn(move || {
             let deadline = Instant::now() + SHUTDOWN_GRACE;
@@ -317,5 +366,29 @@ mod tests {
         child.lock().unwrap().kill().unwrap();
         assert!(start.elapsed() < Duration::from_secs(2));
         assert!(waiter.join().unwrap().is_some());
+    }
+
+    #[test]
+    fn shutdown_all_drains_cleanly_without_blocking() {
+        const CHILD: &str = "IQPI_TEST_SHUTDOWN_ALL";
+        if std::env::var_os(CHILD).is_some() {
+            let mut line = String::new();
+            let _ = std::io::stdin().read_to_string(&mut line);
+            return;
+        }
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args([
+            "--exact",
+            "jsonl::tests::shutdown_all_drains_cleanly_without_blocking",
+        ]);
+        command
+            .env(CHILD, "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        crate::platform::hide_console(&mut command);
+        let (proc1, _rx1) = JsonlProcess::spawn(&mut command).unwrap();
+        let start = Instant::now();
+        JsonlProcess::shutdown_all(vec![proc1], Duration::from_secs(3));
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
 }

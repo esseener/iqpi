@@ -1726,6 +1726,10 @@ settings-autostart-portable-only = Доступно лише для портат
 toast-autostart-enabled = Автозапуск Windows увімкнено
 toast-autostart-disabled = Автозапуск Windows вимкнено
 toast-autostart-failed = Не вдалося змінити автозапуск: { $error }
+settings-wechat-auto-connect = Підтримувати зв’язок WeChat з iqpi
+settings-wechat-auto-connect-about = Очищати завислі блокування під час запуску, блокувати сплячий режим для моста, перепідключатися після збою та коректно відключатися при виході.
+hub-wechat-reconnecting = Сесія моста WeChat несподівано завершилася; перепідключення…
+hub-wechat-taking-over = Перемикання підключення WeChat зі старої вкладки на поточну сесію…
 
 chat-export-markdown = Зберегти відповідь як Markdown
 chat-retry-turn = Повторити

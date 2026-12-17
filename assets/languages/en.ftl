@@ -1724,6 +1724,10 @@ settings-autostart-portable-only = Only available when running from an installed
 toast-autostart-enabled = Enabled Windows startup launch
 toast-autostart-disabled = Disabled Windows startup launch
 toast-autostart-failed = Could not update startup setting: { $error }
+settings-wechat-auto-connect = Keep WeChat connected with iqpi
+settings-wechat-auto-connect-about = Auto-clean stale locks on launch, prevent idle hibernation while bridged, auto-reconnect on crash, and disconnect cleanly on quit.
+hub-wechat-reconnecting = WeChat bridge session exited unexpectedly; reconnecting...
+hub-wechat-taking-over = Moving WeChat bridge from the previous tab to this session...
 
 chat-export-markdown = Save answer as Markdown
 chat-retry-turn = Retry
