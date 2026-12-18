@@ -49,6 +49,7 @@ mod ui;
 mod updater;
 mod wallpaper;
 mod wechat_guard;
+mod weixin_bridge;
 mod window_frame;
 
 use std::path::PathBuf;

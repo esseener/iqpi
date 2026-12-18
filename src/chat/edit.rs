@@ -1,5 +1,5 @@
 //! [INPUT]: 会话正文、输入栏独立草稿和 Pi 活动分支回执。
-//! [OUTPUT]: 编辑、取消和从选中消息重发。分叉后按新分支回放消息与提醒。区分原图和新增图片。
+//! [OUTPUT]: 编辑、取消和从选中消息重发。分叉后按新分支回放消息与提醒。区分原图和新增图片。微信专用标签禁止编辑与重新生成。
 //! [POS]: 确认发送前不改变会话。按请求编号匹配查找、分叉和回放三个阶段。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -121,7 +121,8 @@ impl ChatView {
 
     /// 重新生成不依赖输入法状态：拼音未上屏时按钮也保持可见和可点。
     pub(super) fn can_regenerate_message(&self, row: usize) -> bool {
-        self.can_modify_session()
+        !self.is_weixin_bridge_tab()
+            && self.can_modify_session()
             && self.received_state
             && self.session_file.is_some()
             && matches!(self.connection, Connection::Ready(_))
@@ -131,7 +132,8 @@ impl ChatView {
     }
 
     pub(super) fn can_edit_message(&self, row: usize, cx: &App) -> bool {
-        self.can_modify_session()
+        !self.is_weixin_bridge_tab()
+            && self.can_modify_session()
             && self.received_state
             && self.session_file.is_some()
             && matches!(self.connection, Connection::Ready(_))

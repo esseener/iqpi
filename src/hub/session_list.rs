@@ -1,5 +1,5 @@
 //! [INPUT]: 项目会话索引、活动 Pi 视图、分区偏好和外部拖入的文件。
-//! [OUTPUT]: 生成分组行、组内新建、状态标记、多选与重排目标和加载更多入口。
+//! [OUTPUT]: 生成分组行、组内新建、状态标记、多选与重排目标和加载更多入口。微信专用标签不可重排或拖放。
 //! [POS]: 只构造当前展开的行。点击与拖入都通过 HubView 的会话占用检查。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -351,6 +351,7 @@ impl HubView {
         cx: &mut Context<Self>,
     ) {
         if target == Some(drag.file.as_path())
+            || crate::weixin_bridge::is_bridge_session_path(&drag.file)
             || !matches!(lane, Lane::Pinned | Lane::Active | Lane::Settled)
         {
             return;
@@ -463,6 +464,14 @@ impl HubView {
             .map(|renaming| renaming.input.clone());
 
         let editable = renaming.is_none();
+        let mirror = row
+            .open_chat
+            .as_ref()
+            .is_some_and(|v| v.read(cx).is_weixin_bridge_tab())
+            || row
+                .file
+                .as_deref()
+                .is_some_and(crate::weixin_bridge::is_bridge_session_path);
         let on_click = {
             let row = row.clone();
             cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -472,7 +481,15 @@ impl HubView {
                 if row.mark.lane == Lane::Archived {
                     this.open_session_menu(row.clone(), window.mouse_position(), cx);
                 } else if event.click_count() >= 2 {
-                    this.start_rename(row.clone(), window, cx);
+                    if mirror {
+                        if let Some(view) = &row.open_chat {
+                            this.activate(view.clone(), cx);
+                        } else if let Some(file) = &row.file {
+                            this.open_session(&row.workspace, file.clone(), cx);
+                        }
+                    } else {
+                        this.start_rename(row.clone(), window, cx);
+                    }
                 } else if let Some(view) = &row.open_chat {
                     this.activate(view.clone(), cx);
                 } else if let Some(file) = &row.file {
@@ -629,7 +646,7 @@ impl HubView {
         let background = cx.theme().colors.ghost_element_selected;
         let drop_row = row.clone();
         let target = row.clone();
-        let can_reorder = editable && row.mark.lane != Lane::Archived;
+        let can_reorder = editable && !mirror && row.mark.lane != Lane::Archived;
         div()
             .id(ElementId::Name(format!("session-target:{}", row.id).into()))
             .rounded(px(7.))

@@ -1,154 +1,76 @@
-//! [INPUT]: Pi RPC 模型列表、当前模型与键盘输入。
-//! [OUTPUT]: 模型列表、上下文容量、缓存读取单价和明确声明的图片输入能力。
+//! [INPUT]: `model_catalog` 可选模型目录、当前模型/思考档位与键盘输入。
+//! [OUTPUT]: 渲染虚拟化模型选择器浮层、思考档位开关与底部模型胶囊按钮；微信专用标签通过 `ChatEvent` 走本地 IPC 控制。
 //! [POS]: 列表和超时绑定至请求编号。手动重读配置由 model_sync 执行。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
-use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, Context, Corner, ElementId, Entity, Focusable, MouseButton, ScrollStrategy,
-    SharedString, Subscription, Task, UniformListScrollHandle, Window, anchored, deferred, div, px,
+    SharedString, Subscription, UniformListScrollHandle, Window, anchored, deferred, div, px,
 };
 use serde_json::{Value, json};
 
 use super::{
-    ChatEvent, ChatView, Connection, DismissModelPicker, FollowUp, MODEL_PICKER_CONTEXT,
-    PICKER_REOPEN_GUARD, Submit, ToggleModelPicker, Tone, format_tokens,
+    Catalog, ChatEvent, ChatView, Connection, DismissModelPicker, FollowUp, MODEL_PICKER_CONTEXT,
+    ModelInfo, PICKER_REOPEN_GUARD, Submit, ToggleModelPicker, Tone, format_tokens,
 };
 use crate::text_input::{self, TextInput};
 use crate::ui::prelude::*;
 
 const MODEL_ROW_HEIGHT: f32 = 28.;
 
-#[derive(Clone, PartialEq)]
-pub(super) struct ModelInfo {
-    pub(super) provider: SharedString,
-    pub(super) id: SharedString,
-    pub(super) name: SharedString,
-    pub(super) context_window: Option<u64>,
-    pub(super) accepts_images: Option<bool>,
-    pub(super) cache_read_per_million: Option<f64>,
-    search_key: String,
-}
-
-impl ModelInfo {
-    pub(super) fn from_value(value: &Value) -> Option<Self> {
-        let provider = value["provider"].as_str()?;
-        let id = value["id"].as_str()?;
-        let name = value["name"].as_str().unwrap_or(id);
-        let search_key = format!("{name} {id} {provider}").to_lowercase();
-        Some(Self {
-            provider: SharedString::from(provider.to_string()),
-            id: SharedString::from(id.to_string()),
-            name: SharedString::from(name.to_string()),
-            context_window: value["contextWindow"].as_u64(),
-            cache_read_per_million: value["cost"]["cacheRead"].as_f64(),
-            accepts_images: value["input"]
-                .as_array()
-                .filter(|inputs| !inputs.is_empty() && inputs.iter().all(Value::is_string))
-                .map(|inputs| inputs.iter().any(|kind| kind == "image")),
-            search_key,
-        })
-    }
-
-    pub(super) fn matches(&self, words: &[&str]) -> bool {
-        if words.is_empty() {
-            return true;
-        }
-        words.iter().all(|word| self.search_key.contains(word))
-    }
-}
-
 pub(super) struct ModelPicker {
     filter: Entity<TextInput>,
-    highlighted: usize,
+    pub(super) highlighted: usize,
     thinking_expanded: bool,
     scroll: UniformListScrollHandle,
-    scroll_to_highlight: std::cell::Cell<bool>,
+    pub(super) scroll_to_highlight: std::cell::Cell<bool>,
     _filter_subscription: Subscription,
 }
 
-#[derive(Default)]
-pub(super) enum Catalog {
-    #[default]
-    Idle,
-    Reconnecting,
-    Loading {
-        id: String,
-        _timeout: Task<()>,
-    },
-    Ready(Vec<ModelInfo>),
-    Failed,
-}
-
-impl Catalog {
-    pub(super) fn loading(&self) -> bool {
-        matches!(self, Self::Reconnecting | Self::Loading { .. })
-    }
-
-    pub(super) fn entries(&self) -> &[ModelInfo] {
-        match self {
-            Self::Ready(models) => models,
-            _ => &[],
-        }
-    }
-
-    // 只有本次请求返回有效列表，才能移动用户正在操作的高亮项。
-    fn complete(&mut self, record: &Value) -> bool {
-        let Self::Loading { id, .. } = self else {
-            return false;
-        };
-        if record["id"].as_str().is_some_and(|reply| reply != id) {
-            return false;
-        }
-        let Some(entries) = record["data"]["models"]
-            .as_array()
-            .filter(|_| record["success"] != false)
-        else {
-            *self = Self::Failed;
-            return false;
-        };
-        let mut seen = HashSet::new();
-        let mut models: Vec<_> = entries
-            .iter()
-            .filter_map(ModelInfo::from_value)
-            .filter(|m| seen.insert((m.provider.clone(), m.id.clone())))
-            .collect();
-        if !entries.is_empty() && models.is_empty() {
-            *self = Self::Failed;
-            return false;
-        }
-        models.sort_by(|left, right| left.provider.cmp(&right.provider));
-        *self = Self::Ready(models);
-        true
-    }
-}
-
 impl ChatView {
+    fn start_model_loading(&mut self, id: String, cx: &mut Context<Self>) {
+        self.available_models = Catalog::Loading {
+            id,
+            _timeout: cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_secs(20))
+                    .await;
+                this.update(cx, |this, cx| {
+                    if this.available_models.loading() {
+                        this.available_models = Catalog::Failed;
+                        this.fill_scope(cx);
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }),
+        };
+    }
+
+    pub(super) fn request_weixin_models(&mut self, refresh: bool, cx: &mut Context<Self>) {
+        if !self.is_external_mirror() || !self.weixin_can_send() || self.available_models.loading()
+        {
+            return;
+        }
+        self.start_model_loading("weixin".into(), cx);
+        cx.emit(ChatEvent::WeixinRequestModels { refresh });
+        cx.notify();
+    }
+
     pub(super) fn request_models(&mut self, cx: &mut Context<Self>) {
         if self.available_models.loading() {
             return;
         }
-        self.available_models = match self.send(json!({"type":"get_available_models"})) {
-            Ok(id) => Catalog::Loading {
-                id,
-                _timeout: cx.spawn(async move |this, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_secs(20))
-                        .await;
-                    this.update(cx, |this, cx| {
-                        if this.available_models.loading() {
-                            this.available_models = Catalog::Failed;
-                            this.fill_scope(cx);
-                            cx.notify();
-                        }
-                    })
-                    .ok();
-                }),
-            },
-            Err(_) => Catalog::Failed,
-        };
+        if self.is_external_mirror() {
+            self.request_weixin_models(false, cx);
+            return;
+        }
+        match self.send(json!({"type":"get_available_models"})) {
+            Ok(id) => self.start_model_loading(id, cx),
+            Err(_) => self.available_models = Catalog::Failed,
+        }
         cx.notify();
     }
 
@@ -176,7 +98,8 @@ impl ChatView {
         if self
             .picker_closed_at
             .is_some_and(|closed| closed.elapsed() < PICKER_REOPEN_GUARD)
-            || !matches!(self.connection, Connection::Ready(_))
+            || !(matches!(self.connection, Connection::Ready(_))
+                || (self.is_external_mirror() && self.weixin_can_send()))
             || self.dialog.is_some()
             || self.tree.is_some()
             || self.log_viewer.is_some()
@@ -211,7 +134,9 @@ impl ChatView {
             scroll_to_highlight: std::cell::Cell::new(true),
             _filter_subscription: filter_subscription,
         });
-        if matches!(self.available_models, Catalog::Idle | Catalog::Failed) {
+        if self.is_external_mirror() {
+            self.request_weixin_models(false, cx);
+        } else if matches!(self.available_models, Catalog::Idle | Catalog::Failed) {
             self.request_models(cx);
         }
         self.poll_model_profile(cx);
@@ -252,7 +177,7 @@ impl ChatView {
             .collect()
     }
 
-    fn current_model_index(&self, cx: &App) -> Option<usize> {
+    pub(super) fn current_model_index(&self, cx: &App) -> Option<usize> {
         let current = self.model.as_ref()?;
         self.filtered_models(cx)
             .iter()
@@ -295,6 +220,15 @@ impl ChatView {
         {
             return;
         }
+        if self.is_external_mirror() {
+            self.switching_model = true;
+            cx.emit(ChatEvent::WeixinSetModel {
+                provider: model.provider.to_string(),
+                model_id: model.id.to_string(),
+            });
+            cx.notify();
+            return;
+        }
         if let Err(error) = self.send(json!({
             "type": "set_model",
             "provider": model.provider,
@@ -328,6 +262,15 @@ impl ChatView {
     pub(super) fn select_thinking_level(&mut self, level: SharedString, cx: &mut Context<Self>) {
         if let Some(picker) = &mut self.model_picker {
             picker.thinking_expanded = false;
+        }
+        if self.is_external_mirror() {
+            if self.thinking_level.as_deref() != Some(level.as_ref()) {
+                cx.emit(ChatEvent::WeixinSetThinkingLevel {
+                    level: level.to_string(),
+                });
+            }
+            cx.notify();
+            return;
         }
         if self.thinking_level.as_deref() != Some(level.as_ref()) {
             self.send_all([json!({ "type": "set_thinking_level", "level": level })]);
@@ -401,7 +344,9 @@ impl ChatView {
                     Button::new("model-retry", t!("chat-retry-models"))
                         .icon(IconName::Refresh)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if this.received_state && this.can_refresh_model_profile() {
+                            if this.is_external_mirror() {
+                                this.request_weixin_models(true, cx);
+                            } else if this.received_state && this.can_refresh_model_profile() {
                                 this.refresh_model_profile(cx);
                             } else {
                                 this.request_models(cx);
@@ -554,18 +499,28 @@ impl ChatView {
                             .color(Color::Muted),
                     )
                     .child(div().flex_1().min_w(px(0.)).child(picker.filter.clone()))
-                    .child(
+                    .child({
+                        let can_refresh = if self.is_external_mirror() {
+                            self.weixin_can_send()
+                        } else {
+                            self.received_state && self.can_refresh_model_profile()
+                        };
                         IconButton::new("picker-refresh", IconName::Refresh)
                             .size(ButtonSize::Compact)
                             .disabled(
-                                !self.received_state
+                                !can_refresh
                                     || self.available_models.loading()
-                                    || self.model_sync.pending
-                                    || !self.can_refresh_model_profile(),
+                                    || self.model_sync.pending,
                             )
                             .tooltip(Tooltip::text(self.model_refresh_tip()))
-                            .on_click(cx.listener(|this, _, _, cx| this.refresh_model_profile(cx))),
-                    )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.is_external_mirror() {
+                                    this.request_weixin_models(true, cx);
+                                } else {
+                                    this.refresh_model_profile(cx);
+                                }
+                            }))
+                    })
                     .child(
                         IconButton::new("picker-account-shortcut", IconName::Settings)
                             .size(ButtonSize::Compact)
@@ -728,57 +683,5 @@ impl ChatView {
                 )
                 .into_any_element(),
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn loading() -> Catalog {
-        Catalog::Loading {
-            id: "picker".into(),
-            _timeout: Task::ready(()),
-        }
-    }
-
-    #[test]
-    fn model_list_rejects_late_replies_and_malformed_results() {
-        let mut list = loading();
-        assert!(!list.complete(&json!({"id":"previous","success":true,"data":{"models":[]}})));
-        assert!(list.loading());
-        for bad in [
-            json!({"success":false}),
-            json!({"data":{}}),
-            json!({"data":{"models":[{}]}}),
-        ] {
-            let mut list = loading();
-            assert!(!list.complete(&bad));
-            assert!(matches!(list, Catalog::Failed));
-        }
-        let reply = json!({"id":"picker","success":true,"data":{"models":[]}});
-        assert!(list.complete(&reply));
-        assert!(!list.complete(&reply));
-        assert!(matches!(list,Catalog::Ready(models) if models.is_empty()));
-    }
-
-    #[test]
-    fn model_list_groups_providers_and_searches_both_model_names_and_ids() {
-        let mut list = loading();
-        list.complete(&json!({"id":"picker","success":true,"data":{"models":[
-            {"provider":"Z","id":"v1","name":"Example Model"},
-            {"provider":"Z","id":"v1","name":"Duplicate"},
-            {"provider":"A","id":"v3"},
-            {"provider":"A","id":"v2"}
-        ]}}));
-        assert_eq!(
-            list.entries()
-                .iter()
-                .map(|m| m.id.as_ref())
-                .collect::<Vec<_>>(),
-            ["v3", "v2", "v1"]
-        );
-        assert!(list.entries()[2].matches(&["example", "z", "v1"]));
-        assert!(!list.entries()[2].matches(&["example", "v2"]));
     }
 }

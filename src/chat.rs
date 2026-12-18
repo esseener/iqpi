@@ -1,6 +1,6 @@
-//! [INPUT]: 单个 Pi RPC 进程、编辑器、壁纸主题、wechat_guard 守卫与插件事件。
-//! [OUTPUT]: 同步会话、模型、命令、草稿、工具回执、用量提醒及微信渠道保活/静默指令与意外退出上报。向侧栏报告分叉、等待和未发内容。
-//! [POS]: 会话限制渲染缓存并阻止活跃外部渠道被空闲休眠回收。内核更新后只重启空闲会话。
+//! [INPUT]: 单个 Pi RPC 进程、编辑器、壁纸主题、wechat_guard 守卫、插件事件与原生微信桥接只读镜像。
+//! [OUTPUT]: 同步会话、模型、命令、草稿、工具回执、用量提醒及微信渠道保活/静默指令与意外退出上报；镜像模式零子进程显示实时微信会话并能通过 127.0.0.1 直连收发，阻止分叉、克隆、编辑、重命名与自动重载。
+//! [POS]: 会话限制渲染缓存并阻止活跃外部渠道被空闲休眠回收。内核更新后只重启空闲会话。镜像连接不占 Pi 进程，微信专用标签不休眠、不自动重载。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 //! One pi session: transcript, composer and its own `pi --mode rpc` process.
@@ -16,6 +16,8 @@ mod log_viewer;
 mod markdown_cache;
 mod mentions;
 mod message_actions;
+mod milestone;
+mod model_catalog;
 mod model_picker;
 mod model_sync;
 mod notices;
@@ -39,8 +41,10 @@ mod transcript;
 mod tree;
 mod usage;
 mod usage_popup;
+mod weixin_mirror;
+mod weixin_mirror_render;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -59,7 +63,8 @@ pub(crate) use action_panel::Kind as AssistantAction;
 #[cfg(test)]
 use history::history_rows;
 use markdown_cache::MarkdownCache;
-use model_picker::{Catalog, ModelInfo, ModelPicker};
+use model_catalog::{Catalog, ModelInfo};
+use model_picker::ModelPicker;
 pub use runtime::{BadgeTone, RuntimeBadge};
 
 use crate::attachments::{self, Picture};
@@ -71,8 +76,8 @@ use crate::selectable::{SelectableText, TextSelection};
 use crate::session_links::{self, KnownProjects, LinkSpec, LinkState};
 use crate::sessions;
 use crate::text_input::{self, TextInput};
-use crate::ui::AnimationTicker;
 use crate::ui::prelude::*;
+use crate::ui::{AnimationMode, AnimationTicker};
 
 actions!(
     chat,
@@ -269,6 +274,7 @@ enum Connection {
     Terminal,
     Failed(String),
     Exited(String),
+    ExternalMirror,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -318,6 +324,24 @@ pub enum ChatEvent {
     WechatStopped,
     /// Pi 子进程非主动关闭地意外退出，供主窗口判定是否自动恢复微信常驻会话。
     ProcessExited,
+    /// 微信专用标签中请求启动/停止/重启本地桥接守护进程。
+    WeixinAction(crate::weixin_bridge::BridgeAction),
+    /// 微信专用标签通过 127.0.0.1 直连发送文本与图片。
+    WeixinSend {
+        text: String,
+        images: Vec<(String, String)>,
+        sync_to_weixin: bool,
+    },
+    /// 微信专用标签请求中止当前微信桥接后台运行。
+    WeixinAbort,
+    /// 微信专用标签请求加载 `pi-weixin-bridge` 可用模型列表。
+    WeixinRequestModels { refresh: bool },
+    /// 微信专用标签请求切换后台会话模型。
+    WeixinSetModel { provider: String, model_id: String },
+    /// 微信专用标签请求切换后台思考档位。
+    WeixinSetThinkingLevel { level: String },
+    /// 微信专用标签请求重置会话并开启新对话。
+    WeixinNewSession,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -610,6 +634,8 @@ pub struct ChatView {
     _usage_tick: Task<()>,
     picker_closed_at: Option<Instant>,
     running: bool,
+    turn_started: Option<Instant>,
+    milestone_expanded: HashSet<usize>,
     rows: Vec<Row>,
     timeline: timeline::Timeline,
     copied: Option<message_actions::Copied>,
@@ -659,6 +685,8 @@ pub struct ChatView {
     prompt_fields: Vec<plugin_prompt::PromptField>,
     /// Move focus to the newest prompt on the next render.
     focus_prompt: bool,
+    /// Read-only/loopback-backed mirror of the native pi-weixin-bridge session.
+    weixin_mirror: Option<weixin_mirror::WeixinMirrorState>,
 }
 
 impl EventEmitter<ChatEvent> for ChatView {}
@@ -670,6 +698,62 @@ impl ChatView {
         session_file: Option<PathBuf>,
         installation: Installation,
         plugins: Entity<PluginRegistry>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::create(
+            workspace,
+            session_file,
+            installation,
+            plugins,
+            Connection::Failed(String::new()),
+            false,
+            false,
+            None,
+            cx,
+        );
+        this.start_process(cx);
+        this.refresh_placeholder(cx);
+        this.reset_timeline(true);
+        this
+    }
+
+    /// Opens a read-only/loopback-backed mirror of the native
+    /// `pi-weixin-bridge` session. It never starts a Pi RPC process.
+    pub fn new_weixin_mirror(
+        workspace: PathBuf,
+        probe: crate::weixin_bridge::BridgeProbe,
+        plugins: Entity<PluginRegistry>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let session_file = probe.session.path.clone();
+        let mirror = weixin_mirror::WeixinMirrorState::new(probe);
+        let mut this = Self::create(
+            workspace,
+            session_file,
+            Installation::mirror_placeholder(),
+            plugins,
+            Connection::ExternalMirror,
+            true,
+            true,
+            Some(mirror),
+            cx,
+        );
+        this.sync_weixin_model_state();
+        this.refresh_placeholder(cx);
+        this.reset_timeline(true);
+        this
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create(
+        workspace: PathBuf,
+        session_file: Option<PathBuf>,
+        installation: Installation,
+        plugins: Entity<PluginRegistry>,
+        connection: Connection,
+        received_state: bool,
+        history_loaded: bool,
+        weixin_mirror: Option<weixin_mirror::WeixinMirrorState>,
         cx: &mut Context<Self>,
     ) -> Self {
         let composer = cx.new(|cx| TextInput::new(composer_placeholder(), cx).with_attachments());
@@ -835,7 +919,7 @@ impl ChatView {
                 cx.notify();
             }
         });
-        let mut this = Self {
+        Self {
             handle: remote::next_handle(),
             plugin_calls: HashMap::new(),
             workspace,
@@ -843,8 +927,8 @@ impl ChatView {
             session_name: None,
             first_user_title: None,
             installation,
-            connection: Connection::Failed(String::new()),
-            received_state: false,
+            connection,
+            received_state,
             session_id: None,
             action_panel: None,
             session_models: None,
@@ -881,7 +965,7 @@ impl ChatView {
             pending_prompt: false,
             pending_draft: None,
             needs_list_reset: false,
-            history_loaded: false,
+            history_loaded,
             reveal: None,
             reveal_within: None,
             model: None,
@@ -893,6 +977,8 @@ impl ChatView {
             switching_model: false,
             picker_closed_at: None,
             running: false,
+            turn_started: None,
+            milestone_expanded: HashSet::new(),
             rows: Vec::new(),
             timeline: timeline::Timeline::new(details_expanded(cx)),
             copied: None,
@@ -932,10 +1018,8 @@ impl ChatView {
             _frames_subscription: frames_subscription,
             prompt_fields: Vec::new(),
             focus_prompt: false,
-        };
-        this.start_process(cx);
-        this.reset_timeline(true);
-        this
+            weixin_mirror,
+        }
     }
 
     pub fn composer_focus_handle(&self, cx: &App) -> FocusHandle {
@@ -978,7 +1062,7 @@ impl ChatView {
 
     /// Renames the session through pi (`set_session_name`). Returns false if not ready.
     pub fn rename(&mut self, name: &str) -> bool {
-        if !matches!(self.connection, Connection::Ready(_)) {
+        if self.is_weixin_bridge_tab() || !matches!(self.connection, Connection::Ready(_)) {
             return false;
         }
         self.send(json!({ "type": "set_session_name", "name": name }))
@@ -998,9 +1082,12 @@ impl ChatView {
         &self.workspace
     }
 
-    /// Immediately drops the underlying pi RPC process so any session file
+    /// Drops the underlying pi RPC process so any session file
     /// handles are released before deleting or closing on Windows.
     pub fn disconnect(&mut self) {
+        if self.is_external_mirror() {
+            return;
+        }
         self._events_task = Task::ready(());
         self._wechat_start_task = Task::ready(());
         self.wechat_auto_start = false;
@@ -1009,6 +1096,9 @@ impl ChatView {
 
     /// 提取活跃的 pi RPC 进程句柄用于退出时并发优雅停机。
     pub fn take_process_for_shutdown(&mut self) -> Option<crate::jsonl::JsonlProcess> {
+        if self.is_external_mirror() {
+            return None;
+        }
         self._events_task = Task::ready(());
         self._wechat_start_task = Task::ready(());
         self.wechat_auto_start = false;
@@ -1063,8 +1153,15 @@ impl ChatView {
         self.send(json!({ "type": "prompt", "message": command }))
     }
 
+    /// Read-only/loopback-backed WeChat bridge mirror tab.
+    pub fn is_external_mirror(&self) -> bool {
+        matches!(self.connection, Connection::ExternalMirror)
+    }
+
     pub fn can_hibernate(&self) -> bool {
-        matches!(self.connection, Connection::Ready(_))
+        !self.is_external_mirror()
+            && !self.is_weixin_bridge_tab()
+            && matches!(self.connection, Connection::Ready(_))
             && self.received_state
             && self.can_modify_session()
             && self.action_panel.is_none()
@@ -1105,6 +1202,9 @@ impl ChatView {
 
     /// 切回休眠会话时透明重连 Pi 子进程，不清空已有对话行与输入草稿。
     pub fn wake(&mut self, cx: &mut Context<Self>) {
+        if self.is_external_mirror() {
+            return;
+        }
         if matches!(self.connection, Connection::Hibernated) {
             self.start_process(cx);
             cx.notify();
@@ -1312,6 +1412,9 @@ impl ChatView {
     }
 
     pub fn session_activity(&self) -> SessionActivity {
+        if self.is_external_mirror() {
+            return SessionActivity::Idle;
+        }
         if self.dialog.is_some() || !self.prompt_fields.is_empty() {
             SessionActivity::Waiting
         } else if self.in_terminal() {
@@ -1343,6 +1446,12 @@ impl ChatView {
     }
 
     pub fn has_unsent(&self, cx: &App) -> bool {
+        if self.is_external_mirror() {
+            let composer = self.composer.read(cx);
+            return self.attaching
+                || !composer.text().is_empty()
+                || composer.images().next().is_some();
+        }
         let composer = self.composer.read(cx);
         self.editing.is_some()
             || self.attaching
@@ -1366,7 +1475,8 @@ impl ChatView {
     }
 
     fn can_modify_session(&self) -> bool {
-        self.editing.is_none()
+        !self.is_external_mirror()
+            && self.editing.is_none()
             && !self.is_running()
             && self.pending_draft.is_none()
             && self.runtime.pending() == 0
@@ -1383,6 +1493,9 @@ impl ChatView {
     }
 
     pub fn needs_pi(&self, installation: &Installation) -> bool {
+        if self.is_weixin_bridge_tab() {
+            return false;
+        }
         self.installation.launch == installation.launch
             && (self.installation.version != installation.version
                 || self.installation.executable != installation.executable)
@@ -1390,7 +1503,7 @@ impl ChatView {
 
     /// 无落盘历史的临时对话和未发出的消息必须留在原进程中。
     pub fn allows_automatic_reload(&self) -> bool {
-        self.action_panel.is_none() && self.can_restart_session()
+        !self.is_weixin_bridge_tab() && self.action_panel.is_none() && self.can_restart_session()
     }
 
     fn can_restart_session(&self) -> bool {
@@ -1419,6 +1532,12 @@ impl ChatView {
     }
 
     pub fn title(&self) -> String {
+        if self.is_weixin_bridge_tab() {
+            return self
+                .session_name
+                .clone()
+                .unwrap_or_else(|| t!("weixin-mirror-title"));
+        }
         self.session_name
             .as_ref()
             .or(self.first_user_title.as_ref())
@@ -1430,8 +1549,11 @@ impl ChatView {
     /// extensions, skills and settings. The transcript is read again from
     /// the session file; the composer keeps its text.
     pub fn restart(&mut self, installation: Installation, cx: &mut Context<Self>) {
+        if self.is_weixin_bridge_tab() {
+            return;
+        }
         match self.connection {
-            Connection::Terminal | Connection::Restarting => {}
+            Connection::Terminal | Connection::Restarting | Connection::ExternalMirror => {}
             Connection::Ready(_) => self.handoff(installation, None, cx),
             Connection::Hibernated | Connection::Failed(_) | Connection::Exited(_) => {
                 self.resume_rpc(installation, cx)
@@ -1455,6 +1577,8 @@ impl ChatView {
         self.queued_dialog_answer = None;
         self.focused_view = None;
         self.running = false;
+        self.turn_started = None;
+        self.milestone_expanded.clear();
         self.pending_prompt = false;
         self.pending_draft = None;
         self.switching_model = false;
@@ -1490,11 +1614,15 @@ impl ChatView {
     }
 
     fn start_process(&mut self, cx: &mut Context<Self>) {
+        if self.is_external_mirror() {
+            return;
+        }
         self.action_panel = None;
         self.session_id = None;
         // Replacing the task drops the previous pump before a new process starts.
         self._events_task = Task::ready(());
         self.running = false;
+        self.turn_started = None;
         self.refresh_placeholder(cx);
         // 登录或升级后，旧进程的模型、命令和思考等级已经失效。
         self.received_state = false;
@@ -1624,6 +1752,12 @@ impl ChatView {
             self.cancel_edit(window, cx);
             return;
         }
+        if self.is_external_mirror() {
+            if self.weixin_is_busy() {
+                cx.emit(ChatEvent::WeixinAbort);
+            }
+            return;
+        }
         self.request_abort(cx);
     }
 
@@ -1716,6 +1850,7 @@ impl ChatView {
             "response" => self.apply_response(record, changed, cx),
             "agent_start" => {
                 self.running = true;
+                self.turn_started.get_or_insert_with(Instant::now);
                 self.pending_prompt = false;
                 // 兼容先报告开始、再返回 prompt 回执的内核。
                 if self.pending_draft.take().is_some() {
@@ -1724,6 +1859,7 @@ impl ChatView {
             }
             "agent_settled" => {
                 self.running = false;
+                self.turn_started = None;
                 self.runtime.retrying = false;
                 self.runtime.summary_retry = false;
                 self.runtime.follow_up = false;
@@ -1982,7 +2118,13 @@ impl ChatView {
                 self.received_state = true;
                 self.model = ModelInfo::from_value(&data["model"]);
                 self.thinking_level = data["thinkingLevel"].as_str().map(str::to_string);
-                self.running = data["isStreaming"].as_bool().unwrap_or(false);
+                let streaming_now = data["isStreaming"].as_bool().unwrap_or(false);
+                self.running = streaming_now;
+                if streaming_now {
+                    self.turn_started.get_or_insert_with(Instant::now);
+                } else {
+                    self.turn_started = None;
+                }
                 self.session_name = data["sessionName"].as_str().map(str::to_string);
                 self.session_file = data["sessionFile"].as_str().map(PathBuf::from);
                 self.session_id = data["sessionId"].as_str().map(str::to_owned);
@@ -2282,7 +2424,8 @@ impl ChatView {
     /// text, and the commands it matches: any command at the start of the
     /// message, skills anywhere after.
     fn slash_typed(&self, cx: &App) -> Option<(std::ops::Range<usize>, Vec<usize>)> {
-        if self.tree.is_some()
+        if self.is_external_mirror()
+            || self.tree.is_some()
             || self.model_picker.is_some()
             || self.dialog.is_some()
             || self.editing.is_some()
@@ -2582,6 +2725,13 @@ impl ChatView {
     }
 
     fn open_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_weixin_bridge_tab() {
+            let previous_len = self.rows.len();
+            self.push_notice(Tone::Warning, t!("weixin-locked-session"));
+            self.sync_list(previous_len, Vec::new());
+            cx.notify();
+            return;
+        }
         if self.editing.is_some()
             || !matches!(self.connection, Connection::Ready(_))
             || self.tree.is_some()
@@ -2861,7 +3011,8 @@ impl ChatView {
 
     /// Forks are possible only while pi is idle and the transcript is final.
     fn can_fork(&self) -> bool {
-        self.editing.is_none()
+        !self.is_weixin_bridge_tab()
+            && self.editing.is_none()
             && matches!(self.connection, Connection::Ready(_))
             && !self.is_running()
             && !self.loading_history
@@ -3192,6 +3343,7 @@ impl ChatView {
         self.runtime = runtime::Runtime::default();
         self.runtime.hide_thinking = hide_thinking;
         self.running = false;
+        self.turn_started = None;
         self.pending_prompt = false;
         self.loading_history = false;
         self.switching_model = false;
@@ -3236,31 +3388,33 @@ impl ChatView {
         }
     }
 
-    /// 活动条和输入栏共用当前任务状态。只显示工具名，参数留在可展开的记录里。
-    fn activity(&self) -> Option<String> {
+    /// 活动条和输入栏共用当前任务状态。工具名转为面向用户的中文短词，细节留在可展开的记录里。
+    pub(super) fn activity_state(&self) -> Option<(ActivityPhase, String)> {
         if self.runtime.bash.is_some() {
-            return Some(t!("chat-bash-running"));
+            return Some((ActivityPhase::Preparing, t!("chat-bash-running")));
         }
         if self.runtime.retrying || self.runtime.summary_retry {
-            return Some(t!("chat-wait-retry"));
+            return Some((ActivityPhase::Retrying, t!("chat-wait-retry")));
         }
         if self.forking.is_some() {
-            return Some(t!("chat-status-forking"));
+            return Some((ActivityPhase::Preparing, t!("chat-status-forking")));
         }
         if self.navigating.is_some() || self.jumping.is_some() {
-            return Some(t!("chat-status-moving"));
+            return Some((ActivityPhase::Preparing, t!("chat-status-moving")));
         }
         if self.compacting {
-            return Some(t!("chat-status-compacting"));
+            return Some((ActivityPhase::Preparing, t!("chat-status-compacting")));
         }
         if self.loading_history {
-            return Some(t!("chat-status-loading"));
+            return Some((ActivityPhase::Preparing, t!("chat-status-loading")));
         }
         if !self.running {
-            return self.pending_prompt.then(|| t!("chat-status-sending"));
+            return self
+                .pending_prompt
+                .then(|| (ActivityPhase::Preparing, t!("chat-status-sending")));
         }
         if self.dialog.is_some() {
-            return Some(t!("chat-status-waiting"));
+            return Some((ActivityPhase::Preparing, t!("chat-status-waiting")));
         }
         if let Some(Row::Tool {
             name, log, links, ..
@@ -3270,37 +3424,44 @@ impl ChatView {
             .and_then(|turn| turn.running_tool)
             .and_then(|index| self.rows.get(index))
         {
-            let base = if tool_card::is_subagent_tool(name, log, links) {
-                t!("chat-status-subagent", tool = name)
-            } else {
-                t!("chat-status-running", tool = name)
-            };
-            return Some(
-                match log.started.map(|started| started.elapsed().as_secs()) {
-                    Some(seconds) if seconds >= 3 => format!("{base} · {seconds} s"),
-                    _ => base,
-                },
-            );
+            let subagent = tool_card::is_subagent_tool(name, log, links);
+            return Some((ActivityPhase::Tool, humanize_tool_stage(name, subagent)));
         }
         let streaming = self.active_assistant.and_then(|index| self.rows.get(index));
         if let Some(name) = &self.runtime.stream.preparing {
-            return Some(t!("chat-status-preparing", tool = name));
+            return Some((ActivityPhase::Tool, humanize_tool_stage(name, false)));
         }
         Some(match streaming {
-            Some(Row::Assistant { text, .. }) if !text.is_empty() => t!("chat-status-writing"),
+            Some(Row::Assistant { text, .. }) if !text.is_empty() => {
+                (ActivityPhase::Writing, t!("chat-status-writing"))
+            }
             Some(Row::Assistant { thinking, .. })
                 if thinking.iter().any(|block| !block.is_empty()) =>
             {
-                t!("chat-status-thinking")
+                (ActivityPhase::Thinking, t!("chat-status-thinking"))
             }
-            _ => t!("chat-status-working"),
+            _ => (ActivityPhase::Preparing, t!("chat-status-working")),
         })
+    }
+
+    fn activity(&self) -> Option<String> {
+        self.activity_state().map(|(_, label)| label)
     }
 
     /// Coarse state for the window title bar.
     pub fn status(&self) -> ChatStatus {
         match &self.connection {
             Connection::Failed(_) | Connection::Exited(_) => ChatStatus::Stopped,
+            Connection::ExternalMirror => {
+                match self.weixin_mirror.as_ref().map(|m| m.probe.state) {
+                    Some(
+                        crate::weixin_bridge::BridgeState::Stopped
+                        | crate::weixin_bridge::BridgeState::NotInstalled,
+                    )
+                    | None => ChatStatus::Stopped,
+                    _ => ChatStatus::Ready,
+                }
+            }
             Connection::Terminal | Connection::Restarting => ChatStatus::Busy,
             Connection::Ready(_) if self.is_running() || self.loading_history => ChatStatus::Busy,
             Connection::Ready(_) | Connection::Hibernated => ChatStatus::Ready,
@@ -3309,6 +3470,7 @@ impl ChatView {
 
     fn render_connection_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let message = match &self.connection {
+            Connection::ExternalMirror => return None,
             Connection::Terminal | Connection::Restarting => return Some(self.handoff_banner(cx)),
             Connection::Failed(message) | Connection::Exited(message) => message.clone(),
             Connection::Ready(_) | Connection::Hibernated => return None,
@@ -3388,6 +3550,8 @@ impl Render for ChatView {
             && !self.loading_history;
         let body = if show_greeting {
             self.render_greeting(cx)
+        } else if self.is_external_mirror() && self.rows.is_empty() {
+            self.render_weixin_empty_state(cx)
         } else if self.rows.is_empty() {
             let content = match &self.connection {
                 Connection::Ready(_) if self.loading_history => v_flex()
@@ -3442,6 +3606,7 @@ impl Render for ChatView {
                 | Connection::Hibernated
                 | Connection::Failed(_)
                 | Connection::Exited(_)
+                | Connection::ExternalMirror
                 | Connection::Restarting
                 | Connection::Terminal => v_flex(),
             };
@@ -3511,8 +3676,8 @@ impl Render for ChatView {
                 .into_any_element()
         };
 
-        // Spinners and loading labels only move while pi is busy.
-        let animating = (self.running && self.dialog.is_none())
+        let smooth = self.show_progress() || self.weixin_is_busy();
+        let animating = smooth
             || self.attaching
             || self.runtime.busy()
             || self.pending_prompt
@@ -3523,7 +3688,14 @@ impl Render for ChatView {
             || self.navigating.is_some()
             || self.forking.is_some()
             || self.tree.as_ref().is_some_and(|view| view.lines.is_none());
-        self.animation.set_active(animating, cx);
+        let mode = if smooth {
+            AnimationMode::Smooth60
+        } else if animating {
+            AnimationMode::LowPower
+        } else {
+            AnimationMode::Idle
+        };
+        self.animation.set_mode(mode, window, cx);
 
         if let Some(view) = &mut self.tree
             && view.scroll_to_selected
@@ -3588,6 +3760,7 @@ impl Render for ChatView {
             .children(self.render_connection_banner(cx))
             .child(body)
             .children(self.render_progress(cx))
+            .children(self.render_weixin_live_turn(window, cx))
             .children(self.render_runtime_strip(false, cx))
             .child(self.render_composer(window, cx))
             .children(self.render_runtime_strip(true, cx))

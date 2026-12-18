@@ -1,5 +1,5 @@
-//! [INPUT]: 会话编辑器、模型选择、附件、Pi 运行状态、用量统计、命令与主题样式。
-//! [OUTPUT]: 接收输入栏与侧栏附件；并在输入框内底部绘制上下文/速率/用量/思考等级/工具与扩展渠道遥测条。同栏编辑、换模型、补充、排队和停止。
+//! [INPUT]: 会话编辑器、模型选择、附件、Pi 运行状态、用量统计、命令、微信镜像状态与主题样式。
+//! [OUTPUT]: 接收输入栏与侧栏附件；并在输入框内底部绘制上下文/速率/用量/思考等级/工具与扩展渠道遥测条。微信专用标签在直连可用时使用原生输入与附件，否则以只读状态栏取代输入框。同栏编辑、换模型、补充、排队和停止。
 //! [POS]: 文件选择、拖放和粘贴共用后台队列。输入栏空白区也能唤起编辑菜单；底部遥测条复用 ChatView 与 usage 真实指标。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -56,6 +56,9 @@ impl ChatView {
         let text = match self.question() {
             Some(DialogKind::Select(_)) => t!("dialog-select-placeholder"),
             Some(_) => t!("dialog-answer-placeholder"),
+            None if self.is_external_mirror() && self.weixin_can_send() => {
+                t!("weixin-direct-placeholder")
+            }
             None if self.running && self.runtime.follow_up => t!("chat-follow-placeholder"),
             None if self.running => t!("chat-steer-placeholder"),
             None if self.narrow_composer => t!("chat-short-placeholder"),
@@ -68,6 +71,16 @@ impl ChatView {
     /// Enter 与发送按钮共用入口，输入法正在选字时不提交文本。
     pub(super) fn can_submit(&self, cx: &App) -> bool {
         let input = self.composer.read(cx);
+        if self.is_external_mirror() {
+            let draft = input.text();
+            return self.action_panel.is_none()
+                && self.dialog.is_none()
+                && self.weixin_can_send()
+                && !input.composing()
+                && !self.weixin_mirror.as_ref().is_some_and(|m| m.sending)
+                && !self.attaching
+                && (!draft.trim().is_empty() || input.images().next().is_some());
+        }
         if (self.action_panel.is_some() && self.dialog.is_none())
             || input.composing()
             || !matches!(self.connection, Connection::Ready(_))
@@ -93,7 +106,7 @@ impl ChatView {
             && self.jumping.is_none()
     }
 
-    fn pick_files(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn pick_files(&mut self, cx: &mut Context<Self>) {
         if self.attaching || self.dialog.is_some() {
             return;
         }
@@ -138,6 +151,15 @@ impl ChatView {
     }
 
     pub fn attach_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) -> bool {
+        if self.is_external_mirror()
+            && (!self.weixin_can_send()
+                || self
+                    .weixin_mirror
+                    .as_ref()
+                    .is_some_and(|mirror| mirror.sending))
+        {
+            return false;
+        }
         if self.dialog.is_some()
             || self.action_panel.is_some()
             || self.revision_pending()
@@ -298,6 +320,9 @@ impl ChatView {
     }
 
     pub(super) fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.is_external_mirror() {
+            return self.render_weixin_mirror_bar(window, cx);
+        }
         if self.dialog.is_some() {
             return self.answer_bar(cx);
         }

@@ -1,5 +1,5 @@
 //! [INPUT]: 终端切换请求、窗口内选择、当前进程、项目和会话文件。
-//! [OUTPUT]: 等待旧连接退出，按需运行原生终端，再用 RPC 读取同一会话。
+//! [OUTPUT]: 等待旧连接退出，按需运行原生终端，再用 RPC 读取同一会话。微信专用标签禁止终端交接。
 //! [POS]: 终端、模型刷新和普通重载共用进程互斥。仅刷新模型时保留选模器。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -29,7 +29,8 @@ impl ChatView {
     }
 
     pub fn can_use_terminal(&self) -> bool {
-        matches!(self.connection, Connection::Ready(_))
+        !self.is_weixin_bridge_tab()
+            && matches!(self.connection, Connection::Ready(_))
             && self.received_state
             && self.session_file.is_some()
             && pi::terminal::supported(&self.installation)
@@ -69,6 +70,10 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_weixin_bridge_tab() {
+            self.terminal_note(t!("weixin-locked-session"), cx);
+            return;
+        }
         if !self.can_use_terminal() {
             self.terminal_note(t!("terminal-unavailable"), cx);
             return;
@@ -129,6 +134,10 @@ impl ChatView {
     }
 
     fn begin_terminal(&mut self, cx: &mut Context<Self>) {
+        if self.is_weixin_bridge_tab() {
+            self.terminal_note(t!("weixin-locked-session"), cx);
+            return;
+        }
         let Some(file) = &self.session_file else {
             return;
         };

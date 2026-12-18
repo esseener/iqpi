@@ -1,6 +1,6 @@
 //! [INPUT]: 用户的刷新请求、当前 Pi 配置文件的元数据与会话忙闲状态。
 //! [OUTPUT]: 只在空闲时交接同一份会话。合并写入和连点，保留搜索词及输入草稿。
-//! [POS]: Pi 的 get_available_models 读取进程缓存。重读本地配置必须重新连接。
+//! [POS]: Pi 的 get_available_models 读取进程缓存。重读本地配置必须重新连接；微信专用标签不自动重连。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 use gpui::AppContext;
@@ -53,6 +53,7 @@ impl ChatView {
     pub(super) fn can_refresh_model_profile(&self) -> bool {
         matches!(self.connection, Connection::Ready(_))
             && replayable(&self.installation.launch.args)
+            && !self.is_weixin_bridge_tab()
             && (self.rows.is_empty() || self.session_file.is_some())
             && !self
                 .rows
@@ -63,6 +64,12 @@ impl ChatView {
     pub(super) fn model_refresh_tip(&self) -> String {
         if self.available_models.loading() {
             t!("chat-loading-models")
+        } else if self.is_external_mirror() {
+            if self.weixin_can_send() {
+                t!("chat-refresh-models")
+            } else {
+                t!("weixin-toast-not-ready")
+            }
         } else if !self.can_refresh_model_profile() {
             t!("chat-models-protected")
         } else if self.model_sync.pending || !self.allows_automatic_reload() {

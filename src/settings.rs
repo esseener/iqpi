@@ -1,5 +1,5 @@
-//! [INPUT]: JSONC 文件、Pi 更新提醒偏好、主题、语言、微信保活开关与上次工作区和壁纸覆盖状态。
-//! [OUTPUT]: 更新全局设置（含 `wechat_auto_connect` 与 `wechat_workspace`）。回复口吻在下一次启动会话时生效。
+//! [INPUT]: JSONC 文件、Pi 更新提醒偏好、主题、语言、微信保活开关、微信桥接模式、电脑同步手机开关与上次工作区和壁纸覆盖状态。
+//! [OUTPUT]: 更新全局设置（含 `wechat_auto_connect`、`wechat_workspace`、`wechat_bridge_mode` 与 `wechat_sync_pc_to_phone`）。回复口吻在下一次启动会话时生效。
 //! [POS]: 转换配置文件与 GPUI 应用状态。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -69,6 +69,10 @@ const DEFAULT_FILE: &str = r#"// iqpi settings.
   "idle_hibernate_minutes": 10,
   // 随 iqpi 自动恢复并保持已登录微信在线（启动清理僵死锁、免休眠保护、异常重连并在退出时同步关闭）。
   "wechat_auto_connect": true,
+  // 原生 pi-weixin-bridge 运行模式："independent"（独立管理）或 "follow_iqpi"（随 iqpi 启停）。
+  "wechat_bridge_mode": "independent",
+  // 电脑端在微信专用标签收到的助手回复是否同步推送到手机微信。
+  "wechat_sync_pc_to_phone": true,
 
   // pi setups: a pi of its own for some projects, for example one agent
   // folder (accounts, settings, extensions) per Claude subscription. A
@@ -120,6 +124,13 @@ pub enum CloseBehavior {
     Quit,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WechatBridgeMode {
+    #[default]
+    Independent,
+    FollowIqpi,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WakeHotkeyStatus {
     pub registered: Option<String>,
@@ -159,6 +170,10 @@ pub struct Settings {
     pub wechat_auto_connect: bool,
     /// 上次承载微信桥接的工作区路径，用于重启后自动续接其最新会话。
     pub wechat_workspace: Option<String>,
+    /// 原生 pi-weixin-bridge 的生命周期由 iqpi 跟随还是独立管理。
+    pub wechat_bridge_mode: WechatBridgeMode,
+    /// 电脑端发送的微信直连提问与回复是否同步推送到手机微信。
+    pub wechat_sync_pc_to_phone: bool,
     pub ui_font_family: SharedString,
     pub agent_font_size: f32,
     /// Widest the transcript column gets; `None` is the whole window.
@@ -192,6 +207,8 @@ impl Default for Settings {
             idle_hibernate_minutes: 10,
             wechat_auto_connect: true,
             wechat_workspace: None,
+            wechat_bridge_mode: WechatBridgeMode::Independent,
+            wechat_sync_pc_to_phone: true,
             ui_font_family: ".SystemUIFont".into(),
             agent_font_size: 14.,
             content_max_width: Some(DEFAULT_CONTENT_WIDTH),
@@ -296,6 +313,15 @@ impl Settings {
                 .map(str::trim)
                 .filter(|path| !path.is_empty())
                 .map(str::to_string),
+            wechat_bridge_mode: match value["wechat_bridge_mode"].as_str().map(str::trim) {
+                Some(text) if text.eq_ignore_ascii_case("follow_iqpi") => {
+                    WechatBridgeMode::FollowIqpi
+                }
+                _ => WechatBridgeMode::Independent,
+            },
+            wechat_sync_pc_to_phone: value["wechat_sync_pc_to_phone"]
+                .as_bool()
+                .unwrap_or(defaults.wechat_sync_pc_to_phone),
             ui_font_family: text("ui_font_family", defaults.ui_font_family),
             agent_font_size: size("agent_font_size", defaults.agent_font_size),
             content_max_width: match &value["content_max_width"] {
@@ -1309,6 +1335,41 @@ mod tests {
     }
 
     #[test]
+    fn wechat_bridge_mode_defaults_independent_and_parses_follow_iqpi() {
+        assert_eq!(
+            Settings::default().wechat_bridge_mode,
+            WechatBridgeMode::Independent
+        );
+        assert_eq!(
+            parse("{}").unwrap().wechat_bridge_mode,
+            WechatBridgeMode::Independent
+        );
+        assert_eq!(
+            parse(r#"{"wechat_bridge_mode": "independent"}"#)
+                .unwrap()
+                .wechat_bridge_mode,
+            WechatBridgeMode::Independent
+        );
+        assert_eq!(
+            parse(r#"{"wechat_bridge_mode": " Follow_Iqpi "}"#)
+                .unwrap()
+                .wechat_bridge_mode,
+            WechatBridgeMode::FollowIqpi
+        );
+        for fallback in [
+            r#"{"wechat_bridge_mode": "unknown"}"#,
+            r#"{"wechat_bridge_mode": 7}"#,
+            r#"{"wechat_bridge_mode": null}"#,
+        ] {
+            assert_eq!(
+                parse(fallback).unwrap().wechat_bridge_mode,
+                WechatBridgeMode::Independent,
+                "{fallback}"
+            );
+        }
+    }
+
+    #[test]
     fn wechat_settings_default_enabled_and_trim_workspace() {
         assert!(Settings::default().wechat_auto_connect);
         assert_eq!(Settings::default().wechat_workspace, None);
@@ -1321,5 +1382,31 @@ mod tests {
             with_ws.wechat_workspace.as_deref(),
             Some(r"D:\iqpi\日常助理")
         );
+    }
+
+    #[test]
+    fn wechat_sync_pc_to_phone_defaults_true_and_parses_booleans() {
+        assert!(Settings::default().wechat_sync_pc_to_phone);
+        assert!(parse("{}").unwrap().wechat_sync_pc_to_phone);
+        assert!(
+            !parse(r#"{"wechat_sync_pc_to_phone": false}"#)
+                .unwrap()
+                .wechat_sync_pc_to_phone
+        );
+        assert!(
+            parse(r#"{"wechat_sync_pc_to_phone": true}"#)
+                .unwrap()
+                .wechat_sync_pc_to_phone
+        );
+        for fallback in [
+            r#"{"wechat_sync_pc_to_phone": "no"}"#,
+            r#"{"wechat_sync_pc_to_phone": null}"#,
+            r#"{"wechat_sync_pc_to_phone": 0}"#,
+        ] {
+            assert!(
+                parse(fallback).unwrap().wechat_sync_pc_to_phone,
+                "{fallback}"
+            );
+        }
     }
 }

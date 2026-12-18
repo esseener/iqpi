@@ -1,5 +1,5 @@
 //! [INPUT]: 输入栏草稿、问答、命令、Pi 请求编号和回执。
-//! [OUTPUT]: 分流命令（含 `/wechat start|login` 接管转发）、编辑重发与普通提交。发出提问时通知侧栏。拒收时恢复图文草稿。
+//! [OUTPUT]: 分流命令（含 `/wechat start|login` 接管转发）、编辑重发与普通提交；微信专用标签把文本与图片编码为直连发送事件。发出提问时通知侧栏。拒收时恢复图文草稿。
 //! [POS]: 按钮与回车共用 Pi 的 prompt.images。先校验模型，再提交或分叉。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -107,6 +107,10 @@ impl ChatView {
 
     fn submit_message(&mut self, follow_up: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_submit(cx) {
+            return;
+        }
+        if self.is_external_mirror() {
+            self.submit_weixin_direct(cx);
             return;
         }
         if self.dialog.is_some() {
@@ -231,6 +235,72 @@ impl ChatView {
         }
 
         self.send_chat_message(message, follow_up, cx);
+    }
+
+    fn submit_weixin_direct(&mut self, cx: &mut Context<Self>) {
+        let (draft, text, images, preview_images) = {
+            let composer = self.composer.read(cx);
+            let draft = composer.draft();
+            let text = composer.submit_text_raw().trim().to_string();
+            let images: Vec<(String, String)> = composer
+                .images()
+                .map(|image| {
+                    (
+                        image.format.mime_type().to_string(),
+                        STANDARD.encode(&image.bytes),
+                    )
+                })
+                .collect();
+            let preview_images: Vec<Picture> =
+                composer.images().cloned().map(Picture::Data).collect();
+            (draft, text, images, preview_images)
+        };
+        if text.is_empty() && images.is_empty() {
+            return;
+        }
+        let sync_to_weixin = crate::settings::Settings::get(cx).wechat_sync_pc_to_phone;
+        if let Err(err) =
+            crate::weixin_bridge::local_api::validate_chat_payload(&text, &images, sync_to_weixin)
+        {
+            let message = match err {
+                crate::weixin_bridge::local_api::ChatPayloadError::TooManyImages { max } => {
+                    t!("weixin-images-too-many", max = max)
+                }
+                crate::weixin_bridge::local_api::ChatPayloadError::BodyTooLarge { max_mib } => {
+                    t!("weixin-payload-too-large", limit = max_mib)
+                }
+            };
+            if let Some(mirror) = &mut self.weixin_mirror {
+                mirror.error = Some(message.clone());
+            }
+            crate::ui::toast::error(message, cx);
+            cx.notify();
+            return;
+        }
+        self.composer.update(cx, |composer, cx| composer.clear(cx));
+        let baseline = self.rows.len();
+        let pending = if text.is_empty() {
+            t!("weixin-live-image-sent")
+        } else {
+            text.clone()
+        };
+        if let Some(mirror) = &mut self.weixin_mirror {
+            mirror.sending = true;
+            mirror.send_started_at = Some(now_ms());
+            mirror.pending_user_draft = Some(draft);
+            mirror.pending_user_text = Some(pending);
+            mirror.pending_user_images = preview_images;
+            mirror.pending_row_baseline = baseline;
+            mirror.command_notice = None;
+            mirror.error = None;
+        }
+        self.refresh_placeholder(cx);
+        cx.emit(ChatEvent::WeixinSend {
+            text,
+            images,
+            sync_to_weixin,
+        });
+        cx.notify();
     }
 
     // 已完成命令分流或编辑分支校验。发送和回执始终使用同一个入口。

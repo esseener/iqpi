@@ -10,6 +10,7 @@
 //! where the screens do not use every option yet.
 #![allow(dead_code)]
 
+pub mod activity_bar;
 mod animation;
 mod button;
 pub(crate) mod code_block;
@@ -28,7 +29,8 @@ mod theme;
 pub(crate) mod toast;
 pub mod user_theme;
 
-pub use animation::AnimationTicker;
+pub use activity_bar::{ActivityCard, ActivityPhase, humanize_tool_stage};
+pub use animation::{AnimationMode, AnimationTicker};
 pub use button::{Button, ButtonSize, ButtonStyle, IconButton, TintColor};
 pub use icon::{Assets, Icon, IconName, IconSize, Spinner, assistant_avatar};
 pub use label::{Label, LabelSize, LoadingLabel, clamped_text};
@@ -49,9 +51,10 @@ pub fn v_flex() -> Div {
 
 pub mod prelude {
     pub use super::{
-        ActiveTheme as _, Button, ButtonSize, ButtonStyle, Color, Icon, IconButton, IconName,
-        IconSize, Indicator, KeyHint, Label, LabelSize, ListItem, LoadingLabel, Spinner, TintColor,
-        Tooltip, assistant_avatar, clamped_text, h_flex, v_flex,
+        ActiveTheme as _, ActivityCard, ActivityPhase, Button, ButtonSize, ButtonStyle, Color,
+        Icon, IconButton, IconName, IconSize, Indicator, KeyHint, Label, LabelSize, ListItem,
+        LoadingLabel, Spinner, TintColor, Tooltip, assistant_avatar, clamped_text, h_flex,
+        humanize_tool_stage, v_flex,
     };
     pub use gpui::prelude::*;
 }

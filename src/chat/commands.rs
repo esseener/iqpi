@@ -1,5 +1,5 @@
 //! [INPUT]: 输入框命令、窗口内确认结果、终端命令目录和当前模型。
-//! [OUTPUT]: 分流壳内操作面板、Pi RPC（含 HTML/JSONL 导出与日志查看）与模型消息。
+//! [OUTPUT]: 分流壳内操作面板、Pi RPC（含 HTML/JSONL 导出与日志查看）与模型消息。微信专用标签拦截 `/new`、`/fork`、`/clone`、`/tree` 与带参数的 `/name`。
 //! [POS]: 只有真实的动态资源交给 Pi 展开。手动执行命令和指定导出路径需确认。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -21,6 +21,14 @@ impl ChatView {
             return true;
         }
         let previous_len = self.rows.len();
+        if self.is_weixin_bridge_tab()
+            && (matches!(name, "new" | "fork" | "clone" | "tree")
+                || (name == "name" && !arguments.trim().is_empty()))
+        {
+            self.push_notice(Tone::Warning, t!("weixin-locked-session"));
+            self.sync_list(previous_len, Vec::new());
+            return true;
+        }
         match name {
             "compact" => self.start_compaction(arguments),
             "tree" | "fork" => self.open_tree(window, cx),

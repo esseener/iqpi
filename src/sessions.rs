@@ -1,6 +1,6 @@
-//! [INPUT]: 项目路径、Pi 启动参数、会话目录偏好及 JSONL 会话文件。
-//! [OUTPUT]: 提供会话目录、分页索引与占用检查。提取去除图片附注的正文。
-//! [POS]: 会话索引、回放和编辑共用正文提取规则。不改动 Pi 日志。
+//! [INPUT]: 项目路径、Pi 启动参数、会话目录偏好、JSONL 会话文件与进程存活探测。
+//! [OUTPUT]: 提供会话目录、分页索引、占用检查与跨模块复用的 `process_is_alive`。提取去除图片附注的正文。
+//! [POS]: 会话索引、回放、编辑与微信桥接探测共用正文提取和进程存活规则。不改动 Pi 日志。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 //!
 //! Read-only access to pi's session files: where they live, short summaries for
@@ -193,7 +193,10 @@ pub fn foreign_lease_holder(session: &Path) -> Option<String> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn process_is_alive(pid: u64) -> bool {
+pub(crate) fn process_is_alive(pid: u64) -> bool {
+    if pid == 0 {
+        return false;
+    }
     Command::new("kill")
         .args(["-0", &pid.to_string()])
         .stdout(Stdio::null())
@@ -203,11 +206,15 @@ fn process_is_alive(pid: u64) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn process_is_alive(pid: u64) -> bool {
+pub(crate) fn process_is_alive(pid: u64) -> bool {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
+
+    if pid == 0 || pid > u64::from(u32::MAX) {
+        return false;
+    }
 
     // What GetExitCodeProcess reports while the process has not ended.
     const STILL_ACTIVE: u32 = 259;

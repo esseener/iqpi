@@ -1,6 +1,6 @@
-//! [INPUT]: GPUI 窗口尺寸、壁纸投影与调节控件、会话、Pi 安装信息、wechat_guard 与设置。
-//! [OUTPUT]: 按 Pi 事件更新侧栏并协调微信自连、断线退避重连、跨标签页接管、托盘隐藏内存回收与退出前并发停机。关闭前核对未发内容。
-//! [POS]: 按启动配置隔离首页状态。Windows 会话每帧重新登记输入焦点。
+//! [INPUT]: GPUI 窗口尺寸、壁纸投影与调节控件、会话、Pi 安装信息、wechat_guard、原生微信桥接状态与设置。
+//! [OUTPUT]: 按 Pi 事件更新侧栏并协调微信自连、断线退避重连、跨标签页接管、微信专用标签 127.0.0.1 直连调试与启停、托盘隐藏内存回收与退出前并发停机。关闭前核对未发内容。
+//! [POS]: 按启动配置隔离首页状态。微信专用标签始终以零子进程方式直连外部桥接会话。Windows 会话每帧重新登记输入焦点。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 //! Root view: side panels (projects and sessions, files, changes)
@@ -103,6 +103,7 @@ mod updates;
 mod wallpaper_controls;
 mod wallpaper_gallery;
 mod wallpaper_page;
+mod weixin_bridge;
 
 use settings_page::Section;
 
@@ -585,6 +586,13 @@ pub struct HubView {
     _wechat_boot_task: Task<()>,
     _wechat_reconnect_task: Task<()>,
     _wechat_takeover_task: Task<()>,
+    weixin_bridge_probe: crate::weixin_bridge::BridgeProbe,
+    weixin_bridge_busy: bool,
+    weixin_bridge_error: Option<String>,
+    weixin_bridge_boot_started: bool,
+    known_wechat_bridge_mode: crate::settings::WechatBridgeMode,
+    _weixin_bridge_poll_task: Task<()>,
+    _weixin_bridge_action_task: Task<()>,
     /// The projects whose pi is checked before their open sessions get a
     /// fresh one.
     reloading: HashSet<PathBuf>,
@@ -668,6 +676,10 @@ impl HubView {
                     }
                 }
             }
+            let bridge_mode = Settings::get(cx).wechat_bridge_mode;
+            if bridge_mode != this.known_wechat_bridge_mode {
+                this.on_wechat_bridge_mode_changed(bridge_mode, cx);
+            }
             if Settings::get(cx).pi_update_reminders {
                 for key in this.setups.keys().cloned().collect::<Vec<_>>() {
                     this.check_pi_updates(&key, cx);
@@ -683,6 +695,7 @@ impl HubView {
             if window.is_window_active() {
                 this.poll_pi(cx);
                 this.poll_visible_profile(cx);
+                this.refresh_weixin_bridge_now(cx);
             }
         })
         .detach();
@@ -864,6 +877,13 @@ impl HubView {
             _wechat_boot_task: Task::ready(()),
             _wechat_reconnect_task: Task::ready(()),
             _wechat_takeover_task: Task::ready(()),
+            weixin_bridge_probe: crate::weixin_bridge::BridgeProbe::default(),
+            weixin_bridge_busy: false,
+            weixin_bridge_error: None,
+            weixin_bridge_boot_started: false,
+            known_wechat_bridge_mode: Settings::get(cx).wechat_bridge_mode,
+            _weixin_bridge_poll_task: Task::ready(()),
+            _weixin_bridge_action_task: Task::ready(()),
             reloading: HashSet::new(),
             state_save,
             _save_task: Task::ready(()),
@@ -900,6 +920,7 @@ impl HubView {
             this.load_sessions(&path, cx);
         }
         this.check_installation(cx);
+        this.start_weixin_bridge_monitor(cx);
         let updated_from =
             AutoUpdater::global(cx).update(cx, |updater, _| updater.take_updated_from());
         if let Some(previous) = updated_from {
@@ -933,7 +954,7 @@ impl HubView {
             .into_iter()
             .filter_map(|chat| chat.update(cx, |view, _| view.take_process_for_shutdown()))
             .collect();
-        crate::jsonl::JsonlProcess::shutdown_all(processes, std::time::Duration::from_secs(6));
+        crate::jsonl::JsonlProcess::shutdown_all(processes, std::time::Duration::from_secs(8));
     }
 
     /// 隐藏到 Windows 系统托盘并安全收缩后台缓存与物理工作集，不影响微信保活与前台响应速度。
@@ -1501,6 +1522,10 @@ impl HubView {
     /// Activates an already open chat for `session`, otherwise starts pi on it
     /// unless pi-gui currently holds the session.
     fn open_session(&mut self, workspace: &Path, session: PathBuf, cx: &mut Context<Self>) {
+        if crate::weixin_bridge::is_bridge_session_path(&session) {
+            self.open_or_focus_weixin_mirror(true, cx);
+            return;
+        }
         self.open_and_attach(workspace, session, Vec::new(), cx)
     }
 
@@ -1511,6 +1536,17 @@ impl HubView {
         paths: Vec<PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        if crate::weixin_bridge::is_bridge_session_path(&session) {
+            self.open_or_focus_weixin_mirror(true, cx);
+            if let Some(view) = self
+                .open_chats()
+                .into_iter()
+                .find(|chat| chat.read(cx).is_weixin_bridge_tab())
+            {
+                self.attach_to_session(&view, paths, cx);
+            }
+            return;
+        }
         if self.sidebar.archived(&session) {
             self.notice = Some((t!("sidebar-restore-first"), Color::Warning));
             cx.notify();
@@ -1718,7 +1754,16 @@ impl HubView {
                         reply.finish(&plugins, Ok(info), cx);
                     }
                     "sessions.prompt" => {
-                        chat.update(cx, |chat, cx| chat.plugin_prompt(&params, reply, cx))
+                        if chat.read(cx).is_external_mirror() {
+                            reply.finish(
+                                &plugins,
+                                Err("cannot send a prompt to a read-only external WeChat bridge session"
+                                    .into()),
+                                cx,
+                            );
+                        } else {
+                            chat.update(cx, |chat, cx| chat.plugin_prompt(&params, reply, cx))
+                        }
                     }
                     "sessions.abort" => chat.update(cx, |chat, cx| chat.plugin_abort(reply, cx)),
                     "sessions.answer" => {
@@ -1743,6 +1788,34 @@ impl HubView {
         cx: &mut Context<Self>,
     ) {
         let plugins = self.plugins.clone();
+        let file = params["file"]
+            .as_str()
+            .filter(|file| !file.is_empty())
+            .map(PathBuf::from);
+        let target_chat = params["session"]
+            .as_str()
+            .filter(|handle| !handle.is_empty())
+            .and_then(|handle| self.chat_by_handle(handle, cx));
+        let mirror_target = file
+            .as_deref()
+            .is_some_and(crate::weixin_bridge::is_bridge_session_path)
+            || target_chat
+                .as_ref()
+                .is_some_and(|chat| chat.read(cx).is_weixin_bridge_tab())
+            || file.as_deref().is_some_and(|file| {
+                self.open_chats().into_iter().any(|chat| {
+                    let chat = chat.read(cx);
+                    chat.is_weixin_bridge_tab() && chat.session_file() == Some(file)
+                })
+            });
+        if mirror_target {
+            reply.finish(
+                &plugins,
+                Err("cannot rename a read-only external WeChat bridge session".into()),
+                cx,
+            );
+            return;
+        }
         let name = params["name"]
             .as_str()
             .unwrap_or_default()
@@ -1752,12 +1825,8 @@ impl HubView {
             reply.finish(&plugins, Err("name is empty".into()), cx);
             return;
         }
-        let file = params["file"]
-            .as_str()
-            .filter(|file| !file.is_empty())
-            .map(PathBuf::from);
         let open = match (params["session"].as_str(), &file) {
-            (Some(handle), _) if !handle.is_empty() => match self.chat_by_handle(handle, cx) {
+            (Some(handle), _) if !handle.is_empty() => match target_chat.clone() {
                 Some(chat) => Some(chat),
                 None => {
                     let error = format!("no open session \"{handle}\"; see sessions.list");
@@ -1940,6 +2009,7 @@ impl HubView {
             return;
         }
         let updater = AutoUpdater::global(cx);
+        let hub = cx.entity().downgrade();
         let update = match updater.read(cx).status() {
             UpdateStatus::Ready(version) => Some(version.to_string()),
             _ => None,
@@ -1954,6 +2024,7 @@ impl HubView {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(800))
                 .await;
+            let _ = hub.update(cx, |this, cx| this.shutdown_open_chats(cx));
             updater.update(cx, |updater, cx| updater.restart(cx)).ok();
         })
         .detach();
@@ -2048,6 +2119,19 @@ impl HubView {
             .as_str()
             .filter(|file| !file.is_empty())
             .map(PathBuf::from);
+        if let Some(file) = file.as_ref()
+            && crate::weixin_bridge::is_bridge_session_path(file)
+        {
+            self.open_or_focus_weixin_mirror(focus, cx);
+            let result = self
+                .open_chats()
+                .into_iter()
+                .find(|chat| chat.read(cx).is_weixin_bridge_tab())
+                .map(|chat| self.session_info(&chat, cx))
+                .ok_or_else(|| "could not open the WeChat bridge mirror".to_string());
+            reply.finish(&plugins, result, cx);
+            return;
+        }
         if file
             .as_ref()
             .is_some_and(|file| self.sidebar.archived(file))
@@ -2344,7 +2428,40 @@ impl HubView {
                 self.stop_wechat_host(&chat, cx);
             }
             ChatEvent::ProcessExited => {
-                self.schedule_wechat_reconnect(chat, cx);
+                if !chat.read(cx).is_weixin_bridge_tab() {
+                    self.schedule_wechat_reconnect(chat, cx);
+                }
+            }
+            ChatEvent::WeixinAction(action) => {
+                self.run_weixin_bridge_action(*action, cx);
+            }
+            ChatEvent::WeixinSend {
+                text,
+                images,
+                sync_to_weixin,
+            } => {
+                self.send_weixin_direct_message(
+                    chat.clone(),
+                    text.clone(),
+                    images.clone(),
+                    *sync_to_weixin,
+                    cx,
+                );
+            }
+            ChatEvent::WeixinAbort => {
+                self.abort_weixin_direct(chat.clone(), cx);
+            }
+            ChatEvent::WeixinRequestModels { refresh } => {
+                self.fetch_weixin_models(chat.clone(), *refresh, cx);
+            }
+            ChatEvent::WeixinSetModel { provider, model_id } => {
+                self.set_weixin_model(chat.clone(), provider.clone(), model_id.clone(), cx);
+            }
+            ChatEvent::WeixinSetThinkingLevel { level } => {
+                self.set_weixin_thinking_level(chat.clone(), level.clone(), cx);
+            }
+            ChatEvent::WeixinNewSession => {
+                self.reset_weixin_new_session(chat.clone(), cx);
             }
         }
     }
@@ -2393,6 +2510,9 @@ impl HubView {
     }
 
     fn maybe_autostart_wechat(&mut self, ready_key: &SetupKey, cx: &mut Context<Self>) {
+        if self.weixin_bridge_probe.installed {
+            return;
+        }
         if !Settings::get(cx).wechat_auto_connect
             || self.wechat_boot_attempted
             || self.has_any_wechat_active(cx)
@@ -2423,6 +2543,9 @@ impl HubView {
         self._wechat_boot_task = cx.spawn(async move |this, cx| {
             let latest = cx
                 .background_spawn(async move {
+                    if crate::weixin_bridge::is_installed() {
+                        return None;
+                    }
                     if !crate::wechat_guard::has_credentials(&agent_dir) {
                         return None;
                     }
@@ -3270,6 +3393,17 @@ impl HubView {
     }
 
     fn start_rename(&mut self, row: SessionRow, window: &mut Window, cx: &mut Context<Self>) {
+        if row
+            .open_chat
+            .as_ref()
+            .is_some_and(|v| v.read(cx).is_weixin_bridge_tab())
+            || row
+                .file
+                .as_deref()
+                .is_some_and(crate::weixin_bridge::is_bridge_session_path)
+        {
+            return;
+        }
         self.focus_active_chat = false;
         let input = cx.new(|cx| {
             let mut input = TextInput::single_line(t!("hub-session-name"), cx);
@@ -3300,6 +3434,17 @@ impl HubView {
         cx.notify();
         let name = renaming.input.read(cx).text().trim().to_string();
         let row = renaming.row;
+        if row
+            .open_chat
+            .as_ref()
+            .is_some_and(|v| v.read(cx).is_weixin_bridge_tab())
+            || row
+                .file
+                .as_deref()
+                .is_some_and(crate::weixin_bridge::is_bridge_session_path)
+        {
+            return;
+        }
         if name.is_empty() || name == row.title {
             return;
         }
@@ -3672,6 +3817,7 @@ impl HubView {
             });
         }
         self.select_settings_section(section, window, cx);
+        self.refresh_weixin_bridge_now(cx);
     }
 
     /// A text field for every text or number plugin setting on the page.

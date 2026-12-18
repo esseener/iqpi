@@ -169,7 +169,8 @@ pub(super) fn scan_workspace_files(root: &Path) -> Vec<String> {
 
 impl ChatView {
     pub(super) fn mention_typed(&self, cx: &App) -> Option<(Range<usize>, String)> {
-        if self.tree.is_some()
+        if self.is_external_mirror()
+            || self.tree.is_some()
             || self.model_picker.is_some()
             || self.dialog.is_some()
             || self.editing.is_some()
@@ -207,7 +208,7 @@ impl ChatView {
     }
 
     pub(super) fn maybe_refresh_mentions(&mut self, cx: &mut Context<Self>) {
-        if self.mention_typed(cx).is_none() || self.mentions.scanning {
+        if self.is_external_mirror() || self.mention_typed(cx).is_none() || self.mentions.scanning {
             return;
         }
         let stale = self

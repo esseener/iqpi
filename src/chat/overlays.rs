@@ -244,7 +244,7 @@ impl ChatView {
                 .child(text)
                 .child(handle)
         });
-        let can_fork = selected.is_some_and(|line| line.kind == NodeKind::User);
+        let can_fork = self.can_fork() && selected.is_some_and(|line| line.kind == NodeKind::User);
 
         div()
             .absolute()

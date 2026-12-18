@@ -1,5 +1,5 @@
-//! [INPUT]: Pi 历史消息、追加条目、用量提醒与会话链接规则。
-//! [OUTPUT]: 实时和回放共用公开扩展与摘要行。校正队列和工具行号。跳过扩展私有状态。
+//! [INPUT]: Pi 历史消息、追加条目、用量提醒、会话链接规则与只读微信镜像消息。
+//! [OUTPUT]: 实时和回放共用公开扩展与摘要行。校正队列和工具行号。镜像重放替换正文时保留非底部滚动位置、刷新查找命中并在行数增长且未发送时清理待确认文本。
 //! [POS]: 全量载入时扫描一次，流式更新只访问变化的行。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -170,6 +170,74 @@ impl ChatView {
         self.first_user_title = first_title(&self.rows);
         self.needs_list_reset = true;
         self.history_loaded = true;
+    }
+
+    /// Replaces the transcript with a read-only mirror replay while keeping
+    /// the user's scroll position unless they were already at the bottom.
+    pub(super) fn replay_mirror_messages(&mut self, messages: &[Value], cx: &mut Context<Self>) {
+        let was_empty = self.rows.is_empty();
+        let current_file = self.session_file.clone();
+        let session_changed = match self.weixin_mirror.as_mut() {
+            Some(mirror) => {
+                let changed = mirror.replayed_session_file != current_file;
+                mirror.replayed_session_file = current_file;
+                changed
+            }
+            None => false,
+        };
+        let max_scroll = self.list_state.max_offset_for_scrollbar().height;
+        let cur_scroll = -self.list_state.scroll_px_offset_for_scrollbar().y;
+        let near_bottom = max_scroll <= gpui::px(2.) || (max_scroll - cur_scroll) <= gpui::px(16.);
+        let saved_top = self.list_state.logical_scroll_top();
+
+        let mut notices = self.runtime.notices.for_replay();
+        let extra = self
+            .runtime
+            .usage_history
+            .items(self.session_id.as_deref(), &notices);
+        let history = replay(
+            messages,
+            self.plugins.read(cx).session_link_rules(),
+            &mut notices,
+            self.model.as_ref(),
+            &extra,
+        );
+        if !self.running {
+            self.runtime.notices = notices;
+        }
+        self.markdown_cache.clear();
+        self.selection
+            .update(cx, |selection, cx| selection.clear(cx));
+        self.copied = None;
+        self.rows = history;
+        if let Some(mirror) = &mut self.weixin_mirror
+            && !mirror.sending
+            && self.rows.len() > mirror.pending_row_baseline
+        {
+            mirror.pending_user_text = None;
+            mirror.pending_user_images.clear();
+        }
+        self.first_user_title = first_title(&self.rows);
+        self.history_loaded = true;
+        self.needs_list_reset = true;
+        self.inspect_new_links(0, &[], cx);
+        self.needs_list_reset = false;
+        self.reset_timeline(was_empty || session_changed);
+        if was_empty || near_bottom {
+            self.list_state.scroll_to(gpui::ListOffset {
+                item_ix: self.list_state.item_count(),
+                offset_in_item: gpui::px(0.),
+            });
+        } else {
+            let item_count = self.list_state.item_count();
+            self.list_state.scroll_to(gpui::ListOffset {
+                item_ix: saved_top.item_ix.min(item_count),
+                offset_in_item: saved_top.offset_in_item,
+            });
+        }
+        if self.find_bar.is_some() {
+            self.refresh_find_matches(cx);
+        }
     }
 
     pub(super) fn inspect_new_links(

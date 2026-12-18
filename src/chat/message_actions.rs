@@ -1,5 +1,5 @@
-//! [INPUT]: 轮次索引、原始消息、Pi 活动状态、GPUI 剪贴板与分支入口。
-//! [OUTPUT]: 复制、编辑、按轮展开过程。首步可直接收起，折叠时显示最近的公开说明。
+//! [INPUT]: 轮次索引、原始消息、Pi 活动状态、外部镜像标记、GPUI 剪贴板与分支入口。
+//! [OUTPUT]: 复制、编辑、按轮展开过程。在最终回复正上方渲染「执行完成」可展开过程历史胶囊；运行中以 `ActivityCard` 呈现原生高定鎏金动态与中文阶段提示。微信专用标签仅保留复制、导出、时间与过程视图。
 //! [POS]: 结果区只复制当前消息正文。活动提示复用会话时钟，不启动轮询。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -7,7 +7,7 @@ use super::*;
 use timeline::Turn;
 
 pub(super) struct Copied {
-    row: usize,
+    pub(super) row: usize,
     _clear: Task<()>,
 }
 
@@ -190,6 +190,83 @@ impl ChatView {
             .into_any_element()
     }
 
+    /// 最终回复正上方定格的「已完成过程历史胶囊」，点击原地展开/收起思考与工具历史。
+    pub(super) fn render_settled_process_bar(
+        &self,
+        turn: Turn,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = &cx.theme().colors;
+        let summary = turn_summary(turn);
+        let action_label = if turn.open {
+            t!("chat-process-close-history")
+        } else {
+            t!("chat-process-open-history")
+        };
+        let chevron = if turn.open {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronRight
+        };
+        h_flex()
+            .id(("settled-process-bar", turn.start))
+            .w_full()
+            .min_w(px(0.))
+            .h(px(32.))
+            .px(px(12.))
+            .gap(px(8.))
+            .cursor_pointer()
+            .map(|bar| {
+                if colors.is_wallpaper_mode() {
+                    colors.reply_with_radius(bar, 12.)
+                } else {
+                    bar.rounded(px(12.))
+                        .border_1()
+                        .border_color(colors.border)
+                        .bg(colors.element_background.opacity(0.72))
+                }
+            })
+            .hover(|s| s.border_color(colors.gold().opacity(0.55)))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_turn(turn.start, cx)))
+            .child(
+                Icon::new(IconName::Sparkle)
+                    .size(IconSize::XSmall)
+                    .color(Color::Brand),
+            )
+            .child(
+                Label::new(t!("chat-process-done"))
+                    .size(LabelSize::XSmall)
+                    .weight(FontWeight::MEDIUM),
+            )
+            .when(!summary.is_empty(), |bar| {
+                bar.child(
+                    div().min_w(px(0.)).child(
+                        Label::new(summary)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted)
+                            .truncate(),
+                    ),
+                )
+            })
+            .child(div().flex_1())
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap(px(3.))
+                    .child(
+                        Label::new(action_label)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Brand),
+                    )
+                    .child(
+                        Icon::new(chevron)
+                            .size(IconSize::XSmall)
+                            .color(Color::Brand),
+                    ),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn render_missing_result(&self, turn: Turn, cx: &mut Context<Self>) -> AnyElement {
         let colors = &cx.theme().colors;
         let row = h_flex()
@@ -247,15 +324,12 @@ impl ChatView {
             _ => return None,
         };
         let copied = self.copied.as_ref().is_some_and(|c| c.row == index);
+        let bridge_tab = self.is_weixin_bridge_tab();
         // 回退和另开会话会改写输入栏。有草稿时仍可用铅笔安全地编辑。
         let can_fork = self.can_fork() && self.composer.read(cx).text().is_empty();
-        let can_regen_row = (!user && can_copy)
+        let can_regen_row = (!user && can_copy && !bridge_tab)
             .then(|| self.turn_user_row(index))
             .flatten();
-        let turn = self
-            .timeline
-            .turn(index)
-            .filter(|t| !user && t.details && t.answer == Some(index));
         let jump = can_fork.then(|| self.jump_kind(index)).flatten();
         let secondary = h_flex()
             .min_w(px(0.))
@@ -354,7 +428,7 @@ impl ChatView {
                         .color(Color::Brand),
                 )
             })
-            .when(user, |bar| {
+            .when(user && !bridge_tab, |bar| {
                 let editing = self.editing.as_ref().is_some_and(|edit| edit.row == index);
                 bar.child(
                     IconButton::new(("edit-message", index), IconName::Pencil)
@@ -387,8 +461,7 @@ impl ChatView {
                             this.regenerate_answer(index, window, cx)
                         })),
                 )
-            })
-            .when_some(turn, |bar, turn| bar.child(self.process_toggle(turn, cx)));
+            });
         let actions = h_flex()
             .h(px(24.))
             .w_full()
@@ -418,71 +491,22 @@ impl ChatView {
         if !self.show_progress() {
             return None;
         }
-        let label = self.activity()?;
+        let (phase, label) = self.activity_state()?;
         let turn = self
             .timeline
             .current()
             .filter(|t| t.details && self.running);
         let count = turn.map_or(0, |t| t.tools);
-        let update = turn
-            .and_then(|t| t.update)
-            .and_then(|row| match self.rows.get(row) {
-                Some(Row::Assistant { text, .. }) => Some(sessions::one_line(text, 160)),
-                _ => None,
-            });
-        let status = h_flex()
-            .min_w(px(0.))
-            .max_w_full()
-            .gap(px(8.))
-            .pl(px(12.))
-            .pr(px(8.))
-            .h(px(32.))
-            .child(Spinner::new().size(IconSize::Medium).color(Color::Brand))
-            .child(
-                div().min_w(px(0.)).child(
-                    Label::new(if count > 0 && self.narrow_composer {
-                        format!("{label} ×{count}")
-                    } else {
-                        label
-                    })
-                    .size(LabelSize::Small)
-                    .truncate(),
-                ),
-            )
-            .when(count > 0 && !self.narrow_composer, |bar| {
-                bar.child(
-                    Label::new(t!("chat-process-tools", count = count))
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted),
-                )
-            })
-            .when_some(turn, |bar, turn| bar.child(self.process_toggle(turn, cx)));
-        let colors = &cx.theme().colors;
-        let strip = v_flex()
-            .min_w(px(0.))
-            .max_w_full()
-            .when(update.is_some(), |bar| {
-                bar.w(px(self.transcript_width.min(408.)))
-            })
-            .when(colors.is_wallpaper_mode(), |bar| {
-                colors.reply_with_radius(bar, 16.)
-            })
-            .child(status)
-            .when_some(update, |bar, text| {
-                bar.child(
-                    div()
-                        .min_w(px(0.))
-                        .w_full()
-                        .flex_none()
-                        .px(px(14.))
-                        .pb(px(8.))
-                        .overflow_hidden()
-                        .text_size(LabelSize::Small.pixels())
-                        .line_height(LabelSize::Small.line_height())
-                        .text_color(colors.text)
-                        .child(clamped_text(text, 1)),
-                )
-            });
+        let elapsed = self
+            .turn_started
+            .map(|started| started.elapsed().as_millis() as u64)
+            .filter(|ms| *ms >= 1000)
+            .map(format_duration);
+        let strip = ActivityCard::new(phase, label)
+            .elapsed(elapsed)
+            .tool_count(count)
+            .trailing(turn.map(|t| self.process_toggle(t, cx)))
+            .render(cx);
         Some(
             h_flex()
                 .w_full()

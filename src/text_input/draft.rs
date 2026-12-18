@@ -56,7 +56,7 @@ fn shift_chips(chips: &mut Vec<Chip>, range: Range<usize>, inserted: usize) {
     });
 }
 
-fn prompt(content: &str, attachments: &[Chip]) -> String {
+fn strip_attachments(content: &str, attachments: &[Chip]) -> (String, bool) {
     let mut text = content.to_owned();
     let mut image = false;
     for chip in attachments.iter().rev() {
@@ -70,6 +70,11 @@ fn prompt(content: &str, attachments: &[Chip]) -> String {
             }
         }
     }
+    (text, image)
+}
+
+fn prompt(content: &str, attachments: &[Chip]) -> String {
+    let (text, image) = strip_attachments(content, attachments);
     // 单独发图也给 Pi 留一条非空文本，避免部分提供方忽略没有文字的消息。
     if image && text.trim().is_empty() {
         format!("[{}]", t!("attachment-image-label"))
@@ -132,6 +137,10 @@ impl TextInput {
 
     pub fn submit_text(&self) -> String {
         prompt(&self.content, &self.attachments)
+    }
+
+    pub(crate) fn submit_text_raw(&self) -> String {
+        strip_attachments(&self.content, &self.attachments).0
     }
 
     pub(crate) fn images(&self) -> impl Iterator<Item = &Arc<gpui::Image>> {

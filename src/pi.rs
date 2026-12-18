@@ -1,5 +1,5 @@
 //! [INPUT]: 启动配置、PATH、子进程、配置文件及 JSONL 传输。
-//! [OUTPUT]: 发现终端 Pi。缺失时提供安装入口。按会话配置启动 RPC 并提供 MCP 管理。
+//! [OUTPUT]: 发现终端 Pi。缺失时提供安装入口。按会话配置启动 RPC、提供 MCP 管理，并为只读外部镜像提供零进程占位安装。
 //! [POS]: 所有 Pi 子进程复用启动配置的环境。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -235,6 +235,18 @@ impl Installation {
     /// way (the login runs in a pseudo-terminal).
     pub fn environment(&self) -> Vec<(String, OsString)> {
         self.launch.environment(&self.executable)
+    }
+
+    /// A stand-in installation for a read-only mirror session. No pi process
+    /// starts from it.
+    pub(crate) fn mirror_placeholder() -> Self {
+        Self {
+            executable: PathBuf::from("pi"),
+            version: Version::app(),
+            launch: Launch::default(),
+            capabilities: std::sync::Arc::new(capabilities::Capabilities::default()),
+            stamp: capabilities::Stamp::default(),
+        }
     }
 }
 

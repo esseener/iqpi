@@ -1,6 +1,6 @@
 //! [INPUT]: 打开的 Pi 会话、未发送内容、窗口退出事件、更新重启请求与主题确认框。
-//! [OUTPUT]: 关闭会话、移除项目、退出窗口和重启更新前统一提示并在真退出前并发停机全部活跃 Pi 子进程；Windows 开启托盘关闭隐藏且托盘存活时先隐藏窗口。
-//! [POS]: 只决定是否可以关闭或重启。HubView 与 AutoUpdater 负责执行释放和切换。
+//! [OUTPUT]: 关闭会话、移除项目、退出窗口和重启更新前统一提示并在真退出前并发停机全部活跃 Pi 子进程；跟随模式真退出时同步停止微信桥接守护进程；Windows 开启托盘关闭隐藏且托盘存活时先隐藏窗口。
+//! [POS]: 只决定是否可以关闭或重启。HubView 与 AutoUpdater 负责执行释放和切换；微信专用标签仅保持直连会话。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 use super::*;
@@ -110,12 +110,22 @@ impl HubView {
             hub.update(cx, |hub, cx| {
                 let can = hub.can_close_now(&Target::Quit, window, cx);
                 if can {
-                    hub.shutdown_open_chats(cx);
+                    hub.shutdown_for_quit(cx);
                 }
                 can
             })
             .unwrap_or(true)
         });
+    }
+
+    /// 真正退出时先停机活跃 Pi 子进程；跟随模式下同步停止原生微信桥接守护进程。
+    pub(super) fn shutdown_for_quit(&mut self, cx: &mut Context<Self>) {
+        self.shutdown_open_chats(cx);
+        if Settings::get(cx).wechat_bridge_mode == crate::settings::WechatBridgeMode::FollowIqpi
+            && (self.weixin_bridge_probe.installed || crate::weixin_bridge::has_state_dir_install())
+        {
+            crate::weixin_bridge::stop_daemon_sync(std::time::Duration::from_secs(6));
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -263,7 +273,7 @@ impl HubView {
             Target::Session(view) => self.close_chat(&view, cx),
             Target::Project(path) => self.remove_workspace(&path, cx),
             Target::Quit => {
-                self.shutdown_open_chats(cx);
+                self.shutdown_for_quit(cx);
                 cx.quit();
             }
             Target::RestartToUpdate => {

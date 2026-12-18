@@ -1,5 +1,5 @@
 //! [INPUT]: 工具行输出、参数、附加数据、Pi 临时日志与扩展状态。
-//! [OUTPUT]: 按页隔离选区键并分页查看复制工具记录，规范化 Windows 临时日志路径，实时查看扩展文本。
+//! [OUTPUT]: 按页隔离选区键并分页查看复制工具记录，规范化 Windows 临时日志路径，实时查看扩展文本与微信专用标签直连诊断。
 //! [POS]: 预览行与弹层共用原始记录。切页时取消旧读取，防止回执覆盖其他页。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -113,6 +113,13 @@ impl ChatView {
 
     pub(crate) fn show_extension_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.start_viewer(None, Page::Output, ListAlignment::Top, window, cx);
+        if self.is_weixin_bridge_tab() {
+            let text = self.weixin_mirror_diagnostic_text();
+            if let Some(viewer) = self.log_viewer.as_mut() {
+                viewer.set_content(Arc::from(text));
+            }
+            cx.notify();
+        }
     }
 
     fn start_viewer(

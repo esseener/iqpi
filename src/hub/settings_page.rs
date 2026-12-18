@@ -1,5 +1,5 @@
-//! [INPUT]: HubView、主题、项目的 Pi 配置、壁纸滑轨状态和各分类渲染器。
-//! [OUTPUT]: 提供分类切换及壳内的助理口吻、外观、Windows 托盘/通知/自启、微信随软保活开关和语言控件。
+//! [INPUT]: HubView、主题、项目的 Pi 配置、壁纸滑轨状态、原生微信桥接探测与各分类渲染器。
+//! [OUTPUT]: 提供分类切换及壳内的助理口吻、外观、Windows 托盘/通知/自启、微信随软保活/桥接状态/模式与电脑同步手机开关和语言控件。
 //! [POS]: 每次只构建当前分类，保持会话原位。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -819,22 +819,148 @@ impl HubView {
                 autostart_control,
             ));
         }
-        out.push(row(
-            t!("settings-wechat-auto-connect").into(),
-            t!("settings-wechat-auto-connect-about").into(),
-            segmented(
-                "wechat_auto_connect",
-                vec![
-                    (json!(true), t!("wallpaper-on"), current.wechat_auto_connect),
-                    (
-                        json!(false),
-                        t!("wallpaper-off"),
-                        !current.wechat_auto_connect,
-                    ),
-                ],
-                cx,
-            ),
-        ));
+        if self.weixin_bridge_probe.installed {
+            let probe = &self.weixin_bridge_probe;
+            let mut parts = vec![crate::weixin_bridge::status_label(probe)];
+            if let Some(pid) = probe.pid {
+                let label = format!("PID {pid}");
+                if !parts[0].contains(&label) {
+                    parts.push(label);
+                }
+            }
+            if let Some(workspace) = &probe.workspace {
+                parts.push(sessions::display_path(workspace));
+            }
+            if let Some(error) = &self.weixin_bridge_error {
+                parts.push(error.clone());
+            }
+            let description: SharedString = parts.join(" · ").into();
+            let busy = self.weixin_bridge_busy;
+            let stopped = matches!(
+                probe.state,
+                crate::weixin_bridge::BridgeState::Stopped
+                    | crate::weixin_bridge::BridgeState::NotInstalled
+            );
+            let mut controls = h_flex().flex_wrap().justify_end().gap(px(6.)).child(
+                Button::new("settings-weixin-open-live", t!("weixin-action-open-live"))
+                    .size(ButtonSize::Compact)
+                    .style(ButtonStyle::Filled)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_or_focus_weixin_mirror(true, cx);
+                    })),
+            );
+            if stopped {
+                controls = controls.child(
+                    Button::new("settings-weixin-start", t!("weixin-action-start"))
+                        .size(ButtonSize::Compact)
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.run_weixin_bridge_action(
+                                crate::weixin_bridge::BridgeAction::Start,
+                                cx,
+                            );
+                        })),
+                );
+            } else {
+                controls = controls
+                    .child(
+                        Button::new("settings-weixin-restart", t!("weixin-action-restart"))
+                            .size(ButtonSize::Compact)
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.run_weixin_bridge_action(
+                                    crate::weixin_bridge::BridgeAction::Restart,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new("settings-weixin-stop", t!("weixin-action-stop"))
+                            .size(ButtonSize::Compact)
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.run_weixin_bridge_action(
+                                    crate::weixin_bridge::BridgeAction::Stop,
+                                    cx,
+                                );
+                            })),
+                    );
+            }
+            if let Some(log) = probe.log_path.clone() {
+                controls = controls.child(
+                    Button::new("settings-weixin-log", t!("weixin-action-log"))
+                        .size(ButtonSize::Compact)
+                        .disabled(busy)
+                        .on_click(move |_, _, _| {
+                            platform::reveal_in_file_manager(&log);
+                        }),
+                );
+            }
+            out.push(row(
+                t!("settings-weixin-bridge").into(),
+                description,
+                controls.into_any_element(),
+            ));
+            out.push(row(
+                t!("settings-weixin-bridge-mode").into(),
+                t!("settings-weixin-bridge-mode-about").into(),
+                segmented(
+                    "wechat_bridge_mode",
+                    vec![
+                        (
+                            json!("independent"),
+                            t!("settings-weixin-mode-independent"),
+                            current.wechat_bridge_mode
+                                == crate::settings::WechatBridgeMode::Independent,
+                        ),
+                        (
+                            json!("follow_iqpi"),
+                            t!("settings-weixin-mode-follow"),
+                            current.wechat_bridge_mode
+                                == crate::settings::WechatBridgeMode::FollowIqpi,
+                        ),
+                    ],
+                    cx,
+                ),
+            ));
+            out.push(row(
+                t!("settings-weixin-sync-phone").into(),
+                t!("settings-weixin-sync-phone-about").into(),
+                segmented(
+                    "wechat_sync_pc_to_phone",
+                    vec![
+                        (
+                            json!(true),
+                            t!("wallpaper-on"),
+                            current.wechat_sync_pc_to_phone,
+                        ),
+                        (
+                            json!(false),
+                            t!("wallpaper-off"),
+                            !current.wechat_sync_pc_to_phone,
+                        ),
+                    ],
+                    cx,
+                ),
+            ));
+        } else {
+            out.push(row(
+                t!("settings-wechat-auto-connect").into(),
+                t!("settings-wechat-auto-connect-about").into(),
+                segmented(
+                    "wechat_auto_connect",
+                    vec![
+                        (json!(true), t!("wallpaper-on"), current.wechat_auto_connect),
+                        (
+                            json!(false),
+                            t!("wallpaper-off"),
+                            !current.wechat_auto_connect,
+                        ),
+                    ],
+                    cx,
+                ),
+            ));
+        }
         out
     }
 

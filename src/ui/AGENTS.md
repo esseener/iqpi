@@ -1,7 +1,8 @@
 # src/ui/
 > L2 | Parent: ../AGENTS.md
 
-- `animation.rs` 仅在可见加载状态下启动 80 毫秒计时器。
+- `activity_bar.rs` 原生自绘黑曜石鎏金高定运行态状态条（30×30 GPU 矢量鎏金星环、极光玻璃幕、上下双轨液态金扫光与英文工具名中文短词映射），双端共用、空闲零耗时。
+- `animation.rs` 在运行态黑金条可见时以 `window.request_animation_frame()` 锁定 60 FPS VSync，普通加载走 80ms 节流，空闲时零帧零 CPU。
 - `button.rs` 统一文字和图标按钮。发送和重发使用金箔胶囊。
 - `code_block.rs` 基于受限全局状态保留代码块开关（换行/折叠/另存为/复制反馈）、内联 SVG、浏览器预览与表格导出。
 - `foil.rs` 共享箔面填充、`highlights_for` 高亮采样和空心圆角描边。为小字和图标采样。

@@ -1,5 +1,5 @@
-//! [INPUT]: 鼠标位置、会话行、活动任务和侧栏分区状态。
-//! [OUTPUT]: 会话和分组复用整理菜单。仅单条会话允许改名、归档、关闭和删除。
+//! [INPUT]: 鼠标位置、会话行、活动任务、原生微信镜像标记和侧栏分区状态。
+//! [OUTPUT]: 会话和分组复用整理菜单。仅单条会话允许改名、归档、关闭和删除；微信专用标签只保留定位文件与关闭标签。
 //! [POS]: 整理只写 iqpi。关闭和删除复用原来的确认，外部文件由系统定位。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -208,150 +208,180 @@ impl HubView {
             ));
             choices.push(rule());
         }
+        let mirror = !batch
+            && (row
+                .open_chat
+                .as_ref()
+                .is_some_and(|view| view.read(cx).is_weixin_bridge_tab())
+                || row
+                    .file
+                    .as_deref()
+                    .is_some_and(crate::weixin_bridge::is_bridge_session_path));
         match &menu.page {
             MenuPage::Main => {
-                if lane != Lane::Archived {
-                    if batch {
-                        choices.push(
-                            div()
-                                .px(px(8.))
-                                .py(px(4.))
-                                .child(
-                                    Label::new(t!(
-                                        "sidebar-selected",
-                                        count = menu.batch.len().to_string()
-                                    ))
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Muted),
-                                )
-                                .into_any_element(),
-                        );
-                    } else {
+                if mirror {
+                    if has_file {
                         choices.push(item(
-                            "rename",
-                            IconName::Pencil,
-                            t!("hub-rename"),
-                            Item::Rename,
+                            "reveal",
+                            IconName::FolderOpen,
+                            t!("sidebar-reveal"),
+                            Item::Reveal,
                             true,
                         ));
                     }
-                    if has_file {
-                        let pinned = targets.iter().all(|r| r.mark.lane == Lane::Pinned);
-                        choices.push(change(
-                            "pin",
-                            IconName::Pin,
-                            if pinned {
-                                t!("sidebar-unpin")
-                            } else {
-                                t!("sidebar-pin")
-                            },
-                            Change::Move(if pinned { Lane::Active } else { Lane::Pinned }),
-                            true,
-                        ));
-                        choices.push(change(
-                            "read",
-                            if unread {
-                                IconName::Eye
-                            } else {
-                                IconName::EyeOff
-                            },
-                            if unread {
-                                t!("sidebar-mark-read")
-                            } else {
-                                t!("sidebar-mark-unread")
-                            },
-                            Change::Read(unread),
-                            true,
-                        ));
+                    if row.open_chat.is_some() {
                         choices.push(item(
-                            "group",
-                            IconName::Folder,
-                            t!("sidebar-group"),
-                            Item::Group,
+                            "close",
+                            IconName::Close,
+                            t!("hub-close-session"),
+                            Item::Close,
                             true,
                         ));
-                        choices.push(rule());
-                        if targets
-                            .iter()
-                            .any(|r| matches!(r.mark.lane, Lane::Snoozed | Lane::Settled))
-                        {
-                            choices.push(change(
-                                "resume",
-                                IconName::Restore,
-                                if lane == Lane::Snoozed {
-                                    t!("sidebar-wake")
-                                } else {
-                                    t!("sidebar-reopen")
-                                },
-                                Change::Move(Lane::Active),
+                    }
+                } else {
+                    if lane != Lane::Archived {
+                        if batch {
+                            choices.push(
+                                div()
+                                    .px(px(8.))
+                                    .py(px(4.))
+                                    .child(
+                                        Label::new(t!(
+                                            "sidebar-selected",
+                                            count = menu.batch.len().to_string()
+                                        ))
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted),
+                                    )
+                                    .into_any_element(),
+                            );
+                        } else {
+                            choices.push(item(
+                                "rename",
+                                IconName::Pencil,
+                                t!("hub-rename"),
+                                Item::Rename,
                                 true,
                             ));
                         }
-                        if !targets
-                            .iter()
-                            .all(|r| matches!(r.mark.lane, Lane::Snoozed | Lane::Settled))
-                        {
+                        if has_file {
+                            let pinned = targets.iter().all(|r| r.mark.lane == Lane::Pinned);
                             choices.push(change(
-                                "settle",
-                                IconName::Check,
-                                t!("sidebar-settle"),
-                                Change::Move(Lane::Settled),
-                                !running,
+                                "pin",
+                                IconName::Pin,
+                                if pinned {
+                                    t!("sidebar-unpin")
+                                } else {
+                                    t!("sidebar-pin")
+                                },
+                                Change::Move(if pinned { Lane::Active } else { Lane::Pinned }),
+                                true,
+                            ));
+                            choices.push(change(
+                                "read",
+                                if unread {
+                                    IconName::Eye
+                                } else {
+                                    IconName::EyeOff
+                                },
+                                if unread {
+                                    t!("sidebar-mark-read")
+                                } else {
+                                    t!("sidebar-mark-unread")
+                                },
+                                Change::Read(unread),
+                                true,
                             ));
                             choices.push(item(
-                                "later",
-                                IconName::Clock,
-                                t!("sidebar-later"),
-                                Item::Snooze,
-                                allowed(Change::Snooze(1)),
+                                "group",
+                                IconName::Folder,
+                                t!("sidebar-group"),
+                                Item::Group,
+                                true,
                             ));
+                            choices.push(rule());
+                            if targets
+                                .iter()
+                                .any(|r| matches!(r.mark.lane, Lane::Snoozed | Lane::Settled))
+                            {
+                                choices.push(change(
+                                    "resume",
+                                    IconName::Restore,
+                                    if lane == Lane::Snoozed {
+                                        t!("sidebar-wake")
+                                    } else {
+                                        t!("sidebar-reopen")
+                                    },
+                                    Change::Move(Lane::Active),
+                                    true,
+                                ));
+                            }
+                            if !targets
+                                .iter()
+                                .all(|r| matches!(r.mark.lane, Lane::Snoozed | Lane::Settled))
+                            {
+                                choices.push(change(
+                                    "settle",
+                                    IconName::Check,
+                                    t!("sidebar-settle"),
+                                    Change::Move(Lane::Settled),
+                                    !running,
+                                ));
+                                choices.push(item(
+                                    "later",
+                                    IconName::Clock,
+                                    t!("sidebar-later"),
+                                    Item::Snooze,
+                                    allowed(Change::Snooze(1)),
+                                ));
+                            }
+                            if !batch {
+                                choices.push(change(
+                                    "archive",
+                                    IconName::Archive,
+                                    t!("sidebar-archive"),
+                                    Change::Move(Lane::Archived),
+                                    !running,
+                                ));
+                            }
                         }
-                        if !batch {
-                            choices.push(change(
-                                "archive",
-                                IconName::Archive,
-                                t!("sidebar-archive"),
-                                Change::Move(Lane::Archived),
-                                !running,
-                            ));
-                        }
+                    } else {
+                        choices.push(change(
+                            "restore",
+                            IconName::Restore,
+                            t!("sidebar-restore"),
+                            Change::Move(Lane::Active),
+                            true,
+                        ));
                     }
-                } else {
-                    choices.push(change(
-                        "restore",
-                        IconName::Restore,
-                        t!("sidebar-restore"),
-                        Change::Move(Lane::Active),
-                        true,
-                    ));
-                }
-                if has_file && !batch {
-                    choices.push(item(
-                        "reveal",
-                        IconName::FolderOpen,
-                        t!("sidebar-reveal"),
-                        Item::Reveal,
-                        true,
-                    ));
-                }
-                if row.open_chat.is_some() && !batch {
-                    choices.push(item(
-                        "close",
-                        IconName::Close,
-                        t!("hub-close-session"),
-                        Item::Close,
-                        true,
-                    ));
-                }
-                if has_file && !batch {
-                    choices.push(rule());
-                    choices.push(item(
-                        "delete",
-                        IconName::Trash,
-                        t!("hub-delete-menu"),
-                        Item::Delete,
-                        !running,
-                    ));
+                    if has_file && !batch {
+                        choices.push(item(
+                            "reveal",
+                            IconName::FolderOpen,
+                            t!("sidebar-reveal"),
+                            Item::Reveal,
+                            true,
+                        ));
+                    }
+                    if row.open_chat.is_some() && !batch {
+                        choices.push(item(
+                            "close",
+                            IconName::Close,
+                            t!("hub-close-session"),
+                            Item::Close,
+                            true,
+                        ));
+                    }
+                    if has_file && !batch {
+                        choices.push(rule());
+                        choices.push(item(
+                            "delete",
+                            IconName::Trash,
+                            t!("hub-delete-menu"),
+                            Item::Delete,
+                            !running,
+                        ));
+                    }
                 }
             }
             MenuPage::Snooze => {

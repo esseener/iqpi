@@ -1,6 +1,6 @@
 //! [INPUT]: 具有 sessions 权限的插件请求和 Pi 回执。
 //! [OUTPUT]: 校验会话操作。插件提问唤醒侧栏会话。按请求编号配对排队回执。
-//! [POS]: 使用原请求编号回复调用者。展示复用当前会话的附件标签。
+//! [POS]: 使用原请求编号回复调用者。展示复用当前会话的附件标签。微信专用标签拒绝改名与身份变更命令。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 //!
 //! Session control for plugins with the `sessions` permission: prompts,
@@ -188,6 +188,14 @@ impl ChatView {
     pub fn plugin_rpc(&mut self, params: &Value, reply: PluginReply, cx: &mut Context<Self>) {
         let command = &params["command"];
         let kind = command["type"].as_str().unwrap_or_default();
+        if kind == "set_session_name" && self.is_weixin_bridge_tab() {
+            reply.finish(
+                &self.plugins,
+                Err("cannot rename a WeChat bridge session".into()),
+                cx,
+            );
+            return;
+        }
         if !RPC_ALLOWED.contains(&kind) {
             let error = format!(
                 "pi command \"{kind}\" is not available to plugins; allowed: {}",

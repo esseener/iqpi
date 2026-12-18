@@ -1,5 +1,5 @@
 //! [INPUT]: Pi 安装清单、检查时间、会话所用版本和更新偏好。
-//! [OUTPUT]: 显示检查记录、能力差异及已连接会话。按需刷新模型目录。
+//! [OUTPUT]: 显示检查记录、能力差异及已连接会话。按需刷新模型目录。跳过微信专用标签。
 //! [POS]: 引擎页默认只显示状态行。用户展开后才构造详细操作。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -145,7 +145,12 @@ impl HubView {
                     )
                 }),
         );
-        if let Some(chat) = self.active_chat.as_ref().map(|c| c.read(cx)) {
+        if let Some(chat) = self
+            .active_chat
+            .as_ref()
+            .map(|c| c.read(cx))
+            .filter(|c| !c.is_weixin_bridge_tab())
+        {
             let (version, commands) = chat.pi_status();
             let text = match commands {
                 Some(count) => t!("piup-runtime", version = version, count = count),

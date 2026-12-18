@@ -1,5 +1,5 @@
 //! [INPUT]: 项目内可见的会话行、Ctrl 或 Shift 单击、分组右键和整理菜单。
-//! [OUTPUT]: 按文件标识多选，在同一次撤销中提交整组修改。
+//! [OUTPUT]: 按文件标识多选，在同一次撤销中提交整组修改，并排除微信专用标签。
 //! [POS]: 选择只在当前窗口存活。批量操作不关闭、归档或删除会话。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -70,6 +70,21 @@ impl HubView {
         event: &ClickEvent,
         cx: &mut Context<Self>,
     ) -> bool {
+        if row
+            .open_chat
+            .as_ref()
+            .is_some_and(|v| v.read(cx).is_weixin_bridge_tab())
+            || row
+                .file
+                .as_deref()
+                .is_some_and(crate::weixin_bridge::is_bridge_session_path)
+        {
+            if !self.selection.is_empty() {
+                self.selection.clear();
+                cx.notify();
+            }
+            return false;
+        }
         let modifiers = event.modifiers();
         let toggle = modifiers.secondary();
         if (!toggle && !modifiers.shift) || row.mark.lane == Lane::Archived {
@@ -93,6 +108,15 @@ impl HubView {
             let rows = self.session_rows(project, cx);
             let compact = rows.iter().all(|r| r.section() == Lane::Active);
             rows.into_iter()
+                .filter(|r| {
+                    !r.open_chat
+                        .as_ref()
+                        .is_some_and(|v| v.read(cx).is_weixin_bridge_tab())
+                        && !r
+                            .file
+                            .as_deref()
+                            .is_some_and(crate::weixin_bridge::is_bridge_session_path)
+                })
                 .filter(|r| r.mark.lane != Lane::Archived && self.visible_row(r, compact))
                 .filter_map(|r| r.file)
                 .collect::<Vec<_>>()
@@ -144,10 +168,24 @@ impl HubView {
         let Some(project) = self.workspaces.iter().find(|entry| entry.path == path) else {
             return;
         };
-        let rows = self.session_rows(project, cx);
-        let mut group = rows
+        let rows: Vec<_> = self
+            .session_rows(project, cx)
             .into_iter()
-            .filter(|r| r.section() == lane && r.mark.group == name && r.file.is_some());
+            .filter(|r| {
+                r.section() == lane
+                    && r.mark.group == name
+                    && r.file.is_some()
+                    && !r
+                        .open_chat
+                        .as_ref()
+                        .is_some_and(|v| v.read(cx).is_weixin_bridge_tab())
+                    && !r
+                        .file
+                        .as_deref()
+                        .is_some_and(crate::weixin_bridge::is_bridge_session_path)
+            })
+            .collect();
+        let mut group = rows.into_iter();
         let Some(row) = group.next() else { return };
         self.selection = Selection {
             project: path.to_owned(),
@@ -178,6 +216,19 @@ impl HubView {
         let now = sidebar::now();
         let mut changes = Vec::with_capacity(rows.len());
         for row in rows {
+            if row
+                .open_chat
+                .as_ref()
+                .is_some_and(|v| v.read(cx).is_weixin_bridge_tab())
+                || row
+                    .file
+                    .as_deref()
+                    .is_some_and(crate::weixin_bridge::is_bridge_session_path)
+            {
+                self.notice = Some((t!("sidebar-batch-changed"), Color::Warning));
+                cx.notify();
+                return;
+            }
             let Some(file) = row.file.as_ref() else {
                 return;
             };

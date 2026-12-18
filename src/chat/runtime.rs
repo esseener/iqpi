@@ -1,5 +1,5 @@
-//! [INPUT]: 队列、命令输出、扩展状态、追加条目和本配置的显示偏好。
-//! [OUTPUT]: 配对队列与草稿。拼接命令增量。分发公开消息、压缩摘要、用量、活跃扩展渠道在线判定与凭证过期状态复位。
+//! [INPUT]: 队列、命令输出、扩展状态、追加条目、原生微信镜像探测和本配置的显示偏好。
+//! [OUTPUT]: 配对队列与草稿。拼接命令增量。分发公开消息、压缩摘要、用量、活跃扩展渠道在线判定与微信专用标签状态徽章（处理中优先），并复位凭证过期状态。
 //! [POS]: 状态只属于本次连接（包含渠道活跃/已连判定），临时组件不进入历史，不改写用户命名。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -675,6 +675,36 @@ impl ChatView {
 
     /// 仅返回当前会话中已启用/连接中的扩展渠道徽章；已停止或暂停的状态（如 `[微信 ⏸]`）不显示。
     pub fn runtime_badges(&self) -> Vec<RuntimeBadge> {
+        if self.is_weixin_bridge_tab() {
+            let Some(mirror) = self.weixin_mirror.as_ref() else {
+                return Vec::new();
+            };
+            let (tone, label) = if self.weixin_is_busy() {
+                (BadgeTone::Brand, t!("weixin-badge-busy"))
+            } else {
+                match mirror.probe.state {
+                    crate::weixin_bridge::BridgeState::Running => {
+                        (BadgeTone::Active, t!("weixin-badge-online"))
+                    }
+                    crate::weixin_bridge::BridgeState::WaitingLogin => {
+                        (BadgeTone::Pending, t!("weixin-badge-login"))
+                    }
+                    crate::weixin_bridge::BridgeState::Starting => {
+                        (BadgeTone::Pending, t!("weixin-badge-starting"))
+                    }
+                    crate::weixin_bridge::BridgeState::Stopped
+                    | crate::weixin_bridge::BridgeState::NotInstalled => {
+                        (BadgeTone::Paused, t!("weixin-badge-stopped"))
+                    }
+                }
+            };
+            return vec![RuntimeBadge {
+                key: "weixin".to_string(),
+                raw: label.clone(),
+                label,
+                tone,
+            }];
+        }
         if !matches!(self.connection, Connection::Ready(_)) {
             return Vec::new();
         }

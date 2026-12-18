@@ -1,5 +1,5 @@
 //! [INPUT]: 启动配置、窗口内重载确认和各会话的即时状态。
-//! [OUTPUT]: 按启动配置探测一次 Pi。批量重载保留临时会话与终端独占会话。
+//! [OUTPUT]: 按启动配置探测一次 Pi。批量重载保留临时会话与终端独占会话，并跳过微信专用标签。
 //! [POS]: 执行前复核会话与配置。只有明确授权才能打断任务。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -41,6 +41,14 @@ impl HubView {
     ) {
         let force = params["force"].as_bool() == Some(true);
         let project = chat.read(cx).workspace().to_path_buf();
+        if chat.read(cx).is_weixin_bridge_tab() {
+            reply.finish(
+                &self.plugins,
+                Err("cannot reload a read-only external WeChat bridge session".into()),
+                cx,
+            );
+            return;
+        }
         if self.pi_updating.is_some() || self.reloading.contains(&project) {
             reply.finish(
                 &self.plugins,
@@ -144,14 +152,22 @@ impl HubView {
             if entry.chats.is_empty() || !projects.contains(&entry.path) {
                 continue;
             }
-            let batch = grouped.entry(self.setup_key(&entry.path, cx)).or_default();
-            batch.projects.insert(entry.path.clone());
+            let mut targets = HashMap::new();
             for chat in &entry.chats {
-                batch.targets.insert(
+                if chat.view.read(cx).is_weixin_bridge_tab() {
+                    continue;
+                }
+                targets.insert(
                     chat.view.entity_id(),
                     manual && !chat.view.read(cx).can_reload_after_update(),
                 );
             }
+            if targets.is_empty() {
+                continue;
+            }
+            let batch = grouped.entry(self.setup_key(&entry.path, cx)).or_default();
+            batch.projects.insert(entry.path.clone());
+            batch.targets.extend(targets);
         }
         grouped
     }
@@ -289,6 +305,9 @@ impl HubView {
                 continue;
             }
             for chat in &entry.chats {
+                if chat.view.read(cx).is_weixin_bridge_tab() {
+                    continue;
+                }
                 let confirmed = if let Some(batch) = batch {
                     let Some(confirmed) = batch.targets.get(&chat.view.entity_id()) else {
                         continue;

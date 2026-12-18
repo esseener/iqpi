@@ -1,11 +1,12 @@
 //! [INPUT]: 会话行、思考显示偏好、角色气泡样式、Markdown 缓存和选区。
-//! [OUTPUT]: 每轮显示结果气泡。展开时显示中途说明、思考、工具、用量和扩展消息。
-//! [POS]: 虚拟列表测高前给正文确定列宽。短段落和清单复用测量结果。
+//! [OUTPUT]: 每轮显示紧凑时间轴阶段小结与结果气泡；展开时显示思考、工具、用量和扩展消息。微信专用标签隐藏重试按钮。
+//! [POS]: 虚拟列表测高前给正文确定列宽。阶段小结卡片供微信实时状态共用。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 use super::*;
 
 use super::markdown_cache::SHORT_MESSAGE_BYTES;
+use super::milestone::{is_long_milestone, milestone_toggle_button, render_milestone_card};
 const USER_INSET: f32 = 16.;
 const USER_SHARE: f32 = 0.82;
 const REPLY_LEFT: f32 = 12.;
@@ -182,6 +183,7 @@ impl ChatView {
                 )
                 .into_any_element(),
             Row::Assistant {
+                at,
                 text,
                 thinking,
                 streaming,
@@ -189,6 +191,76 @@ impl ChatView {
                 thought_overrides,
                 ..
             } => {
+                if item.kind == timeline::Kind::Milestone {
+                    let expanded = self.milestone_expanded.contains(&index);
+                    let toggle_btn = is_long_milestone(text).then(|| {
+                        milestone_toggle_button(
+                            ("milestone-toggle", index),
+                            expanded,
+                            cx.listener(move |this, _, _, cx| {
+                                if !this.milestone_expanded.remove(&index) {
+                                    this.milestone_expanded.insert(index);
+                                }
+                                this.invalidate_row(index);
+                                cx.notify();
+                            }),
+                            &colors,
+                        )
+                    });
+                    let copied = self.copied.as_ref().is_some_and(|c| c.row == index);
+                    let copy_btn = Some(
+                        div()
+                            .opacity(if copied { 1. } else { 0. })
+                            .group_hover(ROW_GROUP, |s| s.opacity(1.))
+                            .child(
+                                IconButton::new(
+                                    ("copy-milestone", index),
+                                    if copied {
+                                        IconName::Check
+                                    } else {
+                                        IconName::Copy
+                                    },
+                                )
+                                .icon_size(IconSize::Small)
+                                .icon_color(if copied { Color::Brand } else { Color::Muted })
+                                .tooltip(Tooltip::text(if copied {
+                                    t!("chat-message-copied")
+                                } else {
+                                    t!("menu-copy")
+                                }))
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.copy_message(index, cx)),
+                                ),
+                            )
+                            .into_any_element(),
+                    );
+                    let card = render_milestone_card(
+                        &format!("{index}:milestone"),
+                        at.map(|ms| format_time(ms, false)),
+                        text,
+                        answer.as_deref(),
+                        expanded,
+                        toggle_btn,
+                        copy_btn,
+                        &self.selection,
+                        window,
+                        cx,
+                    );
+                    let find_hit = self.find_current_row() == Some(index);
+                    return h_flex()
+                        .id(("milestone-row", index))
+                        .group(ROW_GROUP)
+                        .when(find_hit, |row| {
+                            row.bg(colors.element_selected.opacity(0.45))
+                        })
+                        .w_full()
+                        .min_w(px(0.))
+                        .justify_center()
+                        .px(px(ROW_GUTTER))
+                        .py(px(2.))
+                        .child(transcript_column(self.transcript_width).child(card))
+                        .into_any_element();
+                }
                 if item.kind != timeline::Kind::Message {
                     let thoughts = self.runtime.visible_thoughts(thinking);
                     let details = v_flex()
@@ -345,7 +417,7 @@ impl ChatView {
                                             .size(LabelSize::Small),
                                     ),
                                 )
-                                .when(retry_row, |banner| {
+                                .when(retry_row && !self.is_weixin_bridge_tab(), |banner| {
                                     banner.child(
                                         Button::new(("retry-turn", index), t!("chat-retry-turn"))
                                             .icon(IconName::Refresh)
@@ -358,8 +430,12 @@ impl ChatView {
                                 }),
                         )
                     });
+                let settled_turn = self
+                    .timeline
+                    .turn(index)
+                    .filter(|t| t.details && t.answer == Some(index));
                 // 框随同一条消息的内容增高。宽代码在内部滚动，不改变外层列表宽度。
-                colors
+                let reply_bubble = colors
                     .reply_block(h_flex())
                     .items_start()
                     .w_full()
@@ -374,8 +450,18 @@ impl ChatView {
                     .pr(px(REPLY_RIGHT))
                     .py(px(8.))
                     .child(assistant_avatar(AVATAR_SIZE, cx))
-                    .child(content)
-                    .into_any_element()
+                    .child(content);
+                if let Some(turn) = settled_turn {
+                    v_flex()
+                        .w_full()
+                        .min_w(px(0.))
+                        .gap(px(6.))
+                        .child(self.render_settled_process_bar(turn, cx))
+                        .child(reply_bubble)
+                        .into_any_element()
+                } else {
+                    reply_bubble.into_any_element()
+                }
             }
             Row::Tool { .. } => self.render_tool_row(index, window, cx),
             Row::Summary {
