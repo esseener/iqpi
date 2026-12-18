@@ -181,13 +181,14 @@ pub fn may_contain_media(text: &str) -> bool {
 /// 匹配已解析的本地图片路径与消息原始文本（兼容相对路径、正斜杠、`file://` 与百分号编码文件名）。
 pub fn local_path_matches_text(path: &Path, text: &str) -> bool {
     let raw = path.to_string_lossy();
-    if text.contains(raw.as_ref()) {
+    if !raw.is_empty() && text.contains(raw.as_ref()) {
         return true;
     }
     if raw.contains('\\') && text.contains(&raw.replace('\\', "/")) {
         return true;
     }
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+    let stem = raw.trim_end_matches(['/', '\\']);
+    let Some(name) = stem.rsplit(['/', '\\']).next().filter(|s| !s.is_empty()) else {
         return may_contain_media(text);
     };
     let lower_text = text.to_ascii_lowercase();
@@ -1154,6 +1155,21 @@ mod tests {
         ));
         assert!(local_path_matches_text(abs, "看这里 MY SHOT.PNG"));
         assert!(!local_path_matches_text(abs, "只有纯文本没有图片"));
+
+        let posix = Path::new("/workspace/docs/my shot.png");
+        assert!(local_path_matches_text(posix, "![pic](docs/my shot.png)"));
+        assert!(local_path_matches_text(
+            posix,
+            "file:///workspace/docs/my%20shot.png"
+        ));
+        assert!(local_path_matches_text(
+            Path::new("/workspace/docs"),
+            "![pic](/workspace/docs)"
+        ));
+        // 空路径 / 根路径无法取文件名，回退到文本媒体提示判断。
+        assert!(!local_path_matches_text(Path::new(""), "纯文本"));
+        assert!(local_path_matches_text(Path::new("/"), "![pic](a.png)"));
+        assert!(local_path_matches_text(Path::new(r"\"), "![pic](a.png)"));
     }
 
     #[test]
