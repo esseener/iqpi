@@ -14,12 +14,13 @@ use super::{
 };
 use crate::platform;
 use crate::sessions;
-use crate::settings::{
-    self, BuiltinTheme, CloseBehavior, Settings, ThemeChoice, ThemeMode, VoiceMode,
-    WakeHotkeyStatus,
-};
+use crate::settings::{self, BuiltinTheme, Settings, ThemeChoice, ThemeMode, VoiceMode};
+#[cfg(target_os = "windows")]
+use crate::settings::{CloseBehavior, WakeHotkeyStatus};
 use crate::text_input::TextInput;
-use crate::ui::{pi_gui_theme, prelude::*, toast};
+#[cfg(target_os = "windows")]
+use crate::ui::toast;
+use crate::ui::{pi_gui_theme, prelude::*};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Section {

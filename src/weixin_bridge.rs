@@ -98,7 +98,7 @@ pub fn resolve_cli_entry() -> Option<(PathBuf, PathBuf)> {
     #[cfg(target_os = "windows")]
     let fallback_node = Some(PathBuf::from(r"C:\Program Files\nodejs\node.exe"));
     #[cfg(not(target_os = "windows"))]
-    let fallback_node = None;
+    let fallback_node: Option<PathBuf> = None;
     resolve_cli_entry_with(
         env_bin.as_deref(),
         appdata.as_deref(),
@@ -278,7 +278,7 @@ fn resolve_cli_entry_with(
                 }
                 if let Ok(canonical) = bin.canonicalize()
                     && is_js_script(&canonical)
-                    && let Some(node) = find_node(&[], path_env, fallback_node)
+                    && let Some(node) = find_node(&[], Some(path_env), fallback_node)
                 {
                     return Some((node, canonical));
                 }
@@ -288,7 +288,7 @@ fn resolve_cli_entry_with(
                 ];
                 for script in candidates {
                     if is_js_script(&script)
-                        && let Some(node) = find_node(&[], path_env, fallback_node)
+                        && let Some(node) = find_node(&[], Some(path_env), fallback_node)
                     {
                         return Some((node, script));
                     }

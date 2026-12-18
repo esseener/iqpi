@@ -14,7 +14,7 @@ pub(crate) enum Content {
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn write_image(png_bytes: &[u8], cx: &mut gpui::App) -> Result<(), String> {
     let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, png_bytes.to_vec());
-    cx.write_to_clipboard(gpui::ClipboardItem::new(gpui::ClipboardEntry::Image(image)));
+    cx.write_to_clipboard(gpui::ClipboardItem::new_image(&image));
     Ok(())
 }
 
